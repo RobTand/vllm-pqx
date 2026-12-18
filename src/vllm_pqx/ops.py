@@ -11,6 +11,7 @@ from .ring import EmbedRingSpec, PqxRingEmbeddingMethod
 from .spec_ext import (DEFAULT_TRELLIS_ROTATION, LEAF_TRELLIS_FORMATS, MUL1_MULTIPLIER, PAD_TO,
                        QUANT_FORMAT_RTQ1, QUANT_FORMAT_RTQ2, STRICT_RATES, TILE,
                        reconstruct_rotated_forward, rotation_tokens)
+from .tp_spans import pad_128
 
 MAX_RECONSTRUCT_SLICE_N = 32768
 MAX_DECODE_ROWS = 144
@@ -19,10 +20,6 @@ RESCALE_MODES = ("auto", "clamp", "off")
 WIRE_DTYPES = dict(trellis=torch.int16, suh=torch.half, svh=torch.half,
                    su=torch.int16, sv=torch.int16, mul1=torch.int32)
 _REGISTERED = False
-
-
-def pad_128(n):
-    return (n + PAD_TO - 1) // PAD_TO * PAD_TO
 
 
 def unpack_bitfield_signs(tensor):
@@ -41,7 +38,11 @@ def wire_kinds(s):
     return {"trellis": "trellis", s.su_suffix: "suh", s.sv_suffix: "svh", "mul1": "mul1"}
 
 
-def load_shard(param, t, s, kind, norm, dim, first, last):
+def load_shard(param, t, s, kind, norm, dim, ranges):
+    def select(axis, unit):
+        chunks = [t.narrow(axis, a // unit, (b - a) // unit) for a, b in ranges]
+        return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=axis)
+
     bf16 = kind in ("suh", "svh") and s.rotation["scale_dtype"] == "bf16"
     if t.dtype != (torch.bfloat16 if bf16 else WIRE_DTYPES[kind]) or t.is_neg() or any(step < 0 for step in t.stride()):
         raise ValueError(f"{s.name}.{kind} invalid dtype or negative view")
@@ -51,14 +52,14 @@ def load_shard(param, t, s, kind, norm, dim, first, last):
     elif kind == "trellis":
         if t.shape != (s.in_pad // TILE, s.out_pad // TILE, int(TILE * s.bits_per_weight)):
             raise ValueError(f"{s.name}.trellis invalid shape")
-        t = t.narrow(dim, first // TILE, (last - first) // TILE)
+        t = select(dim, TILE)
     else:
         axis = 0 if norm == "suh" else 1
         unit = 1 if norm == kind else TILE
         if t.shape != ((s.in_pad, s.out_pad)[axis] // unit,):
             raise ValueError(f"{s.name}.{kind} invalid shape")
         if dim == axis:
-            t = t[first // unit:last // unit]
+            t = select(0, unit)
         if unit == TILE:
             t = unpack_bitfield_signs(t)
     t = t.to(device=param.device).contiguous()
