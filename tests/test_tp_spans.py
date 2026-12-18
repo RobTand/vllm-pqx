@@ -111,8 +111,25 @@ def test_logical_padding(tmp_path, padded):
     expected = dict(tensors, trellis=tensors["trellis"][:, 8:16], svh=tensors["svh"][128:256],
                     bias=tensors["bias"][128:256])
     check(args, path, expected, axis="col", offset=128, width=128)
+    tail = dict(tensors, trellis=tensors["trellis"][:, 16:24], svh=tensors["svh"][256:384],
+                bias=tensors["bias"][256:])
+    check(args, path, tail, axis="col", offset=256, width=54)
     with pytest.raises(ValueError, match="align=128"):
-        plan_leaf_spans(*args, axis="col", offset=256, width=54)
+        plan_leaf_spans(*args, axis="col", offset=256, width=50)
+
+
+@pytest.mark.parametrize("padded", [False, True])
+def test_fused_tail(tmp_path, padded):
+    segments = partition_segments((256, 64, 16), ("column", "kv", "kv"), 0, 2, num_kv_head_replicas=2)
+    args, path, tensors = trellis(tmp_path, n=384, logical=(256, 336), padded_bias=padded)
+    bias_end = 384 if padded else 336
+    expected = dict(
+        tensors,
+        trellis=torch.cat((tensors["trellis"][:, :8], tensors["trellis"][:, 16:24]), 1),
+        svh=torch.cat((tensors["svh"][:128], tensors["svh"][256:384]), 0),
+        bias=torch.cat((tensors["bias"][:128], tensors["bias"][256:bias_end]), 0),
+    )
+    check(args, path, expected, axis="col", segments=segments)
 
 
 @pytest.mark.parametrize("widths,modes,rank,size,replicas,want", [
@@ -318,3 +335,20 @@ def test_reads(tmp_path, monkeypatch):
         for off, length in ((-1, 1), (0, -1)):
             with pytest.raises(ValueError):
                 assemble_span_bytes(source, [ByteSpan("x", off, length)])
+
+
+def test_rotation_bias_and_short_header(tmp_path):
+    from vllm_pqx.spec_ext import _read_header
+
+    for bad_rot in ({"block_size": 0}, {"block_size": -128}, {"block_size": 64},
+                    {"block_size": "128"}, {"sides": "bad"}):
+        (leaf, header, length), _, _ = trellis(tmp_path)
+        leaf.rotation = dict(leaf.rotation, **bad_rot)
+        with pytest.raises(ValueError, match="rotation"):
+            plan_leaf_spans(leaf, header, length, axis="col", offset=0, width=128)
+    (nleaf, nheader, nlength), _, _ = native(tmp_path, "fp8_e4m3")
+    nleaf.has_bias = False
+    with pytest.raises(ValueError, match="bias"):
+        plan_leaf_spans(nleaf, nheader, nlength)
+    with pytest.raises(ValueError, match="short safetensors header"):
+        _read_header(io.BytesIO(struct.pack("<Q", 20) + b"{}"), 28)

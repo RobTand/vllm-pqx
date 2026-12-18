@@ -155,7 +155,9 @@ def _read_header(file, size):
     require(len(prefix) == 8, "short safetensors header")
     length, = struct.unpack("<Q", prefix)
     require(0 < length <= min(MAX_SAFETENSORS_HEADER_BYTES, size - 8), "invalid header length")
-    return _json(file.read(length).decode("utf-8")), length
+    raw = file.read(length)
+    require(len(raw) == length, "short safetensors header")
+    return _json(raw.decode("utf-8")), length
 
 
 def _tensor_bounds(key, desc):

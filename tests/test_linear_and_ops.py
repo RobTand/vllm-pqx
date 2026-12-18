@@ -678,3 +678,11 @@ def test_rtq1_linear(runtime, ext, tmp_path, monkeypatch, case):
     expected = (x.double() * u.double() * v.double()).bfloat16()
     assert torch.equal(result, expected)
     assert calls == ([] if case == "zero" else [sides if case in ("in_only", "wide") else "fused"])
+
+
+def test_partial_qkv_head_attrs(runtime):
+    layer = runtime.linear.QKVParallelLinear()
+    layer.tp_size, layer.tp_rank, layer.num_kv_head_replicas = 2, 0, 2
+    layer.head_size = 64
+    with pytest.raises(ValueError, match="incomplete QKV head attributes"):
+        create(runtime, layer, [leaf(n=384, logical_shape=(128, 384))], widths=[128, 64, 64])

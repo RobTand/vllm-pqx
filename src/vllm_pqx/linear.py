@@ -47,10 +47,13 @@ class PqxLinearMethod(LinearMethodBase):
     def _check_outputs(self, layer, widths, full, modes, size, replicas):
         if isinstance(layer, QKVParallelLinear):
             attrs = ("head_size", "total_num_heads", "total_num_kv_heads", "num_heads", "num_kv_heads")
-            if not all(hasattr(layer, a) for a in attrs):
+            present = [hasattr(layer, a) for a in attrs]
+            if not any(present):
                 return
+            require(all(present), f"{self.prefix} incomplete QKV head attributes")
             h, total, kv, q, local = (getattr(layer, a) for a in attrs)
-            v = getattr(layer, "v_head_size", h)
+            v = getattr(layer, "v_head_size", None)
+            v = h if v is None else v
             require(all(type(n) is int and n > 0 for n in (h, total, kv, q, local, v)),
                     f"{self.prefix} invalid QKV head dimensions")
             # QKV output_sizes counts KV replicas. Check the physical widths against the head counts.
@@ -85,17 +88,12 @@ class PqxLinearMethod(LinearMethodBase):
             if full > width and (base % PAD_TO or width % PAD_TO):
                 unaligned(first, width)
             base += full
-        ranges = []
-        for first, width in tp_spans.coalesce_segments(segments):
-            last = first + width
-            if first % PAD_TO or (width % PAD_TO and last != total):
-                unaligned(first, width)
-            ranges.append((first, ops.pad_128(last)))
+        ranges = tuple((first, ops.pad_128(first + width)) for first, width in tp_spans.coalesce_segments(segments))
         full = (self.d, total) if dim else (total, widths[0])
         if ((spec.in_pad, spec.out_pad) != tuple(map(ops.pad_128, full))
                 or (spec.logical_shape and tuple(spec.logical_shape) != full)):
             raise ValueError(f"{spec.name} shape does not match {full}")
-        return dim, tuple(ranges)
+        return dim, ranges
 
     def create_weights(self, layer, input_size_per_partition, output_partition_sizes,
                        input_size, output_size, params_dtype, **extra_weight_attrs):
@@ -111,6 +109,7 @@ class PqxLinearMethod(LinearMethodBase):
         count = len(widths)
         fused = len(self.leaf_specs) == 1 and count > 1
         modes = self.partition_modes
+        # ("column",) from config._components asks to derive fused segment modes from the layer type.
         if modes is None or (fused and modes == ("column",)):
             if isinstance(layer, QKVParallelLinear) and count == 3:
                 modes = ("column", "kv", "kv")

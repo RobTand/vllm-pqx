@@ -283,7 +283,7 @@ Every compliant PQX reader **MUST** perform a `must_understand` preflight **befo
 | `extended_half_rates` | No | Yes, `ExtRatesPlan` for `4.5/5.5/6.5` on CUDA + ROCm wave32 | Rejected | In/out features `1..32768`; MMA is CUDA-only. Plugin integration is planned. |
 | `period16_mask` | No | No | Rejected | Planned for the 15 nonzero canonical masks, including `K=7.5`. |
 | `arbitrary_period16_mask` | No | No | Rejected | Reserved for future support. |
-| `custom_rotation` | Partial, native FP8/FP4 via wrapper, no `reconstruct_slice` for trellis | Yes, `reconstruct_slice` and `ExtRatesPlan` with `in_only` at `4.5/5.5/6.5` | Supported | Native wrapper and trellis via `reconstruct_slice`. (`in_only` degraded `1/114` vs `in_out` in 4B testing and is discouraged for trellis leaves, see §6.1.) |
+| `custom_rotation` | Partial, native FP8/FP4 via wrapper, no `reconstruct_slice` for trellis | Yes, `reconstruct_slice` and `ExtRatesPlan` with `in_only` at `4.5/5.5/6.5` | Supported | Native wrapper and trellis via `reconstruct_slice`. (`in_only` is discouraged for trellis leaves; see §6.1.) |
 | `bf16_scales` | Partial, plugin factors in-range scales, no `reconstruct_slice` | Yes, `reconstruct_slice` enables wide-range fallback | Supported | The plugin factors scales. Wide-range fallback requires `reconstruct_slice`. |
 | `native_fp8_fp4` | N/A (delegated) | N/A (delegated) | Supported | `fp8_e4m3`, `mxfp8_e4m3`, `mxfp4`, `nvfp4`. The plugin rejects `mxfp8_e5m2` and stacked or merged native projections. |
 | `rtq2` | No | No | Rejected | Reserved for Phase 3. |
@@ -482,7 +482,7 @@ Field values:
 - `block_size`: `128` (standard trellis; `256` for `mul1_ring` `embed` groups); `0` when `kind == "none"`; reserved: `64`, `256`, `512`. Must be `> 0` when `kind != "none"`.
 - `sides` (wire token / symbolic shorthand):
   - `"in_out"` (`R_IN_OUT`) — both input and output rotations active (default for `mul1`).
-  - `"in_only"` (`R_IN_ONLY`) — input rotation active only (`H_out = I`). This `rtq1` mode removes the output Hadamard transform during decode. Empirically, `in_only` degraded `1/114` against `in_out` in 4B testing and is discouraged for trellis leaves.
+  - `"in_only"` (`R_IN_ONLY`) — input rotation active only (`H_out = I`). This `rtq1` mode removes the output Hadamard transform during decode. Empirically, `in_only` showed severe degradation (`1/114` vs. `in_out` in 4B testing; metric and prompt set are outside this wire spec) and is discouraged for trellis leaves.
   - `"out_only"` (`R_OUT_ONLY`) — output rotation active only (`H_in = I`).
   - `"none"` (`R_NONE`) — no rotation (`H_in = H_out = I`; requires `kind == "none"`, `block_size == 0`).
 - `scale_dtype`: `"fp16"` | `"bf16"` (requires `"bf16_scales"`) | `"none"` (no `suh`/`svh` tensors; valid for unrotated native leaves, forbidden for trellis leaves that carry `suh`/`svh`). Note that an unrotated `rtq1` leaf keeping diagonal `F16` scales uses `{"kind": "none", "block_size": 0, "sides": "none", "scale_dtype": "fp16"}`.
@@ -564,9 +564,12 @@ weights use `[out_f, in_f]` order, so a `col` slice is contiguous. Only the
 scales and bias on the split axis are sliced. Global scales and markers stay whole.
 
 For a partial slice, both offset and width **MUST** be multiples of the largest
-applicable unit. Use 128 for a rotated axis or block-scaled `fp8_e4m3`, 16 for
-an unrotated trellis axis, 32 for `mxfp8` and `mxfp4` inputs, and 16 for
-`nvfp4` inputs. Other native axes use one element.
+applicable unit, except a final trellis slice whose offset is aligned and that
+ends at the logical dimension `dim` (when its width is not a multiple of that
+unit, `plan_leaf_spans` extends it to the stored 128-padded boundary, while a
+`bias` stored at `[dim]` still ends at `dim`). Use 128 for a rotated axis or
+block-scaled `fp8_e4m3`, 16 for an unrotated trellis axis, 32 for `mxfp8` and
+`mxfp4` inputs, and 16 for `nvfp4` inputs. Other native axes use one element.
 
 For fused QKV or gate/up leaves, `partition_segments` takes the full checkpoint
 widths. KV replicas share a slice. `coalesce_segments` joins adjacent slices,
