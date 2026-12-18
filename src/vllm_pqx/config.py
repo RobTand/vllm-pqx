@@ -10,7 +10,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, 
 from . import ops, ring
 from .delegate import NativeDelegationRegistry
 from .linear import PqxLinearMethod
-from .spec import load_and_validate_checkpoint, validate_raw_quant_config
+from .spec import load_and_validate_checkpoint, register_auxiliary_group, validate_raw_quant_config
 from .spec_ext import (COMPAT_QUANT_METHOD, LEAF_TRELLIS_FORMATS, NATIVE_FORMATS,
                        PAD_TENSOR_PREFIXES, QUANT_METHOD, TORCH_TO_WIRE_DTYPE,
                        extract_leaf_suffix, is_pad_key)
@@ -55,6 +55,7 @@ class PqxConfig(QuantizationConfig):
     def __init__(self, raw_qcfg):
         super().__init__()
         self.raw_qcfg = raw_qcfg
+        self._auxiliary_groups = {}
         self.checkpoint = None
         self._ext_key_map = {}
         self._claimed_leaves = set()
@@ -94,11 +95,15 @@ class PqxConfig(QuantizationConfig):
     def from_config(cls, config):
         return cls(validate_raw_quant_config(config))
 
+    def add_auxiliary_group(self, spec):
+        register_auxiliary_group(spec, registry=self._auxiliary_groups)
+
     def maybe_update_config(self, model_name, hf_config=None, revision=None):
         self.checkpoint = None
         if not os.path.isdir(model_name):
             raise ValueError("PQX requires a local checkpoint directory for physical shard validation")
-        ck = load_and_validate_checkpoint(model_name, hf_config=hf_config)
+        ck = load_and_validate_checkpoint(model_name, hf_config=hf_config,
+                                          auxiliary_groups=self._auxiliary_groups.values())
         if ck.has_ngram_sidecar:
             raise NotImplementedError("PLE sidecar requires an explicit embedding binding")
         self.native = NativeDelegationRegistry(ck.must_understand)

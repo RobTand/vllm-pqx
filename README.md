@@ -73,3 +73,9 @@ Use `shard_id_map` for custom loader IDs. For a column stack, use
 `shard_groups=((0, 1, 2), (3,))` when the first leaf holds three partitions.
 Pass the exact tuple for that leaf and the integer `3` for the second.
 The loader can infer groups from packed module widths only if the split is unique.
+
+## Loader contracts
+
+Use `AuxiliaryGroupSpec` in `vllm_pqx.spec` to declare exact suffixes, dtypes
+and shapes. `register_auxiliary_group` checks an owner when present.
+`config.add_auxiliary_group` and `auxiliary_groups` require the owner to exist.

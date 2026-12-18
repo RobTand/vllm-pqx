@@ -1113,3 +1113,44 @@ def test_reject_partial_rename(runtime, tmp_path):
         with pytest.raises(ValueError):
             ck.apply_rename_mapper(runtime.mapper(rule))
         assert all(k == v.name == v.raw_name for k, v in ck.leaves.items())
+
+
+def test_typed_auxiliary_group(runtime, tmp_path, monkeypatch):
+    monkeypatch.setattr(spec, "_AUXILIARY_GROUPS", {})
+    vector = spec.AuxiliaryTensorSpec("torch.bfloat16", (32,))
+    assert vector.dtypes == ("BF16",)
+    group = spec.AuxiliaryGroupSpec("unit", {"aux_a": vector, "aux_b": vector})
+    data = {f"unit.{k}": ("BF16", [32], bytes(64)) for k in group.tensors}
+    write(tmp_path, data)
+    with pytest.raises(ValueError, match="unexpected"):
+        spec.load_and_validate_checkpoint(tmp_path)
+    ck = spec.load_and_validate_checkpoint(tmp_path, auxiliary_groups=[group])
+    assert ck.leaves["unit"].stored_tensors.keys() == data.keys()
+    with pytest.raises(ValueError, match="duplicate"):
+        spec.load_and_validate_checkpoint(tmp_path, auxiliary_groups=[group, group])
+    cfg = runtime.config({})
+    cfg.add_auxiliary_group(group)
+    cfg.maybe_update_config(tmp_path)
+    with pytest.raises(ValueError, match="duplicate"):
+        cfg.add_auxiliary_group(group)
+    for suffix in ("weight", "mul1", "ext.trellis", "weight_scale", "", "a.b"):
+        with pytest.raises(ValueError):
+            spec.AuxiliaryGroupSpec("unit", {suffix: vector})
+    for tag, shape in (("bad", (1,)), ("I64", (True,)), ("F32", (0,))):
+        with pytest.raises(ValueError):
+            spec.AuxiliaryTensorSpec(tag, shape)
+    for bad in ({"unit.aux_a": data["unit.aux_a"]}, data | {"unit.aux_c": data["unit.aux_a"]},
+                data | {"unit.aux_a": ("F16", [32], bytes(64))},
+                data | {"unit.aux_a": ("BF16", [16], bytes(32))},
+                data | {"unit.mul1": dense("unit")["unit.mul1"]}, dense("other")):
+        with pytest.raises(ValueError, match="unit"):
+            spec.load_and_validate_checkpoint(write(tmp_path, bad), auxiliary_groups=[group])
+    with pytest.raises(ValueError, match="unit"):
+        cfg.maybe_update_config(write(tmp_path, data, edit=lambda s: s["unit"].update(quant_format="mul1")))
+    spec.register_auxiliary_group(group)
+    with pytest.raises(ValueError, match="duplicate"):
+        spec.register_auxiliary_group(group)
+    spec.load_and_validate_checkpoint(write(tmp_path, dense("other")))
+    configured(runtime, write(tmp_path, data))
+    with pytest.raises(ValueError, match="duplicate"):
+        cfg.maybe_update_config(tmp_path)
