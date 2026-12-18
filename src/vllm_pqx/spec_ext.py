@@ -128,7 +128,10 @@ def read_metadata(path):
                     import zstandard as zstd
                 except ImportError as exc:
                     raise ImportError("Zstandard requires Python 3.14+ (compression.zstd) or pip install zstandard") from exc
-                reader = zstd.ZstdDecompressor().stream_reader
+                decompressor = zstd.ZstdDecompressor()
+
+                def reader(source):
+                    return decompressor.stream_reader(source, read_across_frames=True)
             errors += (getattr(zstd, "ZstdError", OSError),)
         else:
             raise ValueError(f"unsupported metadata file {path.name}")

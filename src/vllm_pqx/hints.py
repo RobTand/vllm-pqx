@@ -56,7 +56,7 @@ def resolve_compute_hint(hint, *, bits_per_weight, is_mul1=True, has_int8_prefil
 
     def read(field, choices):
         value = hint.get(field, choices[0])
-        if type(value) is not bool and value in choices:
+        if type(value) in (str, int) and value in choices:
             return value
         warn(field, value, "unknown value")
         return choices[0]

@@ -271,10 +271,10 @@ def resolve(monkeypatch):
 @pytest.mark.parametrize("value", ["auto", 1, 2])
 def test_prefill_terms(resolve, value):
     hint = resolve({"prefill_activation_terms": value})
-    assert not hint.warnings and hint.prefill_terms == value
+    assert not hint.warnings and hint.prefill_terms == value and type(hint.prefill_terms) is type(value)
 
 
-@pytest.mark.parametrize("value", [True, 0, 3, "2"])
+@pytest.mark.parametrize("value", [True, False, 0, 3, 1.0, 2.0, "2"])
 def test_invalid_prefill_terms(resolve, value):
     hint = resolve({"prefill_activation_terms": value})
     assert hint.prefill_terms == "auto" and "prefill_activation_terms" in hint.warnings[0]

@@ -274,21 +274,21 @@ Every compliant PQX reader **MUST** perform a `must_understand` preflight **befo
 
 #### Runtime support
 
-| Token | `pqx_ext` v0.1 | `pqx_ext` v0.2 | `vllm-pqx` 0.1.0 | Status / Notes |
+| Token | `pqx_ext` v0.1 | `pqx_ext` v0.2 *(source)* | `vllm-pqx` 0.1.0 | Status / Notes |
 |---|---|---|---|---|
 | `pad_tensors` | N/A (loader) | N/A (loader) | Supported | The loader skips pads. |
 | `per_expert_mixed_k` | CUDA only (`OptionBMoePlan`) | CUDA + ROCm wave32 (`OptionBMoePlan`) | Supported | Decode and single-sort prefill. |
 | `split_gate_up_k` | No | No | Rejected | Planned. |
 | `rtq1` | Partial, strict-rate `in_out` only, no `reconstruct_slice` | Partial, adds `reconstruct_slice` and `ExtRatesPlan` for `4.5/5.5/6.5`, no `period16_mask` | Supported for strict rates | Other rotation sides and the wide-range `bf16` fallback require `reconstruct_slice`. Plugin integration of `ExtRatesPlan` is planned. |
-| `extended_half_rates` | No | Yes, `ExtRatesPlan` for `4.5/5.5/6.5` on CUDA + ROCm wave32 | Rejected | MMA is CUDA-only (`1..32768`). Plugin integration is planned. |
+| `extended_half_rates` | No | Yes, `ExtRatesPlan` for `4.5/5.5/6.5` on CUDA + ROCm wave32 | Rejected | In/out features `1..32768`; MMA is CUDA-only. Plugin integration is planned. |
 | `period16_mask` | No | No | Rejected | Planned for the 15 nonzero canonical masks, including `K=7.5`. |
 | `arbitrary_period16_mask` | No | No | Rejected | Reserved for future support. |
 | `custom_rotation` | Partial, native FP8/FP4 via wrapper, no `reconstruct_slice` for trellis | Yes, `reconstruct_slice` and `ExtRatesPlan` with `in_only` at `4.5/5.5/6.5` | Supported | Native wrapper and trellis via `reconstruct_slice`. |
 | `bf16_scales` | Partial, plugin factors in-range scales, no `reconstruct_slice` | Yes, `reconstruct_slice` enables wide-range fallback | Supported | The plugin factors scales. Wide-range fallback requires `reconstruct_slice`. |
-| `native_fp8_fp4` | N/A (delegated) | N/A (delegated) | Supported | `fp8_e4m3`, `mxfp8_e4m3`, `mxfp4`, `nvfp4`. The plugin rejects `mxfp8_e5m2` and packed native layers. |
+| `native_fp8_fp4` | N/A (delegated) | N/A (delegated) | Supported | `fp8_e4m3`, `mxfp8_e4m3`, `mxfp4`, `nvfp4`. The plugin rejects `mxfp8_e5m2` and stacked or merged native projections. |
 | `rtq2` | No | No | Rejected | Reserved for Phase 3. |
 
-The `pqx_ext` v0.2 column describes the staged kernel source. The extension repository tracks device builds and verification.
+Source only: the `pqx_ext` v0.2 column reflects staged kernel source, with no wheel build, ROCm compile, or device run yet. The extension repository tracks builds and verification.
 
 ### 3.3 Fail-Closed Isolation & Deterministic Validation
 
@@ -555,7 +555,7 @@ Advisory per-leaf (or top-level default) object inside `quantization_config.json
 Validators **MUST** reject errors without downgrading profiles.
 
 1. **Strict JSON.** Apply the file selection and size limits in §2.1. Limit decompressed bytes during streaming. Parse the summary, sidecar, optional shard index, and all shard headers. Reject duplicate keys, `NaN`, and `Infinity`.
-2. **Schema and parity.** Check the summary and decoded sidecar against `quantizationConfigSummary` and `quantizationConfigFile` respectively. Exclude only `tensor_storage`, `leaf_defaults`, and `leaf_overrides` from the sidecar for exact comparison with the summary. Check inherited native `rotation_defaults` when enforcing `.ext.*`.
+2. **Schema and parity.** Check the summary and decoded sidecar against `quantizationConfigSummary` and `quantizationConfigFile` respectively. When using `leaf_defaults` and `leaf_overrides`, offline validators **MUST** also check each merged per-leaf descriptor against `$defs/leafDescriptor` (strict `tensor_storage` entries use `$defs/strictLeafDescriptor`). Exclude only `tensor_storage`, `leaf_defaults`, and `leaf_overrides` from the sidecar for exact comparison with the summary. Check inherited native `rotation_defaults` when enforcing `.ext.*`.
 3. **Preflight `must_understand`:** Reject any token not in the reader's supported subset of §3.2 (and in particular reject `"rtq2"` unless an `rtq2` extension is implemented).
 4. **Physical shards.** Verify no stray `*.safetensors`, no duplicate keys across shards, `header_len <= 100_000_000`, strict byte contiguity, alignment `(8 + header_len) % header_align_bytes == 0` (when declared), `weight_map` + `total_size` exactness (including pad tensors), zero-filled `U8` pad tensors not interleaved between PLE `.shard_N.trellis`, and disjoint `ngram_embedding.safetensors` excluded from `weight_map` with `source == ""`. If `metadata.shard_sha256` is present, check exact shard membership and 64 lowercase hexadecimal digits per digest at load time. Validators **MAY** hash full files offline to avoid delaying startup.
 5. **Marker bytes:** Verify every `.mul1` scalar is `I32`, shape `[]`, `n_bytes == 4`, with little-endian bytes `2D D1 DC 83` (`0x83DCD12D`).

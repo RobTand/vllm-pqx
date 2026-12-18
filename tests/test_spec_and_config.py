@@ -220,14 +220,18 @@ def test_zstd_metadata(tmp_path, monkeypatch, backend):
             assert n == min(65536, limit + 1 - self.tell())
             return super().read(n)
 
-    def stream(file, mode="rb"):
+    def open_zstd(file, mode="rb"):
         assert mode == "rb" and file.read() == b"frame"
         if payload is None:
             raise ZstdError
         return Reader(payload)
 
-    decoder = SimpleNamespace(ZstdError=ZstdError, open=stream,
-                              ZstdDecompressor=lambda: SimpleNamespace(stream_reader=stream))
+    def stream_reader(file, *, read_across_frames=False):
+        assert read_across_frames is True
+        return open_zstd(file)
+
+    decoder = SimpleNamespace(ZstdError=ZstdError, open=open_zstd,
+                              ZstdDecompressor=lambda: SimpleNamespace(stream_reader=stream_reader))
     monkeypatch.setitem(sys.modules, backend, decoder)
     if backend == "compression.zstd":
         monkeypatch.setitem(sys.modules, "compression", SimpleNamespace(zstd=decoder))
@@ -255,6 +259,13 @@ def test_ambiguous_metadata(tmp_path):
     (tmp_path / (QCFG + ".zst")).symlink_to("missing")
     with pytest.raises(ValueError, match="ambiguous quantization_config sidecar files"):
         spec.load_and_validate_checkpoint(tmp_path)
+
+
+def test_unsupported_metadata_suffix(tmp_path):
+    path = tmp_path / "metadata.txt"
+    path.write_text("{}")
+    with pytest.raises(ValueError, match="unsupported metadata file"):
+        spec_ext.read_metadata(path)
 
 
 def test_sidecar_schema():
