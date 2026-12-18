@@ -409,6 +409,60 @@ def test_tp(runtime, kernels):
         create(layer, make_method(layer))
 
 
+@pytest.mark.parametrize("size", [1, 2, 3, 4, 8])
+@pytest.mark.parametrize("ep", [False, True])
+def test_mixed_tp(runtime, kernels, size, ep):
+    rates = MIXED * (2 if ep else 1)
+    mapping = [1, -1, -1, 0] if ep else [0, 1]
+    width = 256
+    for rank in range(size):
+        layer = runtime.experts(len(rates), expert_map=mapping if ep else None)
+        c = layer.moe_config
+        c.tp_size, c.tp_rank, c.ep_size = size, rank, 2 if ep else 1
+        c.intermediate_size_per_partition = width
+        method = make_method(layer, rates)
+        for leaf in method.leaves.values():
+            leaf.trellis_suffix = "ext.trellis"
+        load(layer, method, rates)
+        assert layer._pqx_ready and layer._pqx_moe_g2l.tolist() == mapping
+        plan = kernels.plans[-1]
+        assert plan["I"] == method.inter == width and plan["E"] == 2
+        start = rank * width
+        for local in range(2):
+            gu, down = rates[mapping.index(local)]
+            for sid, prefix, role, k in (("w1", "g", "gate", gu), ("w3", "u", "up", gu), ("w2", "d", "down", down)):
+                assert plan["k2_" + role][local].item() == 2 * k
+                row = sid == "w2"
+                words = int(16 * k)
+                d, n = (size * width, 128) if row else (128, size * width)
+                b = torch.arange(d * n // 256 * words, dtype=torch.int32).short().view(d // 16, n // 16, words)
+                tiles = slice(start // 16, (start + width) // 16)
+                expected = {"trellis": b[tiles] if row else b[:, tiles]}
+                for suffix, split in (("suh", row), ("svh", not row)):
+                    first, count = (start, width) if split else (0, 128)
+                    expected[suffix] = torch.arange(first + 1, first + count + 1, dtype=torch.half)
+                for suffix, value in expected.items():
+                    t = getattr(layer, f"_pqx_moe_{sid}_{suffix}_{local}")
+                    assert torch.equal(t, value)
+                    assert t.is_contiguous() and t.data_ptr() % 16 == 0
+                    assert plan[f"{prefix}_{suffix}"][local].item() == t.data_ptr()
+
+
+@pytest.mark.parametrize("size,rank", [(True, 0), (1, False), (0, 0), (-1, 0), (2, -1), (2, 2)])
+def test_invalid_tp(runtime, size, rank):
+    layer = runtime.experts()
+    layer.moe_config.tp_size, layer.moe_config.tp_rank = size, rank
+    with pytest.raises(ValueError, match="tp_rank=.*tp_size="):
+        create(layer, make_method(layer))
+
+
+def test_unaligned_tp(runtime):
+    layer = runtime.experts()
+    layer.moe_config.tp_size, layer.moe_config.intermediate_size_per_partition = 8, 64
+    with pytest.raises(ValueError, match="block_size=128.*dim=512.*tp_size=8"):
+        create(layer, make_method(layer))
+
+
 def test_gateless_legacy(runtime, kernels):
     layer = runtime.experts()
     layer.moe_config.activation = SimpleNamespace(value="relu2_no_mul")

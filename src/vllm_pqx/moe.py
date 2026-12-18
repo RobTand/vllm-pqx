@@ -8,6 +8,7 @@ from vllm.model_executor.utils import set_weight_attrs
 from . import ops
 from ._runtime import env_with_fallback
 from .spec_ext import DEFAULT_TRELLIS_ROTATION, PAD_TO, QUANT_FORMAT_EXL3, QUANT_FORMAT_MUL1
+from .tp_spans import require_tp
 
 # Both native MoE kernels implement tanh-approximate GELU (not exact erf GELU).
 _ACTIVATIONS = {"silu": (0, "silu", True), "gelu_tanh": (1, "gelu", True),
@@ -122,6 +123,8 @@ class PqxMoEMethod(FusedMoEMethodBase):
 
     def create_weights(self, layer, num_experts, hidden_size, intermediate_size_per_partition,
                        params_dtype, **extra_weight_attrs):
+        size, rank = getattr(self.moe, "tp_size", 1), getattr(self.moe, "tp_rank", 0)
+        require_tp(rank, size)
         if not self.shards:
             self.bind(layer)
         if self.is_mixed:
@@ -129,15 +132,16 @@ class PqxMoEMethod(FusedMoEMethodBase):
             if not 1 <= self.decode_max_b <= self.bsz_max:
                 raise ValueError(f"PQX_MOE_MAX_B must be in 1..{self.bsz_max}")
         self._check_capture_limit()
-        size, rank = getattr(self.moe, "tp_size", 1), getattr(self.moe, "tp_rank", 0)
         width = intermediate_size_per_partition
-        if num_experts != self.local_num_experts or width <= 0 or not 0 <= rank < size:
+        if num_experts != self.local_num_experts or type(width) is not int or width <= 0:
             raise ValueError(f"{self.prefix} invalid local expert count or TP partition")
         if hidden_size <= 0 or hidden_size % 4:
             raise ValueError(f"{self.prefix} hidden_size must be a positive multiple of 4")
         self.first = rank * width
-        if size > 1 and (width % PAD_TO or self.first % PAD_TO):
-            raise ValueError(f"{self.prefix} MoE TP split requires 128 alignment")
+        if size > 1 and width % PAD_TO:
+            raise ValueError(f"{self.prefix} MoE TP split needs block_size={PAD_TO} alignment for intermediate "
+                             f"dim={width * size} (first={self.first} width={width} tp_size={size}). "
+                             f"Pick a smaller tp_size or keep intermediate_size per rank divisible by {PAD_TO}")
         self.hidden_size, self.hi, self.inter = hidden_size, ops.pad_128(hidden_size), ops.pad_128(width)
         params = {}
         for (role, _), (s, kinds) in self.shards.items():
@@ -173,7 +177,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
             if key in self.loaded:
                 raise ValueError(f"{s.name} duplicate {kind} shard")
             dim = 0 if group == "w2" else 1
-            t = ops.load_shard(param, loaded_weight, s, kind, norm, dim, self.first, self.first + self.inter)
+            t = ops.load_shard(param, loaded_weight, s, kind, norm, dim, ((self.first, self.first + self.inter),))
             _keep(layer, f"{shard_id}_{norm}_{local}", t)
             self.loaded.add(key)
             return True if return_success else None

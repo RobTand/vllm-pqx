@@ -163,7 +163,7 @@ def create(runtime, layer, specs, *, widths=None, d=128, dtype=torch.half, **kwa
     return method
 
 
-def load(layer, spec, sid=None, implicit=False):
+def load(layer, spec, sid=None, implicit=False, varying_signs=False):
     def send(name, t):
         param = getattr(layer, name)
         if implicit:
@@ -177,6 +177,8 @@ def load(layer, spec, sid=None, implicit=False):
     for name, length in ((spec.su_suffix, spec.in_pad), (spec.sv_suffix, spec.out_pad)):
         scale = (torch.arange(length, dtype=torch.half) if name.endswith("h")
                  else torch.full((length // 16,), -32767, dtype=torch.short))
+        if varying_signs:
+            scale = torch.arange(length // 16, dtype=torch.short)
         send(name, scale)
     send("mul1", torch.tensor(-2082680531, dtype=torch.int32))
 
@@ -253,8 +255,196 @@ def test_short_conv_in_proj(runtime, ext):
     assert all(ids == {0, 1, 2} for ids in layer.loaded_shard_ids.values())
     assert method.apply(layer, torch.ones(2, 128, dtype=torch.half)).shape == (2, 384)
     layer.tp_size = 2
-    with pytest.raises(NotImplementedError, match="tp_size=1"):
+    with pytest.raises(ValueError, match="block_size=128.*dim=1.*tp_size=2"):
         create(runtime, layer, [s], widths=[64] * 3)
+    for rank in (0, 1):
+        layer = runtime.linear.MergedColumnParallelLinear()
+        layer.tp_size, layer.tp_rank, layer.shard_ids = 2, rank, (0, 1, 2)
+        s = leaf(n=768)
+        method = create(runtime, layer, [s], widths=[128] * 3)
+        ranges = [(base + rank * 128, 128) for base in (0, 256, 512)]
+        check_fused(layer, method, s, ranges, 384, ext)
+
+
+def check_fused(layer, method, s, ranges, width, ext):
+    assert not layer._pqx_ready
+    legacy = s.su_suffix == "su"
+    load(layer, s, varying_signs=legacy)
+    method.process_weights_after_loading(layer)
+    assert layer._pqx_ready and method.ns == (width,)
+    assert not hasattr(layer, "_pqx_trellis_1")
+    if hasattr(layer, "loaded_shard_ids"):
+        assert layer.loaded_shard_ids == dict.fromkeys(("trellis", "mul1", "suh", "svh"), set(layer.shard_ids))
+    b = torch.arange(8 * (s.out_pad // 16) * 48, dtype=torch.int32).short().view(8, -1, 48)
+    expected = torch.cat([b[:, a // 16:(a + w) // 16] for a, w in ranges], 1)
+    assert torch.equal(layer._pqx_trellis_0, expected)
+
+    def scale(length):
+        if legacy:
+            return torch.tensor([1 - 2 * ((i // 16 >> (i % 16)) & 1) for i in range(length)], dtype=torch.half)
+        return torch.arange(length, dtype=torch.half)
+
+    assert torch.equal(layer._pqx_suh_0, scale(128))
+    sv = scale(s.out_pad)
+    assert torch.equal(layer._pqx_svh_0, torch.cat([sv[a:a + w] for a, w in ranges]))
+    for t in (layer._pqx_trellis_0, layer._pqx_suh_0, layer._pqx_svh_0):
+        assert t.is_contiguous() and t.data_ptr() % 16 == 0
+    before = len(ext.calls)
+    result = method.apply(layer, torch.ones(2, 128, dtype=torch.half))
+    assert result.shape == (2, width) and (result == 3).all()
+    assert ext.calls[before:] == [("gemm", 3, 2, torch.half)]
+
+
+def qkv_layer(runtime, size, rank, kv, h, v):
+    layer = runtime.linear.QKVParallelLinear()
+    layer.tp_size, layer.tp_rank = size, rank
+    layer.shard_ids = ("q", "k", "v")
+    layer.head_size, layer.v_head_size = h, v
+    layer.num_heads, layer.total_num_heads = 128 // h, 128 // h * size
+    layer.num_kv_heads, layer.total_num_kv_heads = max(1, kv // size), kv
+    layer.num_kv_head_replicas = max(1, size // kv)
+    widths = (128, layer.num_kv_heads * h, layer.num_kv_heads * v)
+    layer.output_sizes = [w * size for w in widths]
+    return layer, widths
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 4, 8])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_fused_gate_up(runtime, ext, size, legacy):
+    full = size * 128
+    s = leaf(n=2 * full, **(dict(su_suffix="su", sv_suffix="sv") if legacy else {}))
+    for rank in range(size):
+        layer = runtime.linear.MergedColumnParallelLinear()
+        layer.tp_size, layer.tp_rank = size, rank
+        layer.shard_ids, layer.output_sizes = (0, 1), [full, full]
+        method = create(runtime, layer, [s], widths=[128, 128], partition_modes=("column",))
+        check_fused(layer, method, s, [(rank * 128, 128), (full + rank * 128, 128)], 256, ext)
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 4, 8])
+@pytest.mark.parametrize("h,v", [(128, 128), (64, 64), (64, 16)])
+def test_fused_replicated_kv(runtime, ext, size, h, v):
+    q = size * 128
+    tail = 256 if h == 128 else 128
+    s = leaf(n=q + tail, logical_shape=(128, q + h + v))
+    for rank in range(size):
+        layer, widths = qkv_layer(runtime, size, rank, 1, h, v)
+        method = create(runtime, layer, [s], widths=widths)
+        check_fused(layer, method, s, [(rank * 128, 128), (q, tail)], sum(widths), ext)
+        assert len(method.slices[0][1]) == (1 if rank == size - 1 else 2)
+
+
+@pytest.mark.parametrize("size,kv", [(2, 2), (3, 6), (4, 2), (8, 2)])
+def test_fused_partitioned_kv(runtime, ext, size, kv):
+    h = 64 if kv > size else 128
+    q, k = 128 * size, h * kv
+    s = leaf(n=q + 2 * k)
+    for rank in range(size):
+        layer, widths = qkv_layer(runtime, size, rank, kv, h, h)
+        method = create(runtime, layer, [s], widths=widths, partition_modes=("column", "kv", "kv"))
+        off = rank * kv // size * h
+        ranges = [(128 * rank, 128), (q + off, widths[1]), (q + k + off, widths[2])]
+        check_fused(layer, method, s, ranges, sum(widths), ext)
+
+
+@pytest.mark.parametrize("qkv", [False, True])
+def test_fused_config(runtime, ext, tmp_path, qkv):
+    from _checkpoint import configured, dense, write
+    from vllm_pqx.stacked_linear import StackedLinearSpec
+
+    prefix = "block." + ("qkv_proj" if qkv else "gate_up_proj")
+    if qkv:
+        layer, widths = qkv_layer(runtime, 2, 0, 1, 64, 64)
+    else:
+        layer, widths = runtime.linear.MergedColumnParallelLinear(), (128, 128)
+        layer.tp_size, layer.shard_ids = 2, (0, 1)
+    n = 384 if qkv else 512
+    data = dense(prefix)
+    data[prefix + ".trellis"] = ("I16", [8, n // 16, 48], bytes(48 * n))
+    data[prefix + ".svh"] = ("F16", [n], bytes(n * 2))
+    cfg = configured(runtime, write(tmp_path, data))
+    method = cfg.get_quant_method(layer, prefix)
+    s, = method.leaf_specs
+    assert s.name == prefix
+    method.create_weights(layer, 128, widths, 128, sum(widths) * 2, torch.half)
+    check_fused(layer, method, s, [(0, 128), (256, 128)], 256, ext)
+    part = "k_proj" if qkv else "up_proj"
+    data.update(dense("block." + part))
+    cfg = configured(runtime, write(tmp_path, data))
+    with pytest.raises(ValueError, match="ambiguous fused and split " + ("QKV" if qkv else "merged")):
+        cfg.get_quant_method(layer, prefix)
+    layer.pqx_stacked_spec = StackedLinearSpec((part,), ("replicated",))
+    assert cfg.get_quant_method(layer, prefix).leaf_specs == [cfg.checkpoint.leaves["block." + part]]
+    del layer.pqx_stacked_spec
+    cfg.checkpoint.leaves = {prefix: LeafSpec(prefix, "fp8_e4m3")}
+    with pytest.raises(NotImplementedError, match="fused native"):
+        cfg.get_quant_method(layer, prefix)
+
+
+def test_separate_replicated_kv(runtime, ext):
+    for rank in (0, 1):
+        layer, widths = qkv_layer(runtime, 2, rank, 1, 64, 64)
+        specs = [leaf(n=256), leaf(logical_shape=(128, 64)), leaf(logical_shape=(128, 64))]
+        method = create(runtime, layer, specs, widths=widths, partition_modes=("column", "kv", "kv"))
+        for s, sid in zip(specs, layer.shard_ids):
+            load(layer, s, sid)
+        method.process_weights_after_loading(layer)
+        assert method.slices[1:] == [(1, ((0, 128),))] * 2
+        for i in (1, 2):
+            assert torch.equal(getattr(layer, f"_pqx_svh_{i}"), torch.arange(128, dtype=torch.half))
+        assert method.apply(layer, torch.ones(1, 128, dtype=torch.half)).shape == (1, 256)
+
+
+@pytest.mark.parametrize("field", ["num_heads", "num_kv_heads", "total_num_heads", "total_num_kv_heads",
+                                   "head_size", "v_head_size", "num_kv_head_replicas"])
+def test_qkv_mismatch(runtime, field):
+    layer, widths = qkv_layer(runtime, 4, 0, 1, 64, 16)
+    setattr(layer, field, 2 if field == "num_kv_head_replicas" else getattr(layer, field) + 1)
+    with pytest.raises(ValueError, match="QKV"):
+        create(runtime, layer, [leaf(n=640)], widths=widths)
+
+
+@pytest.mark.parametrize("size,rank", [(True, 0), (2, False), (0, 0), (-1, 0), (2, -1), (2, 2), (2.0, 0)])
+def test_invalid_tp(runtime, size, rank):
+    layer = runtime.linear.ColumnParallelLinear()
+    layer.tp_size, layer.tp_rank = size, rank
+    with pytest.raises(ValueError, match="tp_rank=.*tp_size="):
+        create(runtime, layer, [leaf()])
+
+
+@pytest.mark.parametrize("widths,modes,sizes,error", [
+    ([True, 128], None, None, "partition width"), ([128, 0], None, None, "partition width"),
+    ([128, 128], ("row", "column"), None, "row"), ([128, 128], ("kv",), None, "component count"),
+    ([128, 128], None, [384, 128], "output_sizes"), ([128, 128], None, [512], "output_sizes"),
+    ([128, 128], ("replicated",), [128, 64], "output_sizes"), ([128, 256], None, None, "shape"),
+])
+def test_bad_fused_outputs(runtime, widths, modes, sizes, error):
+    layer = runtime.linear.MergedColumnParallelLinear()
+    layer.tp_size, layer.output_sizes = 2, sizes
+    with pytest.raises(ValueError, match=error):
+        create(runtime, layer, [leaf(n=512)], widths=widths, partition_modes=modes)
+
+
+def test_fused_replicated(runtime, ext):
+    for layer, modes in ((runtime.linear.ReplicatedLinear(), None),
+                         (runtime.linear.MergedColumnParallelLinear(), ("replicated",))):
+        layer.tp_size, layer.tp_rank = 3, 2
+        layer.output_sizes, layer.shard_ids = [64, 192], (0, 1)
+        s = leaf()
+        method = create(runtime, layer, [s], widths=[64, 64], partition_modes=modes)
+        check_fused(layer, method, s, [(0, 128)], 128, ext)
+
+
+@pytest.mark.parametrize("rank", range(4))
+def test_fused_alignment_all_ranks(runtime, rank):
+    for h in (32, 64):
+        layer, widths = qkv_layer(runtime, 4, rank, 2, h, h)
+        with pytest.raises(ValueError, match="block_size=128.*dim=1.*tp_size=4"):
+            create(runtime, layer, [leaf(n=512 + 4 * h)], widths=widths)
+    layer = runtime.linear.MergedColumnParallelLinear()
+    layer.tp_size, layer.tp_rank = 4, rank
+    with pytest.raises(ValueError, match="block_size=128.*dim=1.*tp_size=4"):
+        create(runtime, layer, [leaf(n=640)], widths=[64, 128], partition_modes=("replicated", "column"))
 
 
 def test_quantized_head_tie_weights(runtime):
@@ -293,16 +483,21 @@ def test_aux_rank(runtime, ext):
     assert method.apply(layer, torch.zeros(1, 128, dtype=torch.half)).shape == (1, 1024)
 
 
-def test_row_rank(runtime, ext):
-    layer = runtime.linear.RowParallelLinear()
-    layer.tp_size, layer.tp_rank = 2, 1
-    spec = leaf(d=256)
-    method = create(runtime, layer, [spec])
-    load(layer, spec)
-    method.process_weights_after_loading(layer)
-    assert layer._pqx_trellis_0[0, 0, 0].item() == 3072
-    assert layer._pqx_suh_0[0].item() == 128
-    assert layer._pqx_svh_0[0].item() == 0
+@pytest.mark.parametrize("size", [2, 3, 4, 8])
+def test_row_rank(runtime, ext, size):
+    spec = leaf(d=128 * size)
+    whole = torch.arange(3072 * size, dtype=torch.int32).short().view(size, 8, 8, 48)
+    for rank in range(size):
+        layer = runtime.linear.RowParallelLinear()
+        layer.tp_size, layer.tp_rank = size, rank
+        method = create(runtime, layer, [spec])
+        load(layer, spec)
+        method.process_weights_after_loading(layer)
+        assert torch.equal(layer._pqx_trellis_0, whole[rank])
+        assert torch.equal(layer._pqx_suh_0, torch.arange(128, dtype=torch.half) + 128 * rank)
+        assert torch.equal(layer._pqx_svh_0, torch.arange(128, dtype=torch.half))
+        with pytest.raises(ValueError, match=f"block_size=128.*dim=0.*tp_size={size}"):
+            create(runtime, layer, [leaf(d=ops.pad_128(64 * size))], d=64)
 
 
 def test_prefill_modes(runtime, ext):
@@ -483,3 +678,11 @@ def test_rtq1_linear(runtime, ext, tmp_path, monkeypatch, case):
     expected = (x.double() * u.double() * v.double()).bfloat16()
     assert torch.equal(result, expected)
     assert calls == ([] if case == "zero" else [sides if case in ("in_only", "wide") else "fused"])
+
+
+def test_partial_qkv_head_attrs(runtime):
+    layer = runtime.linear.QKVParallelLinear()
+    layer.tp_size, layer.tp_rank, layer.num_kv_head_replicas = 2, 0, 2
+    layer.head_size = 64
+    with pytest.raises(ValueError, match="incomplete QKV head attributes"):
+        create(runtime, layer, [leaf(n=384, logical_shape=(128, 384))], widths=[128, 64, 64])

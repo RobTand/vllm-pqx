@@ -1,16 +1,16 @@
-"""Keep a separate packed matrix and pair of scales for each projection."""
+"""Keep one packed matrix and pair of scales per checkpoint leaf."""
 
 from typing import NamedTuple
 
 import torch
 from torch import nn
-from vllm.model_executor.layers.linear import LinearMethodBase, ReplicatedLinear, RowParallelLinear
+from vllm.model_executor.layers.linear import LinearMethodBase, QKVParallelLinear, ReplicatedLinear, RowParallelLinear
 from vllm.model_executor.utils import set_weight_attrs
 
-from . import ops
+from . import ops, tp_spans
 from ._runtime import env_with_fallback
 from .hints import resolve_compute_hint
-from .spec_ext import PAD_TO, factor_bf16_scales
+from .spec_ext import PAD_TO, factor_bf16_scales, require
 
 
 class _Projection(NamedTuple):
@@ -44,27 +44,56 @@ class PqxLinearMethod(LinearMethodBase):
             raise ValueError("cannot tie quantized lm_head to embed_tokens")
         return layer
 
-    def _partition(self, layer, i, spec, d, n):
+    def _check_outputs(self, layer, widths, full, modes, size, replicas):
+        if isinstance(layer, QKVParallelLinear):
+            attrs = ("head_size", "total_num_heads", "total_num_kv_heads", "num_heads", "num_kv_heads")
+            present = [hasattr(layer, a) for a in attrs]
+            if not any(present):
+                return
+            require(all(present), f"{self.prefix} incomplete QKV head attributes")
+            h, total, kv, q, local = (getattr(layer, a) for a in attrs)
+            v = getattr(layer, "v_head_size", None)
+            v = h if v is None else v
+            require(all(type(n) is int and n > 0 for n in (h, total, kv, q, local, v)),
+                    f"{self.prefix} invalid QKV head dimensions")
+            # QKV output_sizes counts KV replicas. Check the physical widths against the head counts.
+            require(widths == (q * h, local * h, local * v) and full == (total * h, kv * h, kv * v)
+                    and local * size == kv * replicas and min(local, replicas) == 1,
+                    f"{self.prefix} QKV widths or KV replicas do not match head counts")
+        elif (sizes := getattr(layer, "output_sizes", None)) is not None:
+            require(len(sizes) == len(widths) and all(
+                mode == "kv" or actual == n or (mode == "replicated" and actual == n * size)
+                for actual, n, mode in zip(sizes, full, modes)), f"{self.prefix} output_sizes mismatch")
+
+    def _partition(self, layer, spec, widths, modes):
         size, rank = getattr(layer, "tp_size", 1), getattr(layer, "tp_rank", 0)
-        mode = self.partition_modes[i]
-        partitions = size
-        if mode == "kv":
-            replicas = getattr(layer, "num_kv_head_replicas", 1)
-            if replicas <= 0 or size % replicas:
-                raise ValueError(f"{self.prefix} invalid KV replicas")
-            rank, partitions = rank // replicas, size // replicas
-        elif mode == "replicated":
-            rank, partitions = 0, 1
-        dim, width = (0, d) if mode == "row" else (1, n)
-        first = rank * width
-        last = first + width
-        if size > 1 and mode != "replicated" and (first % PAD_TO or width % PAD_TO):
-            raise ValueError(f"{self.prefix} needs 128 alignment dim={dim} first={first} last={last} tp_size={size}")
-        full = (d * partitions, n) if mode == "row" else (d, n * partitions)
+        tp_spans.require_tp(rank, size)
+        replicas = getattr(layer, "num_kv_head_replicas", 1)
+        dim = 0 if modes == ("row",) else 1
+        local = widths if dim else (self.d,)
+        full_widths = tuple(n * tp_spans.partition_count(mode, size, replicas) for n, mode in zip(local, modes))
+        segments = tp_spans.partition_segments(full_widths, modes, rank, size, num_kv_head_replicas=replicas)
+        if len(widths) > 1:
+            self._check_outputs(layer, widths, full_widths, modes, size, replicas)
+        total = sum(full_widths)
+
+        def unaligned(first, width):
+            raise ValueError(f"{self.prefix} needs block_size={PAD_TO} alignment dim={dim} first={first} "
+                             f"last={first + width} tp_size={size}. Use shard offsets and widths divisible "
+                             f"by {PAD_TO} or replicate the layer or KV segment")
+
+        # Test every split boundary before merging adjacent ranges, even on ranks that hide it.
+        base = 0
+        for (first, width), full in zip(segments, full_widths):
+            if full > width and (base % PAD_TO or width % PAD_TO):
+                unaligned(first, width)
+            base += full
+        ranges = tuple((first, ops.pad_128(first + width)) for first, width in tp_spans.coalesce_segments(segments))
+        full = (self.d, total) if dim else (total, widths[0])
         if ((spec.in_pad, spec.out_pad) != tuple(map(ops.pad_128, full))
                 or (spec.logical_shape and tuple(spec.logical_shape) != full)):
             raise ValueError(f"{spec.name} shape does not match {full}")
-        return dim, first, ops.pad_128(last)
+        return dim, ranges
 
     def create_weights(self, layer, input_size_per_partition, output_partition_sizes,
                        input_size, output_size, params_dtype, **extra_weight_attrs):
@@ -74,22 +103,33 @@ class PqxLinearMethod(LinearMethodBase):
             padding = layer.num_embeddings_padded - layer.num_embeddings
         if padding:
             raise ValueError(f"{self.prefix} unsupported padding_size={padding}")
-        if self.partition_modes is None:
-            mode = "row" if isinstance(layer, RowParallelLinear) else (
-                "replicated" if isinstance(layer, ReplicatedLinear) else "column")
-            self.partition_modes = (mode,) * len(self.leaf_specs)
-        if len(self.leaf_specs) == 1 and len(output_partition_sizes) > 1:
-            if getattr(layer, "tp_size", 1) > 1 and self.partition_modes != ("replicated",):
-                raise NotImplementedError(f"{self.prefix} single-leaf multi-output linear requires tp_size=1")
-            output_partition_sizes = (sum(output_partition_sizes),)
-        if not len(self.partition_modes) == len(self.leaf_specs) == len(output_partition_sizes):
+        widths = tuple(output_partition_sizes)
+        require(widths and all(type(n) is int and n > 0 for n in (input_size_per_partition, *widths)),
+                f"{self.prefix} invalid partition width")
+        count = len(widths)
+        fused = len(self.leaf_specs) == 1 and count > 1
+        modes = self.partition_modes
+        # ("column",) from config._components asks to derive fused segment modes from the layer type.
+        if modes is None or (fused and modes == ("column",)):
+            if isinstance(layer, QKVParallelLinear) and count == 3:
+                modes = ("column", "kv", "kv")
+            else:
+                mode = "row" if isinstance(layer, RowParallelLinear) else (
+                    "replicated" if isinstance(layer, ReplicatedLinear) else "column")
+                modes = (mode,) * count
+        elif fused and modes == ("replicated",):
+            modes *= count
+        if len(modes) != count or (not fused and len(self.leaf_specs) != count):
             raise ValueError(f"{self.prefix} component count mismatch")
-        self.d, self.ns = input_size_per_partition, tuple(output_partition_sizes)
+        require(not fused or "row" not in modes, f"{self.prefix} row partition cannot split fused outputs")
+        self.partition_modes = tuple(modes)
+        self.d, self.ns = input_size_per_partition, (sum(widths),) if fused else widths
         self.in_pad, self.params_dtype = ops.pad_128(self.d), params_dtype
         self.slices, self.expected = [], {}
         for i, (s, n) in enumerate(zip(self.leaf_specs, self.ns)):
             kinds = ops.wire_kinds(s)
-            self.slices.append(self._partition(layer, i, s, self.d, n))
+            self.slices.append(self._partition(layer, s, widths if fused else (n,),
+                                               self.partition_modes if fused else (modes[i],)))
             for kind, norm in kinds.items():
                 self.expected[kind, i] = norm
         layer._pqx_loaded_shards = set()

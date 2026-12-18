@@ -17,7 +17,7 @@ from .spec_ext import (COMPAT_QUANT_METHOD, LEAF_TRELLIS_FORMATS, NATIVE_FORMATS
 from .stacked_linear import StackedLinearSpec, lookup_stacked_linear
 
 
-def _components(layer, prefix, mapping):
+def _components(layer, prefix, mapping, leaves):
     parent, dot, name = prefix.rpartition(".")
     spec = lookup_stacked_linear(layer)
     if spec is None:
@@ -29,6 +29,13 @@ def _components(layer, prefix, mapping):
             spec = StackedLinearSpec(names, ("column",) * len(names), "merged")
         else:
             return [prefix], None
+        if prefix in leaves and spec.components != (name,):
+            if any(parent + dot + part in leaves for part in spec.components):
+                kind = "QKV" if spec.kind == "qkv" else "merged"
+                raise ValueError(f"{prefix} ambiguous fused and split {kind} leaves")
+            if leaves[prefix].quant_format in NATIVE_FORMATS:
+                raise NotImplementedError(f"{prefix} unsupported fused native projection")
+            return [prefix], StackedLinearSpec((name,), ("column",), spec.kind)
     return [parent + dot + part for part in spec.components], spec
 
 
@@ -209,7 +216,7 @@ class PqxConfig(QuantizationConfig):
                 self._claimed_modules.add(prefix)
             return method
         elif isinstance(layer, linear.LinearBase):
-            names, stacked = _components(layer, prefix, self.packed_modules_mapping)
+            names, stacked = _components(layer, prefix, self.packed_modules_mapping, leaves)
         else:
             return self._experts(layer, prefix)
         if head and self._tied and prefix not in leaves:
