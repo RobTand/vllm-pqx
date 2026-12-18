@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.so
+*.safetensors
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.cache/
+SHA256SUMS

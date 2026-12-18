@@ -1,0 +1,831 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/RobTand/vllm-pqx/main/docs/pqx_config.schema.json",
+  "title": "PQX v1.0 Quantization Configuration",
+  "description": "Validates config.json[\"quantization_config\"] (summary) and quantization_config.json (summary + tensor_storage) for PQX v1.0 checkpoints (profiles exllamav3-1.7-strict and pqx-1.0).",
+  "type": "object",
+  "if": {
+    "required": ["tensor_storage"]
+  },
+  "then": {
+    "$ref": "#/$defs/quantizationConfigFile"
+  },
+  "else": {
+    "$ref": "#/$defs/quantizationConfigSummary"
+  },
+  "$defs": {
+    "mustUnderstandToken": {
+      "type": "string",
+      "enum": [
+        "per_expert_mixed_k",
+        "split_gate_up_k",
+        "rtq1",
+        "extended_half_rates",
+        "period16_mask",
+        "custom_rotation",
+        "bf16_scales",
+        "native_fp8_fp4",
+        "pad_tensors",
+        "rtq2"
+      ]
+    },
+    "strictDtype": {
+      "type": "string",
+      "enum": [
+        "I8", "U8", "I16", "I32", "I64", "F16", "BF16", "F32",
+        "torch.int8", "torch.uint8", "torch.int16", "torch.int32", "torch.int64",
+        "torch.float16", "torch.bfloat16", "torch.float32"
+      ]
+    },
+    "anyDtype": {
+      "type": "string",
+      "enum": [
+        "I8", "U8", "I16", "I32", "I64", "F16", "BF16", "F32", "F8_E4M3", "F8_E5M2",
+        "torch.int8", "torch.uint8", "torch.int16", "torch.int32", "torch.int64",
+        "torch.float16", "torch.bfloat16", "torch.float32",
+        "torch.float8_e4m3fn", "torch.float8_e5m2"
+      ]
+    },
+    "storedTensor": {
+      "type": "object",
+      "required": ["shape", "n_bytes", "dtype"],
+      "properties": {
+        "shape": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "n_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "dtype": {
+          "$ref": "#/$defs/anyDtype"
+        }
+      },
+      "additionalProperties": false
+    },
+    "strictStoredTensor": {
+      "allOf": [
+        { "$ref": "#/$defs/storedTensor" },
+        {
+          "properties": {
+            "dtype": { "$ref": "#/$defs/strictDtype" }
+          }
+        }
+      ]
+    },
+    "rotation": {
+      "type": "object",
+      "required": ["kind", "block_size", "sides", "scale_dtype"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["hadamard", "none", "orthogonal", "dct"]
+        },
+        "block_size": {
+          "type": "integer",
+          "enum": [0, 64, 128, 256, 512]
+        },
+        "sides": {
+          "type": "string",
+          "enum": ["in_out", "in_only", "out_only", "none"]
+        },
+        "scale_dtype": {
+          "type": "string",
+          "enum": ["fp16", "bf16", "none"]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "kind": { "const": "none" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "properties": {
+              "block_size": { "const": 0 },
+              "sides": { "const": "none" }
+            }
+          },
+          "else": {
+            "properties": {
+              "block_size": { "enum": [64, 128, 256, 512] },
+              "sides": { "enum": ["in_out", "in_only", "out_only"] }
+            }
+          }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "defaultTrellisRotation": {
+      "type": "object",
+      "required": ["kind", "block_size", "sides", "scale_dtype"],
+      "properties": {
+        "kind": { "const": "hadamard" },
+        "block_size": { "const": 128 },
+        "sides": { "const": "in_out" },
+        "scale_dtype": { "const": "fp16" }
+      },
+      "additionalProperties": false
+    },
+    "defaultNativeRotation": {
+      "type": "object",
+      "required": ["kind", "block_size", "sides", "scale_dtype"],
+      "properties": {
+        "kind": { "const": "none" },
+        "block_size": { "const": 0 },
+        "sides": { "const": "none" },
+        "scale_dtype": { "const": "none" }
+      },
+      "additionalProperties": false
+    },
+    "rotationDefaults": {
+      "type": "object",
+      "properties": {
+        "trellis": { "$ref": "#/$defs/rotation" },
+        "exl3": { "$ref": "#/$defs/rotation" },
+        "native": { "$ref": "#/$defs/rotation" }
+      },
+      "additionalProperties": false
+    },
+    "shardAlignment": {
+      "type": "object",
+      "properties": {
+        "header_align_bytes": {
+          "type": "integer",
+          "enum": [4096, 16384, 65536],
+          "default": 16384,
+          "description": "16384 B (16 KiB) recommended for Apple Silicon mmap compatibility; 4096 B minimum."
+        },
+        "tensor_ordering": {
+          "type": "string",
+          "enum": ["tiered_desc", "padded_aligned", "unspecified"],
+          "default": "tiered_desc"
+        },
+        "pad_tensors": {
+          "type": "boolean",
+          "default": false
+        },
+        "tensor_align_bytes": {
+          "type": "integer",
+          "enum": [128, 4096, 16384, 65536],
+          "description": "Optional per-tensor alignment when pad_tensors is true (defaults to header_align_bytes)."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "pad_tensors": { "const": false } }
+          },
+          "then": {
+            "not": { "required": ["tensor_align_bytes"] }
+          }
+        },
+        {
+          "if": {
+            "properties": { "tensor_ordering": { "const": "padded_aligned" } },
+            "required": ["tensor_ordering"]
+          },
+          "then": {
+            "properties": { "pad_tensors": { "const": true } },
+            "required": ["pad_tensors"]
+          }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "computeHint": {
+      "type": "object",
+      "description": "Advisory runtime hints (zero wire bytes; never listed in must_understand). Readers must ignore unknown keys or values.",
+      "properties": {
+        "prefill_activation": {
+          "type": "string",
+          "enum": ["auto", "int8", "fp16", "fp8", "bf16"]
+        },
+        "decode_activation": {
+          "type": "string",
+          "enum": ["auto", "int8", "fp16"]
+        },
+        "out_dtype": {
+          "type": "string",
+          "enum": ["auto", "fp16", "bf16", "fp32"]
+        }
+      },
+      "additionalProperties": true
+    },
+    "calibrationInfo": {
+      "type": "object",
+      "description": "Optional informational-only calibration summary. Must not contain host paths, solver receipts, or internal IDs.",
+      "properties": {
+        "num_samples": { "type": "integer", "minimum": 1 },
+        "seq_len": { "type": "integer", "minimum": 1 },
+        "dataset": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "logicalShape": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "integer", "minimum": 1 },
+        { "type": "integer", "minimum": 1 }
+      ],
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "strictRate": {
+      "type": "number",
+      "enum": [1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8]
+    },
+    "baseLeaf": {
+      "type": "object",
+      "required": ["stored_tensors"],
+      "properties": {
+        "stored_tensors": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "not": { "pattern": "^__(pqx|exl3)_pad__\\." }
+          },
+          "additionalProperties": { "$ref": "#/$defs/storedTensor" }
+        },
+        "compute_hint": { "$ref": "#/$defs/computeHint" }
+      }
+    },
+    "mul1Leaf": {
+      "allOf": [
+        { "$ref": "#/$defs/baseLeaf" },
+        {
+          "required": ["quant_format", "bits_per_weight", "mul1_multiplier"],
+          "properties": {
+            "quant_format": { "enum": ["mul1", "exl3"] },
+            "bits_per_weight": { "$ref": "#/$defs/strictRate" },
+            "mul1_multiplier": { "type": "integer", "const": 2212286765 },
+            "codebook": { "const": "mul1" },
+            "logical_shape": { "$ref": "#/$defs/logicalShape" },
+            "ka": { "type": "integer", "minimum": 1, "maximum": 8 },
+            "period16_mask": { "type": "integer", "enum": [0, 43690] },
+            "tile_words": { "type": "integer", "enum": [16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128] },
+            "rotation": { "$ref": "#/$defs/defaultTrellisRotation" },
+            "stored_tensors": {
+              "propertyNames": {
+                "pattern": "\\.(trellis|ext\\.trellis|suh|svh|su|sv|mul1|bias)$"
+              },
+              "additionalProperties": { "$ref": "#/$defs/strictStoredTensor" }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "rtq1Leaf": {
+      "allOf": [
+        { "$ref": "#/$defs/baseLeaf" },
+        {
+          "required": ["quant_format", "bits_per_weight", "mul1_multiplier"],
+          "properties": {
+            "quant_format": { "const": "rtq1" },
+            "bits_per_weight": {
+              "type": "number",
+              "minimum": 1,
+              "maximum": 8,
+              "multipleOf": 0.0625
+            },
+            "mul1_multiplier": { "type": "integer", "const": 2212286765 },
+            "codebook": { "enum": ["rtq1", "mul1"] },
+            "logical_shape": { "$ref": "#/$defs/logicalShape" },
+            "ka": { "type": "integer", "minimum": 1, "maximum": 8 },
+            "period16_mask": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65534,
+              "description": "16-bit uint16 mask; 0xFFFF is forbidden for canonical (ka, mask) encoding."
+            },
+            "tile_words": { "type": "integer", "minimum": 16, "maximum": 128 },
+            "rotation": {
+              "allOf": [
+                { "$ref": "#/$defs/rotation" },
+                { "properties": { "scale_dtype": { "enum": ["fp16", "bf16"] } } }
+              ]
+            },
+            "stored_tensors": {
+              "propertyNames": {
+                "pattern": "\\.(ext\\.trellis|suh|svh|mul1|bias)$"
+              },
+              "additionalProperties": { "$ref": "#/$defs/strictStoredTensor" }
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": { "ka": { "const": 8 } },
+                "required": ["ka"]
+              },
+              "then": {
+                "properties": { "period16_mask": { "const": 0 } }
+              }
+            }
+          ]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "rtq2Leaf": {
+      "description": "Reserved Phase-3 codebook slot. Must emit .ext.trellis and .rtq2 (not .mul1) and declare rtq2 in must_understand.",
+      "allOf": [
+        { "$ref": "#/$defs/baseLeaf" },
+        {
+          "required": ["quant_format", "bits_per_weight"],
+          "properties": {
+            "quant_format": { "const": "rtq2" },
+            "bits_per_weight": {
+              "type": "number",
+              "minimum": 0.5,
+              "maximum": 8,
+              "multipleOf": 0.0625
+            },
+            "codebook": { "const": "rtq2" },
+            "logical_shape": { "$ref": "#/$defs/logicalShape" },
+            "ka": { "type": "integer", "minimum": 0, "maximum": 8 },
+            "period16_mask": { "type": "integer", "minimum": 0, "maximum": 65534 },
+            "tile_words": { "type": "integer", "minimum": 8, "maximum": 128 },
+            "rtq2_id": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+            "rotation": { "$ref": "#/$defs/rotation" },
+            "stored_tensors": {
+              "propertyNames": {
+                "pattern": "\\.(ext\\.trellis|rtq2|suh|svh|bias)$"
+              },
+              "additionalProperties": { "$ref": "#/$defs/strictStoredTensor" }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "mul1RingLeaf": {
+      "allOf": [
+        { "$ref": "#/$defs/baseLeaf" },
+        {
+          "required": ["quant_format"],
+          "properties": {
+            "quant_format": { "const": "mul1_ring" },
+            "bits_per_weight": { "type": "integer", "minimum": 1, "maximum": 8 },
+            "codebook": { "const": "mul1" },
+            "ring_kind": { "enum": ["embed", "ple"] },
+            "logical_shape": { "$ref": "#/$defs/logicalShape" },
+            "stored_tensors": {
+              "propertyNames": {
+                "pattern": "\\.(trellis|shard_[0-9]+\\.trellis|signs|head_bias|head_offsets|head_vocab_sizes|layer_multipliers)$"
+              },
+              "additionalProperties": { "$ref": "#/$defs/strictStoredTensor" }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "nativeFp8Leaf": {
+      "allOf": [
+        { "$ref": "#/$defs/baseLeaf" },
+        {
+          "required": ["quant_format", "scale_strategy"],
+          "properties": {
+            "quant_format": { "const": "fp8_e4m3" },
+            "bits_per_weight": { "type": "number", "const": 8 },
+            "scale_strategy": { "enum": ["channel", "block"] },
+            "block_structure": {
+              "type": "array",
+              "prefixItems": [
+                { "type": "integer", "const": 128 },
+                { "type": "integer", "const": 128 }
+              ],
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "logical_shape": { "$ref": "#/$defs/logicalShape" },
+            "rotation": { "$ref": "#/$defs/rotation" },
+            "stored_tensors": {
+              "propertyNames": {
+                "pattern": "\\.(weight|ext\\.weight|weight_scale|weight_scale_inv|bias|suh|svh)$"
+              }
+            }
+          },
+          "allOf": [
+            {
+              "if": { "properties": { "scale_strategy": { "const": "block" } }, "required": ["scale_strategy"] },
+              "then": {
+                "required": ["block_structure"],
+                "properties": {
+                  "stored_tensors": {
+                    "propertyNames": { "not": { "pattern": "\\.weight_scale$" } }
+                  }
+                }
+              },
+              "else": {
+                "not": { "required": ["block_structure"] },
+                "properties": {
+                  "stored_tensors": {
+                    "propertyNames": { "not": { "pattern": "\\.weight_scale_inv$" } }
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": { "rotation": { "properties": { "kind": { "not": { "const": "none" } } }, "required": ["kind"] } },
+                "required": ["rotation"]
+              },
+              "then": {
+                "properties": {
+                  "stored_tensors": {
+                    "propertyNames": {
+                      "anyOf": [
+                        { "pattern": "\\.ext\\.weight$" },
+                        { "not": { "pattern": "\\.weight$" } }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "nativeMxLeaf": {
+      "allOf": [
+        { "$ref": "#/$defs/baseLeaf" },
+        {
+          "required": ["quant_format", "scale_strategy", "group_size"],
+          "properties": {
+            "quant_format": { "enum": ["mxfp8_e4m3", "mxfp8_e5m2", "mxfp4"] },
+            "bits_per_weight": { "type": "number", "enum": [4, 8] },
+            "scale_strategy": { "const": "group" },
+            "group_size": { "type": "integer", "const": 32 },
+            "logical_shape": { "$ref": "#/$defs/logicalShape" },
+            "rotation": { "$ref": "#/$defs/rotation" },
+            "stored_tensors": {
+              "propertyNames": {
+                "pattern": "\\.(weight|ext\\.weight|weight_packed|ext\\.weight_packed|weight_scale|bias|suh|svh)$"
+              }
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": { "rotation": { "properties": { "kind": { "not": { "const": "none" } } }, "required": ["kind"] } },
+                "required": ["rotation"]
+              },
+              "then": {
+                "properties": {
+                  "stored_tensors": {
+                    "propertyNames": {
+                      "anyOf": [
+                        { "pattern": "\\.ext\\.(weight|weight_packed)$" },
+                        { "not": { "pattern": "\\.(weight|weight_packed)$" } }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "nativeNvfp4Leaf": {
+      "allOf": [
+        { "$ref": "#/$defs/baseLeaf" },
+        {
+          "required": ["quant_format", "scale_strategy", "group_size"],
+          "properties": {
+            "quant_format": { "const": "nvfp4" },
+            "bits_per_weight": { "type": "number", "const": 4 },
+            "scale_strategy": { "const": "tensor_group" },
+            "group_size": { "type": "integer", "const": 16 },
+            "logical_shape": { "$ref": "#/$defs/logicalShape" },
+            "rotation": { "$ref": "#/$defs/rotation" },
+            "stored_tensors": {
+              "propertyNames": {
+                "pattern": "\\.(weight_packed|ext\\.weight_packed|weight_scale|weight_global_scale|input_global_scale|bias|suh|svh)$"
+              }
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": { "rotation": { "properties": { "kind": { "not": { "const": "none" } } }, "required": ["kind"] } },
+                "required": ["rotation"]
+              },
+              "then": {
+                "properties": {
+                  "stored_tensors": {
+                    "propertyNames": {
+                      "anyOf": [
+                        { "pattern": "\\.ext\\.weight_packed$" },
+                        { "not": { "pattern": "\\.weight_packed$" } }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "unquantizedLeaf": {
+      "allOf": [
+        { "$ref": "#/$defs/baseLeaf" },
+        {
+          "properties": {
+            "quant_format": { "enum": ["fp16", "bf16"] },
+            "bits_per_weight": { "type": "number", "enum": [16, 32] },
+            "logical_shape": { "$ref": "#/$defs/logicalShape" },
+            "stored_tensors": {
+              "propertyNames": {
+                "pattern": "\\.(weight|bias|expert_bias|e_score_correction_bias|trellis|shard_[0-9]+\\.trellis|signs|head_bias|head_offsets|head_vocab_sizes|layer_multipliers)$"
+              },
+              "additionalProperties": { "$ref": "#/$defs/strictStoredTensor" }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "leafDescriptor": {
+      "type": "object",
+      "required": ["stored_tensors"],
+      "allOf": [
+        {
+          "if": { "properties": { "quant_format": { "enum": ["mul1", "exl3"] } }, "required": ["quant_format"] },
+          "then": { "$ref": "#/$defs/mul1Leaf" }
+        },
+        {
+          "if": { "properties": { "quant_format": { "const": "rtq1" } }, "required": ["quant_format"] },
+          "then": { "$ref": "#/$defs/rtq1Leaf" }
+        },
+        {
+          "if": { "properties": { "quant_format": { "const": "rtq2" } }, "required": ["quant_format"] },
+          "then": { "$ref": "#/$defs/rtq2Leaf" }
+        },
+        {
+          "if": { "properties": { "quant_format": { "const": "mul1_ring" } }, "required": ["quant_format"] },
+          "then": { "$ref": "#/$defs/mul1RingLeaf" }
+        },
+        {
+          "if": { "properties": { "quant_format": { "const": "fp8_e4m3" } }, "required": ["quant_format"] },
+          "then": { "$ref": "#/$defs/nativeFp8Leaf" }
+        },
+        {
+          "if": { "properties": { "quant_format": { "enum": ["mxfp8_e4m3", "mxfp8_e5m2", "mxfp4"] } }, "required": ["quant_format"] },
+          "then": { "$ref": "#/$defs/nativeMxLeaf" }
+        },
+        {
+          "if": { "properties": { "quant_format": { "const": "nvfp4" } }, "required": ["quant_format"] },
+          "then": { "$ref": "#/$defs/nativeNvfp4Leaf" }
+        },
+        {
+          "if": {
+            "anyOf": [
+              { "not": { "required": ["quant_format"] } },
+              { "properties": { "quant_format": { "enum": ["fp16", "bf16"] } }, "required": ["quant_format"] }
+            ]
+          },
+          "then": { "$ref": "#/$defs/unquantizedLeaf" }
+        },
+        {
+          "properties": {
+            "quant_format": {
+              "type": "string",
+              "enum": [
+                "mul1", "exl3", "rtq1", "rtq2", "mul1_ring",
+                "fp8_e4m3", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "nvfp4",
+                "fp16", "bf16"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "strictLeafDescriptor": {
+      "allOf": [
+        { "$ref": "#/$defs/leafDescriptor" },
+        {
+          "properties": {
+            "stored_tensors": {
+              "propertyNames": {
+                "not": { "pattern": "\\.ext\\.(trellis|weight|weight_packed)$" }
+              }
+            }
+          }
+        },
+        {
+          "anyOf": [
+            { "not": { "required": ["quant_format"] } },
+            { "properties": { "quant_format": { "enum": ["exl3", "mul1"] } }, "required": ["quant_format"] }
+          ]
+        }
+      ]
+    },
+    "tensorStorage": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "minLength": 1,
+        "not": { "pattern": "^__(pqx|exl3)_pad__\\.|(?:^|\\.)ext$" }
+      },
+      "additionalProperties": { "$ref": "#/$defs/leafDescriptor" }
+    },
+    "quantizationConfigBase": {
+      "type": "object",
+      "required": [
+        "quant_method",
+        "format_version",
+        "compat_profile",
+        "bits",
+        "codebook",
+        "must_understand"
+      ],
+      "properties": {
+        "quant_method": {
+          "type": "string",
+          "enum": ["pqx", "exl3"]
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "format_version": {
+          "type": "string",
+          "const": "1.0"
+        },
+        "compat_profile": {
+          "type": "string",
+          "enum": ["exllamav3-1.7-strict", "pqx-1.0"]
+        },
+        "bits": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 32
+        },
+        "head_bits": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 16
+        },
+        "codebook": {
+          "type": "string",
+          "enum": ["mul1", "rtq1", "rtq2"]
+        },
+        "out_scales": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mtp_bits": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 16
+        },
+        "rotation_defaults": {
+          "$ref": "#/$defs/rotationDefaults"
+        },
+        "shard_alignment": {
+          "$ref": "#/$defs/shardAlignment"
+        },
+        "compute_hint": {
+          "$ref": "#/$defs/computeHint"
+        },
+        "calibration": {
+          "$ref": "#/$defs/calibrationInfo"
+        },
+        "must_understand": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/mustUnderstandToken" },
+          "uniqueItems": true
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "compat_profile": { "const": "exllamav3-1.7-strict" } },
+            "required": ["compat_profile"]
+          },
+          "then": {
+            "properties": {
+              "quant_method": { "enum": ["exl3", "pqx"] },
+              "codebook": { "const": "mul1" },
+              "must_understand": { "maxItems": 0 },
+              "shard_alignment": {
+                "properties": { "pad_tensors": { "const": false } }
+              },
+              "rotation_defaults": {
+                "properties": {
+                  "trellis": { "$ref": "#/$defs/defaultTrellisRotation" },
+                  "exl3": { "$ref": "#/$defs/defaultTrellisRotation" },
+                  "native": { "$ref": "#/$defs/defaultNativeRotation" }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "compat_profile": { "const": "pqx-1.0" } },
+            "required": ["compat_profile"]
+          },
+          "then": {
+            "properties": {
+              "quant_method": { "const": "pqx" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "shard_alignment": {
+                "properties": { "pad_tensors": { "const": true } },
+                "required": ["pad_tensors"]
+              }
+            },
+            "required": ["shard_alignment"]
+          },
+          "then": {
+            "properties": {
+              "must_understand": { "contains": { "const": "pad_tensors" } }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "codebook": { "const": "rtq2" } },
+            "required": ["codebook"]
+          },
+          "then": {
+            "properties": {
+              "must_understand": { "contains": { "const": "rtq2" } }
+            }
+          }
+        }
+      ]
+    },
+    "quantizationConfigSummary": {
+      "allOf": [
+        { "$ref": "#/$defs/quantizationConfigBase" },
+        { "not": { "required": ["tensor_storage"] } }
+      ],
+      "unevaluatedProperties": false
+    },
+    "quantizationConfigFile": {
+      "allOf": [
+        { "$ref": "#/$defs/quantizationConfigBase" },
+        {
+          "required": ["tensor_storage"],
+          "properties": {
+            "tensor_storage": { "$ref": "#/$defs/tensorStorage" }
+          }
+        },
+        {
+          "if": {
+            "properties": { "compat_profile": { "const": "exllamav3-1.7-strict" } },
+            "required": ["compat_profile"]
+          },
+          "then": {
+            "properties": {
+              "tensor_storage": {
+                "additionalProperties": { "$ref": "#/$defs/strictLeafDescriptor" }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "compat_profile": { "const": "exllamav3-1.7-strict" },
+              "quant_method": { "const": "exl3" }
+            },
+            "required": ["compat_profile", "quant_method"]
+          },
+          "then": {
+            "properties": {
+              "tensor_storage": {
+                "additionalProperties": {
+                  "anyOf": [
+                    { "not": { "required": ["quant_format"] } },
+                    { "properties": { "quant_format": { "const": "exl3" } }, "required": ["quant_format"] }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    }
+  }
+}

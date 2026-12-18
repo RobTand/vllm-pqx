@@ -1,0 +1,375 @@
+"""PQX routed experts for vLLM. The router supplies global expert IDs."""
+
+import torch
+from torch import nn
+from vllm.model_executor.layers.fused_moe.fused_moe_method_base import FusedMoEMethodBase
+from vllm.model_executor.utils import set_weight_attrs
+
+from . import ops
+from ._runtime import env_with_fallback
+from .spec_ext import DEFAULT_TRELLIS_ROTATION, PAD_TO, QUANT_FORMAT_EXL3, QUANT_FORMAT_MUL1
+
+# Both native MoE kernels implement tanh-approximate GELU (not exact erf GELU).
+_ACTIVATIONS = {"silu": (0, "silu", True), "gelu_tanh": (1, "gelu", True),
+                "relu2_no_mul": (2, "relu2", False)}
+_PLANES = ("trellis", "suh", "svh")
+MTILE_T1, MTILE_T2, FUSED_ROWS = 16, 32, 256
+
+
+def _local_id(layer, expert_id):
+    mapper = getattr(layer, "_map_global_expert_id_to_local_expert_id", None)
+    return mapper(expert_id) if mapper is not None else expert_id
+
+
+def _keep(layer, name, tensor):
+    layer.register_buffer("_pqx_moe_" + name, tensor, persistent=False)
+    return tensor
+
+
+def _outside_capture(message="PQX MoE plan creation requires execution outside CUDA graph capture"):
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(message)
+
+
+class PqxMoEMethod(FusedMoEMethodBase):
+    is_monolithic = supports_eplb = False
+
+    def __init__(self, moe, expert_leaves, *, prefix="", config=None, mixed_moe_ext=None):
+        super().__init__(moe)
+        self.prefix, self.config, self.mixed_moe_ext = prefix, config, mixed_moe_ext
+        self.leaves, self.shards = expert_leaves, {}
+        self.global_num_experts, self.local_num_experts = moe.num_experts, moe.num_local_experts
+        self.topk = moe.experts_per_token
+        if not 0 < self.local_num_experts <= self.global_num_experts or not 1 <= self.topk <= 32:
+            raise ValueError(f"{prefix} invalid expert count or topk (PQX gather supports 1..32)")
+        activation = getattr(moe.activation, "value", moe.activation)
+        if activation not in _ACTIVATIONS:
+            raise NotImplementedError(f"{prefix} unsupported activation {activation}")
+        self.act_id, self.act_name, self.gated = _ACTIVATIONS[activation]
+        self.bsz_max = min(32, 256 // self.topk)
+
+    def get_fused_moe_quant_config(self, layer):
+        return None
+
+    def bind(self, layer):
+        """Check the full expert group before the config claims any leaves."""
+        for owner in (layer, self.moe, getattr(self.moe, "moe_parallel_config", None)):
+            for key in ("has_bias", "apply_router_weight_on_input", "enable_eplb"):
+                if getattr(owner, key, False):
+                    raise NotImplementedError(f"{self.prefix} unsupported {key}")
+            for key in ("swiglu_limit", "swiglu_alpha", "swiglu_beta"):
+                if getattr(owner, key, None) is not None:
+                    raise NotImplementedError(f"{self.prefix} unsupported {key}")
+        up = getattr(layer, "ckpt_up_proj_name", "up_proj" if self.gated else None)
+        if self.gated != (up is not None) or self.gated != self.moe.is_act_and_mul:
+            raise ValueError(f"{self.prefix} activation and up projection disagree")
+        roles = {"w1": getattr(layer, "ckpt_gate_proj_name", "gate_proj"),
+                 "w2": getattr(layer, "ckpt_down_proj_name", "down_proj")}
+        if self.gated:
+            roles["w3"] = up
+        shards, rates = {}, []
+        for e in range(self.global_num_experts):
+            for role, proj in roles.items():
+                name = f"{self.prefix}.{e}.{proj}"
+                s = self.leaves.get(name)
+                if s is None:
+                    raise ValueError(f"missing expert leaf {name}")
+                if s.has_bias:
+                    raise NotImplementedError(f"{name} expert bias")
+                if (s.is_ring_embedding or not s.has_mul1 or s.rotation != DEFAULT_TRELLIS_ROTATION
+                        or s.quant_format not in (QUANT_FORMAT_MUL1, QUANT_FORMAT_EXL3)):
+                    raise ValueError(f"{name} expected a mul1 expert projection")
+                shards[role, e] = s, ops.wire_kinds(s)
+            gu = shards["w1", e][0].bits_per_weight
+            if self.gated and gu != shards["w3", e][0].bits_per_weight:
+                raise ValueError(f"{self.prefix}.{e} K_gate != K_up")
+            rates.append((round(2 * gu), round(2 * shards["w2", e][0].bits_per_weight)))
+        if len(shards) != len(self.leaves) or len(set(roles.values())) != len(roles):
+            raise ValueError(f"{self.prefix} unexpected expert projections")
+        self.is_mixed = len(set(rates)) > 1
+        if self.is_mixed:
+            if self.config and "per_expert_mixed_k" not in self.config.checkpoint.must_understand:
+                raise ValueError(f"{self.prefix} undeclared per_expert_mixed_k")
+            if self.mixed_moe_ext is None:
+                self.mixed_moe_ext = ops.get_mixed_moe_ext()
+        self.roles, self.shards, self.rates = roles, shards, rates
+
+    def _capture_hint(self):
+        limit = self.decode_max_b if self.is_mixed else self.bsz_max
+        extra = (f", raise PQX_MOE_MAX_B up to {self.bsz_max},"
+                 if self.is_mixed and limit < self.bsz_max else "")
+        return limit, f"pass --max-cudagraph-capture-size {limit}{extra} or --enforce-eager"
+
+    def _check_capture_limit(self):
+        try:
+            from vllm.config import get_current_vllm_config_or_none
+        except ImportError:
+            return
+        cfg = get_current_vllm_config_or_none()
+        if cfg is None or getattr(getattr(cfg, "model_config", None), "enforce_eager", False):
+            return
+        cc = getattr(cfg, "compilation_config", None)
+        if cc is None:
+            return
+        mode = getattr(cc, "cudagraph_mode", None)
+        if mode is None or getattr(mode, "name", None) == "NONE" or getattr(mode, "value", mode) == 0:
+            return
+        sizes = getattr(cc, "cudagraph_capture_sizes", None)
+        peak = max(sizes, default=0) if sizes is not None else getattr(cc, "max_cudagraph_capture_size", None)
+        limit, hint = self._capture_hint()
+        if peak is not None and peak > limit:
+            raise ValueError(f"{self.prefix} CUDA graph capture size {peak} exceeds PQX MoE decode limit {limit}; {hint}")
+
+    def create_weights(self, layer, num_experts, hidden_size, intermediate_size_per_partition,
+                       params_dtype, **extra_weight_attrs):
+        if not self.shards:
+            self.bind(layer)
+        if self.is_mixed:
+            self.decode_max_b = int(env_with_fallback("PQX_MOE_MAX_B", "EXL3_MOE_OPTIONB_MAX_B", "8"))
+            if not 1 <= self.decode_max_b <= self.bsz_max:
+                raise ValueError(f"PQX_MOE_MAX_B must be in 1..{self.bsz_max}")
+        self._check_capture_limit()
+        size, rank = getattr(self.moe, "tp_size", 1), getattr(self.moe, "tp_rank", 0)
+        width = intermediate_size_per_partition
+        if num_experts != self.local_num_experts or width <= 0 or not 0 <= rank < size:
+            raise ValueError(f"{self.prefix} invalid local expert count or TP partition")
+        if hidden_size <= 0 or hidden_size % 4:
+            raise ValueError(f"{self.prefix} hidden_size must be a positive multiple of 4")
+        self.first = rank * width
+        if size > 1 and (width % PAD_TO or self.first % PAD_TO):
+            raise ValueError(f"{self.prefix} MoE TP split requires 128 alignment")
+        self.hidden_size, self.hi, self.inter = hidden_size, ops.pad_128(hidden_size), ops.pad_128(width)
+        params = {}
+        for (role, _), (s, kinds) in self.shards.items():
+            full = (width * size, hidden_size) if role == "w2" else (hidden_size, width * size)
+            if ((s.in_pad, s.out_pad) != tuple(map(ops.pad_128, full))
+                    or (s.logical_shape and tuple(s.logical_shape) != full)):
+                raise ValueError(f"{s.name} shape does not match {full}")
+            group = "w2" if role == "w2" else "w13"
+            for kind in kinds:
+                params[group, kind] = ops.WIRE_DTYPES[kind]
+        layer._pqx_ready = False
+        self.loaded = set()
+        for (group, kind), dtype in params.items():
+            param = nn.Parameter(torch.empty(0, dtype=dtype), requires_grad=False)
+            set_weight_attrs(param, {"weight_loader": self._loader(layer, group, kind)})
+            layer.register_parameter(f"{group}_{kind}", param)
+
+    def _loader(self, layer, group, kind):
+        def weight_loader(param, loaded_weight, weight_name="", shard_id=None, expert_id=None, return_success=False):
+            if type(expert_id) is not int or not 0 <= expert_id < self.global_num_experts:
+                raise ValueError(f"{self.prefix} invalid expert_id {expert_id}")
+            local = _local_id(layer, expert_id)
+            if local == -1:
+                return False
+            if (not 0 <= local < self.local_num_experts or shard_id not in self.roles
+                    or (group == "w2") != (shard_id == "w2")):
+                raise ValueError(f"{self.prefix} invalid {group} shard {shard_id} for expert {expert_id}")
+            s, kinds = self.shards[shard_id, expert_id]
+            if kind not in kinds:
+                raise ValueError(f"{s.name} unexpected {kind} shard")
+            norm = kinds[kind]
+            key = shard_id, norm, local
+            if key in self.loaded:
+                raise ValueError(f"{s.name} duplicate {kind} shard")
+            dim = 0 if group == "w2" else 1
+            t = ops.load_shard(param, loaded_weight, s, kind, norm, dim, self.first, self.first + self.inter)
+            _keep(layer, f"{shard_id}_{norm}_{local}", t)
+            self.loaded.add(key)
+            return True if return_success else None
+        return weight_loader
+
+    def process_weights_after_loading(self, layer):
+        local = range(self.local_num_experts)
+        missing = {(r, k, i) for r in self.roles for k in (*_PLANES, "mul1") for i in local} - self.loaded
+        if missing:
+            raise ValueError(f"{self.prefix} missing {len(missing)} expert shards including {min(missing)}")
+        if self.config:
+            self.config.verify_complete_consumption()
+        if self.is_mixed:
+            _outside_capture()
+        device = layer.w2_trellis.device
+        g2l = [_local_id(layer, e) for e in range(self.global_num_experts)]
+        if sorted(i for i in g2l if i != -1) != list(local):
+            raise ValueError(f"{self.prefix} invalid global to local expert map")
+        _keep(layer, "g2l", torch.tensor(g2l, dtype=torch.long, device=device))
+        rates = [rate for i, rate in sorted(zip(g2l, self.rates)) if i != -1]
+        tables = {}
+        for role in self.roles:
+            for kind in _PLANES:
+                buffers = [getattr(layer, f"_pqx_moe_{role}_{kind}_{i}") for i in local]
+                if any(t.device != device for t in buffers):
+                    raise ValueError(f"{self.prefix} {role}_{kind} must be on {device}")
+                tables[role, kind] = torch.tensor([t.data_ptr() for t in buffers], dtype=torch.long, device=device)
+        order = ("w1", "w3" if self.gated else "w1", "w2")
+        self.ptrs = {f"{p}_{k}": _keep(layer, f"{p}_{k}", tables[r, k])
+                     for p, r in zip("gud", order) for k in _PLANES}
+        self._prefill = _SingleSortPrefill(self, device, rates)
+        if self.is_mixed:
+            self._mixed_plan(device, rates)
+        else:
+            self.k_gu, self.k_d = (k / 2 for k in rates[0])
+            self._prepare_coop(layer, device)
+        layer._pqx_ready = True
+
+    def _mixed_plan(self, device, rates):
+        self.mixed_moe_mode = env_with_fallback("PQX_MOE_MODE", "EXL3_MOE_OPTIONB_MODE", "auto")
+        gu, down = (torch.tensor(col, dtype=torch.uint8, device=device) for col in zip(*rates))
+        plan = getattr(self.mixed_moe_ext, "MixedRateMoEPlan", None) or self.mixed_moe_ext.OptionBMoePlan
+        self.mixed_moe_plan = plan(
+            Hi=self.hi, H=self.hidden_size, I=self.inter, Ho=self.hi, H_out=self.hidden_size,
+            E=self.local_num_experts, topk_max=self.topk, max_bsz=self.decode_max_b, **self.ptrs,
+            k2_gate=gu, k2_up=gu, k2_down=down, g_bias=None, u_bias=None, d_bias=None,
+            act=self.act_name, act_limit=0.0, act_limit2=0.0, gated=self.gated)
+
+    def _prepare_coop(self, layer, device):
+        rows, slots = self.bsz_max, self.bsz_max * self.topk
+        def scratch(name, width, dtype=torch.half, n=slots):
+            return _keep(layer, name, torch.empty((n, width), dtype=dtype, device=device))
+
+        length = slots * (self.inter // PAD_TO) + rows * (self.hi // PAD_TO) + 2 * slots + 3
+        self.work = (scratch("had_g", self.hi), scratch("had_u", self.hi),
+                     scratch("gu_g", self.inter), scratch("gu_u", self.inter), scratch("act_out", self.inter),
+                     scratch("d_out", self.hi, torch.float32),
+                     _keep(layer, "coop_ctr", torch.zeros(length, dtype=torch.int32, device=device)),
+                     scratch("out_buf", self.hi, torch.float32, rows))
+        if device.type == "cuda":
+            seen = self.config._warm_moe_keys if self.config else set()
+            for m in ops.CAPTURE_SIZES:
+                key = (self.hi, self.inter, self.hi, self.k_gu, self.k_d, self.act_id, self.gated,
+                       self.local_num_experts, self.topk, m, device)
+                if m <= rows and key not in seen:
+                    x = torch.zeros((m, self.hidden_size), dtype=torch.half, device=device)
+                    ids = torch.zeros((m, self.topk), dtype=torch.long, device=device)
+                    self._coop(x, ids, torch.ones_like(ids, dtype=torch.half))
+                    seen.add(key)
+
+    def _coop(self, x, sel, rw):
+        ops.get_ext().exl3_moe_coop(
+            x, sel, rw, 0, self.local_num_experts, self.hi, *self.ptrs.values(), None, None, None,
+            self.k_gu, self.k_gu, self.k_d, False, True, self.act_id, 0.0, 0.0, self.gated,
+            *self.work, None, None)
+        return self.work[-1][:len(x), :self.hidden_size]
+
+    def apply(self, layer, x, topk_weights, topk_ids, shared_experts=None, shared_experts_input=None):
+        if not getattr(layer, "_pqx_ready", False):
+            raise ValueError(f"{self.prefix} weights are not ready")
+        if x.ndim != 2 or x.shape[1] != self.hidden_size or x.dtype not in (torch.half, torch.bfloat16):
+            raise ValueError(f"{self.prefix} expected FP16 or BF16 input of width {self.hidden_size}")
+        bsz = x.shape[0]
+        if not bsz:
+            return x.new_empty((0, self.hidden_size))
+        if (topk_ids.shape != (bsz, self.topk) or topk_weights.shape != topk_ids.shape
+                or not (x.device == topk_ids.device == topk_weights.device == layer._pqx_moe_g2l.device)):
+            raise ValueError(f"{self.prefix} expected routing tensors of shape {(bsz, self.topk)} on {x.device}")
+        # A nonlinear expert cannot undo a scale applied to its input.
+        x16 = x.float().clamp(-65504.0, 65504.0).half() if x.dtype == torch.bfloat16 else x
+        x16 = x16.resolve_neg().contiguous()
+        if x16.data_ptr() % 8:
+            x16 = x16.clone()
+        sel = topk_ids.long()
+        valid = (sel >= 0) & (sel < self.global_num_experts)
+        local = layer._pqx_moe_g2l[sel.clamp(0, self.global_num_experts - 1)]
+        sel = torch.where(valid, local, -1).contiguous()
+        rw = topk_weights.half().resolve_neg().contiguous()
+        if self.is_mixed and bsz <= self.decode_max_b:
+            out = x.new_empty((bsz, self.hidden_size), dtype=torch.float32)
+            self.mixed_moe_plan.run(x16, sel, rw, out, self.mixed_moe_mode)
+        elif not self.is_mixed and bsz <= self.bsz_max:
+            out = self._coop(x16, sel, rw)
+        else:
+            out = self._prefill(x16, sel, rw)
+        return out.to(x.dtype)
+
+
+def _fused_order(counts, lo, hi, device):
+    active = [i for i, n in enumerate(counts) if lo <= n <= hi]
+    active.sort(key=counts.__getitem__, reverse=True)
+    return torch.tensor(active, dtype=torch.int32, device=device)
+
+
+class _SingleSortPrefill:
+    """Sort all assignments once per chunk. Each rate uses a slice of that order."""
+
+    def __init__(self, method, device, rates):
+        self.hi, self.inter, self.topk, self.act = method.hi, method.inter, method.topk, method.act_id
+        self.capture_limit, self.capture_hint = method._capture_hint()
+        self.buckets, self.temp = [], None
+        groups = {}
+        for i, pair in enumerate(rates):
+            groups.setdefault(pair, []).append(i)
+        perm = [0] * len(rates)
+        start = 0
+        for (gu, down), ids in sorted(groups.items()):
+            for j, i in enumerate(ids, start):
+                perm[i] = j
+            tables = tuple(method.ptrs.values())
+            if len(groups) > 1:
+                index = torch.tensor(ids, dtype=torch.long, device=device)
+                if not method.gated:
+                    tables = tables[3:]
+                tables = tuple(t.index_select(0, index) for t in tables)
+                if not method.gated:
+                    tables = tables[:3] + tables
+            self.buckets.append((start, start + len(ids), gu / 2, down / 2, tables))
+            start += len(ids)
+        self.local_to_perm = torch.tensor(perm, dtype=torch.long, device=device)
+
+    def __call__(self, x, sel, rw):
+        _outside_capture(
+            f"PQX MoE prefill (batch {len(x)} > decode limit {self.capture_limit}) cannot run inside "
+            f"CUDA graph capture; {self.capture_hint}")
+        ext = ops.get_ext()
+        width = x.shape[1]
+        if width < self.hi:
+            x = nn.functional.pad(x, (0, self.hi - width))
+        if self.temp is None:
+            c = int(ext.exl3_moe_max_concurrency(x.device.index or 0))
+            self.temp = tuple(x.new_empty((c, FUSED_ROWS, w)) for w in (self.hi, self.hi, self.inter, self.inter))
+            self.scratch = x.new_empty((FUSED_ROWS * self.topk, self.hi), dtype=torch.float32)
+            self.zero1 = sel.new_zeros(1)
+        out = torch.zeros_like(x, dtype=torch.float32)
+        for start in range(0, len(x), FUSED_ROWS):
+            chunk = slice(start, start + FUSED_ROWS)
+            self._chunk(ext, x[chunk], out[chunk], sel[chunk], rw[chunk])
+        return out[:, :width]
+
+    def _chunk(self, ext, x, out, sel, rw):
+        experts = len(self.local_to_perm)
+        ids, weights = sel.flatten(), rw.flatten()
+        valid = (ids >= 0) & (ids < experts) & (weights != 0)
+        flat = torch.where(valid, self.local_to_perm[ids.clamp(0, experts - 1)], experts)
+        count = ids.new_zeros(experts + 1).scatter_add_(0, flat, torch.ones_like(ids))
+        starts = (count.cumsum(0) - count)[:experts]
+        counts = count[:experts].cpu().tolist()
+        if max(counts) > FUSED_ROWS:
+            if len(x) == 1:
+                raise ValueError("one token exceeds the PQX prefill row capacity")
+            mid = len(x) // 2
+            for part in (slice(mid), slice(mid, None)):
+                self._chunk(ext, x[part], out[part], sel[part], rw[part])
+            return
+        a = len(flat)
+        if a > len(self.scratch):
+            self.scratch = self.scratch.new_empty((a, self.hi))
+        scratch = self.scratch[:a]
+        order = flat.argsort(stable=True)
+        tokens, sorted_rw = order // self.topk, weights[order].contiguous()
+        inv = torch.empty_like(order).scatter_(0, order, torch.arange(a, device=x.device))
+        offset = 0
+        for begin, end, gu, down, tables in self.buckets:
+            rows = counts[begin:end]
+            total = sum(rows)
+            if not total:
+                continue
+            slots = slice(offset, offset + total)
+            offset += total
+            bins = torch.cat((count[begin:end], self.zero1))
+            for lo, hi, tile in ((MTILE_T2 + 1, FUSED_ROWS, 64), (MTILE_T1 + 1, MTILE_T2, 32), (1, MTILE_T1, 16)):
+                active = sum(lo <= n <= hi for n in rows)
+                if active:
+                    priority = _fused_order(rows, lo, hi, x.device) if tile == 64 else None
+                    ext.exl3_moe(x, out, bins, tokens[slots], sorted_rw[slots], *self.temp, self.act,
+                                 gu, gu, down, *tables, False, True, False, True, False, True,
+                                 0.0, 0.0, active, scratch, starts[begin:end], lo, hi, tile, priority)
+        ext.exl3_moe_gather(out, scratch, flat, inv, starts, starts, (count[:experts] > 0).long(), sorted_rw)

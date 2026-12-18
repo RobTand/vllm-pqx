@@ -1,0 +1,169 @@
+"""Only the vLLM interfaces used by the plugin."""
+
+import os
+import sys
+from types import ModuleType, SimpleNamespace
+
+import pytest
+import torch
+
+import vllm_pqx
+from vllm_pqx import ops
+
+
+@pytest.fixture(autouse=True)
+def isolate_runtime_settings(monkeypatch):
+    for key in tuple(os.environ):
+        if key.startswith(("PQX_", "EXL3_")) and key != "PQX_TEST_TRACKED_FILES":
+            monkeypatch.delenv(key)
+
+
+@pytest.fixture
+def runtime(monkeypatch):
+    def module(name, **attrs):
+        parent, _, part = name.rpartition(".")
+        mod = ModuleType(name)
+        mod.__dict__.update(attrs)
+        monkeypatch.setitem(sys.modules, name, mod)
+        if parent:
+            if parent not in sys.modules:
+                module(parent)
+            setattr(sys.modules[parent], part, mod)
+        return mod
+
+    class LinearBase(torch.nn.Module):
+        tp_size, tp_rank = 1, 0
+
+    class Column(LinearBase):
+        pass
+
+    class Stacked(Column):
+        def __init__(self):
+            super().__init__()
+            self.loaded_shard_ids = {}
+
+    class QKV(Stacked):
+        num_kv_head_replicas = 1
+
+    class Merged(Stacked):
+        pass
+
+    class FakeQKVAuxLinear(Merged):
+        num_kv_head_replicas = 2
+
+    class Embedding(torch.nn.Module):
+        embedding_dim = 128
+
+    class Head(Embedding):
+        pass
+
+    class Experts(torch.nn.Module):
+        ckpt_gate_proj_name, ckpt_up_proj_name, ckpt_down_proj_name = "gate_proj", "up_proj", "down_proj"
+        apply_router_weight_on_input = False
+        swiglu_limit = swiglu_alpha = swiglu_beta = None
+
+        def __init__(self, num_experts=2, topk=2, expert_map=None):
+            super().__init__()
+            self.expert_map = expert_map
+            self.e_score_correction_bias = None
+            local = num_experts if expert_map is None else sum(i >= 0 for i in expert_map)
+            self.moe_config = SimpleNamespace(
+                num_experts=num_experts, num_local_experts=local, experts_per_token=topk,
+                hidden_dim=128, intermediate_size_per_partition=128, tp_size=1, tp_rank=0,
+                ep_size=1, has_bias=False, is_act_and_mul=True, activation="silu")
+
+        def _map_global_expert_id_to_local_expert_id(self, e):
+            return e if self.expert_map is None else self.expert_map[e]
+
+    class FusedMoEMethodBase:
+        def __init__(self, moe):
+            self.moe = moe
+            self.moe_quant_config = self.moe_kernel = None
+
+    class Mapper:
+        def __init__(self, orig_to_new_prefix=None, orig_to_new_substr=None, weights_transforms=None):
+            self.orig_to_new_prefix = dict(orig_to_new_prefix or {})
+            self.orig_to_new_substr = dict(orig_to_new_substr or {})
+            self.weights_transforms = list(weights_transforms or [])
+
+        def __or__(self, other):
+            return Mapper(
+                orig_to_new_prefix={**self.orig_to_new_prefix, **other.orig_to_new_prefix},
+                orig_to_new_substr={**self.orig_to_new_substr, **other.orig_to_new_substr},
+                weights_transforms=[*self.weights_transforms, *other.weights_transforms],
+            )
+
+        def get_rename_mapper(self):
+            keep = lambda d: {k: v for k, v in d.items() if v is not None}
+            return Mapper(keep(self.orig_to_new_prefix), keep(self.orig_to_new_substr), [])
+
+        def _map_name(self, key):
+            for old, new in self.orig_to_new_substr.items():
+                if old in key:
+                    if new is None:
+                        return None
+                    key = key.replace(old, new, 1)
+            for old, new in self.orig_to_new_prefix.items():
+                if key.startswith(old):
+                    if new is None:
+                        return None
+                    key = key.replace(old, new, 1)
+            return key
+
+        map_name = _map_name
+
+        def apply(self, weights):
+            for transform in self.weights_transforms:
+                weights = transform(weights)
+            for key, value in weights:
+                mapped = self._map_name(key)
+                if mapped is not None:
+                    yield mapped, value
+
+        def apply_dict(self, data):
+            return {mapped: value for key, value in data.items() if (mapped := self._map_name(key)) is not None}
+
+        def apply_list(self, names):
+            return [mapped for key in names if (mapped := self._map_name(key)) is not None]
+
+    registered, custom = [], {}
+    def register(name):
+        return lambda cls: registered.append((name, cls))
+
+    def op(name, fn, mutates_args, fake_impl):
+        assert name not in custom and not mutates_args
+        torch.library.infer_schema(fn, mutates_args=mutates_args)
+        custom[name] = (fn, fake_impl)
+
+    class QuantBase:
+        def __init__(self):
+            self.packed_modules_mapping = {}
+
+    base = "vllm.model_executor.layers."
+    module(base + "quantization", register_quantization_config=register)
+    module(base + "quantization.base_config", QuantizationConfig=QuantBase, QuantizeMethodBase=object)
+    module("vllm.model_executor.utils", set_weight_attrs=lambda p, attrs: vars(p).update(attrs))
+    module("vllm.model_executor.models.utils", WeightsMapper=Mapper)
+    module("vllm.utils.torch_utils", direct_register_custom_op=op)
+    linear = module(base + "linear", LinearMethodBase=object, LinearBase=LinearBase,
+                    register_weight_loader_v2_supported_method=lambda cls: cls,
+                    ColumnParallelLinear=Column, StackedColumnParallelLinear=Stacked,
+                    MergedColumnParallelLinear=Merged, QKVParallelLinear=QKV,
+                    RowParallelLinear=type("Row", (LinearBase,), {}),
+                    ReplicatedLinear=type("Replicated", (LinearBase,), {}),
+                    UnquantizedLinearMethod=type("Plain", (), {}))
+    module(base + "vocab_parallel_embedding", ParallelLMHead=Head, VocabParallelEmbedding=Embedding)
+    module(base + "fused_moe.routed_experts", RoutedExperts=Experts)
+    module(base + "fused_moe.fused_moe_method_base", FusedMoEMethodBase=FusedMoEMethodBase)
+    module(base + "fused_moe.unquantized_fused_moe_method", UnquantizedFusedMoEMethod=lambda c: ("plain", c))
+    monkeypatch.setattr(vllm_pqx, "_REGISTERED", False)
+    monkeypatch.setattr(vllm_pqx, "_ALIAS_REGISTERED", False, raising=False)
+    monkeypatch.setattr(ops, "_REGISTERED", False)
+    from vllm_pqx.config import PqxConfig
+    from vllm_pqx.linear import PqxLinearMethod
+    yield SimpleNamespace(config=PqxConfig, method=PqxLinearMethod, linear=linear, head=Head,
+                          embedding=Embedding, experts=Experts, aux=FakeQKVAuxLinear,
+                          registered=registered, custom=custom, mapper=Mapper, module=module)
+    for name in ("config", "linear", "moe"):
+        sys.modules.pop("vllm_pqx." + name, None)
+        vars(vllm_pqx).pop(name, None)

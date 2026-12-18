@@ -1,0 +1,485 @@
+import math
+import os
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm_pqx import ops
+from vllm_pqx.spec import LeafSpec
+
+
+@pytest.fixture
+def ext(monkeypatch):
+    calls = []
+
+    def gemm(x, b, c, su, scratch, sv, force, mcg, mul1, sms):
+        assert (force, mcg, mul1, sms) == (-1, False, True, 0)
+        assert scratch.is_contiguous() and scratch.shape == x.shape
+        assert su is not None and sv is not None
+        assert c.is_contiguous() and c.shape == (x.shape[0], sv.numel())
+        calls.append(("gemm", b.shape[2] / 16, x.shape[0], c.dtype))
+        c.fill_(b.shape[2] / 16)
+
+    def reconstruct(w, b, su, sv, k, mcg, mul1, offset):
+        assert not mcg and mul1 and su.numel() == w.shape[0]
+        assert w.is_contiguous() and sv.numel() >= w.shape[1]
+        calls.append(("fp16", k, offset, w.shape[1]))
+        w.fill_(k)
+
+    def hgemm(x, w, y):
+        assert y.stride(-1) == 1 and y.stride(0) >= y.shape[1] and w.shape == (x.shape[1], y.shape[1])
+        y.fill_(w[0, 0].item())
+
+    def quant(x, xq, scales, su, gain):
+        assert xq.dtype == torch.int8 and scales.dtype == torch.float32 and gain == 1.0
+        assert su.shape == (x.shape[1],) and scales.shape == (x.shape[0],)
+        xq.fill_(1)
+        scales.fill_(1)
+
+    def int8(w, b, k, mcg, mul1, offset):
+        assert w.is_contiguous() and w.dtype == torch.int8 and not mcg and mul1
+        calls.append(("int8", k, offset, w.shape[0]))
+        return k
+
+    def igemm(xq, wq, y, row_scales, sv, w_scale):
+        assert y.stride(-1) == 1 and y.stride(0) >= y.shape[1] and wq.shape == (sv.numel(), xq.shape[1])
+        assert row_scales.shape == (xq.shape[0],)
+        y.fill_(w_scale)
+
+    fake = SimpleNamespace(exl3_gemm=gemm, reconstruct_had_slice=reconstruct, hgemm_recon=hgemm,
+                           had_r_128_quant_int8=quant, reconstruct_int8_slice=int8,
+                           igemm_had_dequant=igemm, HAS_INT8_PREFILL=True, calls=calls)
+    monkeypatch.setitem(sys.modules, "pqx_ext", fake)
+    return fake
+
+
+@pytest.mark.parametrize("mode", [None, "1", "2"])
+def test_gemv(ext, mode, monkeypatch):
+    from vllm_pqx import _runtime
+    _runtime.reset_warnings()
+    monkeypatch.setitem(sys.modules, "pqx_ext", None)
+    monkeypatch.setitem(sys.modules, "exllamav3_ext", ext)
+    monkeypatch.setenv("EXL3_INT8_GEMV", mode or "")
+    if mode is None:
+        monkeypatch.delenv("EXL3_INT8_GEMV")
+    with pytest.warns(DeprecationWarning, match="exllamav3_ext"):
+        assert ops.get_ext() is ext
+    assert os.environ["EXL3_INT8_GEMV"] == (mode or "0")
+
+
+def test_missing_wheel(monkeypatch):
+    monkeypatch.setitem(sys.modules, "pqx_ext", None)
+    monkeypatch.setitem(sys.modules, "exllamav3_ext", None)
+    with pytest.raises(ImportError, match="prebuilt"):
+        ops.get_ext()
+
+
+@pytest.mark.parametrize("value,scale", [(0, 1), (0.5, 1), (32768, 1), (2**121, 1),
+                                         (torch.finfo(torch.bfloat16).max, 65504)])
+def test_scale(value, scale):
+    x = torch.full((2, 256), float(value), dtype=torch.bfloat16)
+    x[1, :] = 0
+    su = torch.full((256,), float(scale))
+    y, s = ops.bf16_safe_rescale(x, su, su.amax())
+    first, second = s
+    assert y.dtype == torch.float16 and y.is_contiguous()
+    assert first.dtype == second.dtype == torch.float32
+    assert torch.isfinite(y).all() and torch.isfinite(first).all() and torch.isfinite(second).all()
+    assert first[1].item() == second[1].item() == 1
+    assert torch.equal(y[1], x[1].half())
+    if value < 1:
+        assert torch.equal(y, x.half()) and first[0].item() == second[0].item() == 1
+    else:
+        assert 0 < y[0, 0].item() * scale * math.sqrt(128) < 65504
+    limit = torch.finfo(torch.bfloat16).max
+    ref = (y.double() * (first.double() * second.double())).clamp(-limit, limit).bfloat16()
+    restored = ops.bf16_unscale(y.float(), s)
+    assert torch.equal(restored, x) and torch.equal(restored, ref)
+    assert torch.equal(ops.bf16_unscale(torch.zeros_like(y, dtype=torch.float32), s),
+                       torch.zeros_like(x))
+    overflow = ops.bf16_unscale(y.float() * 2, s)
+    assert torch.isfinite(overflow).all()
+
+
+def test_clamp(runtime, monkeypatch):
+    x = torch.tensor([[65536, -65536]], dtype=torch.bfloat16)
+    y, s = ops.bf16_safe_rescale(x, None, None, "clamp")
+    assert y.tolist() == [[65504, -65504]] and s is None
+    assert torch.isinf(ops.bf16_safe_rescale(x, None, None, "off")[0]).all()
+    with pytest.raises(ValueError, match="rescale"):
+        ops.bf16_safe_rescale(x, None, None, "always")
+    from vllm_pqx import _runtime
+    _runtime.reset_warnings()
+    monkeypatch.setenv("EXL3_BF16_INPUT_RESCALE", "clamp")
+    with pytest.warns(DeprecationWarning, match="EXL3_BF16_INPUT_RESCALE"):
+        assert runtime.method([leaf()]).rescale_mode == "clamp"
+    monkeypatch.setenv("PQX_BF16_INPUT_RESCALE", "bogus")
+    with pytest.raises(ValueError, match="rescale"):
+        runtime.method([leaf()])
+
+
+def inputs(m, n=128):
+    return (torch.zeros(m, 128, dtype=torch.half), torch.zeros(8, n // 16, 48, dtype=torch.int16),
+            torch.ones(128, dtype=torch.half), torch.ones(n, dtype=torch.half))
+
+
+def test_empty_and_cropped(ext):
+    for m in (0, 3):
+        y = ops.pqx_gemm_fwd(*inputs(m), True, 111)
+        assert y.shape == (m, 111) and y.dtype == torch.float32
+    assert len(ext.calls) == 1
+
+
+@pytest.mark.parametrize("i", [0, 1, 2, 3])
+def test_invalid_operands(ext, i):
+    args = list(inputs(2))
+    args[i] = None if i >= 2 else args[i].float()
+    with pytest.raises(ValueError):
+        ops.pqx_gemm_fwd(*args, False, 128)
+    assert ext.calls == []
+
+
+@pytest.mark.parametrize("mode,widths", [("fp16", [32768, 128]), ("int8", [16512, 16384])])
+def test_sliced_prefill(ext, mode, widths):
+    n = sum(widths)
+    y = getattr(ops, f"pqx_{mode}_prefill")(*inputs(2, n), 3.0, True, n - 1)
+    assert ext.calls == [(mode, 3.0, 0, widths[0]), (mode, 3.0, widths[0], widths[1])]
+    assert y.shape == (2, n - 1) and y.dtype == torch.float32 and (y == 3).all()
+
+
+def leaf(k=3, n=128, d=128, **kwargs):
+    return LeafSpec("unit", "exl3", k, d, n, has_mul1=True, **kwargs)
+
+
+def create(runtime, layer, specs, *, widths=None, d=128, dtype=torch.half, **kwargs):
+    method = runtime.method(specs, prefix="unit", **kwargs)
+    layer.quant_method = method
+    widths = widths or [s.out_pad for s in specs]
+    size = getattr(layer, "tp_size", 1)
+    row = isinstance(layer, runtime.linear.RowParallelLinear)
+    method.create_weights(layer, d, widths, d * size if row else d, sum(widths) * (1 if row else size), dtype)
+    return method
+
+
+def load(layer, spec, sid=None, implicit=False):
+    def send(name, t):
+        param = getattr(layer, name)
+        if implicit:
+            t.shard_id = sid
+            param.weight_loader(param, t)
+        else:
+            param.weight_loader(param, t, sid)
+
+    shape = (spec.in_pad // 16, spec.out_pad // 16, int(16 * spec.bits_per_weight))
+    send("trellis", torch.arange(math.prod(shape), dtype=torch.int32).short().reshape(shape))
+    for name, length in ((spec.su_suffix, spec.in_pad), (spec.sv_suffix, spec.out_pad)):
+        scale = (torch.arange(length, dtype=torch.half) if name.endswith("h")
+                 else torch.full((length // 16,), -32767, dtype=torch.short))
+        send(name, scale)
+    send("mul1", torch.tensor(-2082680531, dtype=torch.int32))
+
+
+@pytest.mark.parametrize("qkv", [True, False])
+def test_packed(runtime, ext, qkv):
+    layer = runtime.linear.QKVParallelLinear() if qkv else runtime.linear.MergedColumnParallelLinear()
+    rates, ids = ([3, 3.5, 4], ["q", "k", "v"]) if qkv else ([2.5, 3.5], [0, 1])
+    specs = [leaf(k) for k in rates]
+    method = create(runtime, layer, specs)
+    assert all(p.numel() == 0 and not p.requires_grad for p in layer.parameters())
+    for s, sid in zip(specs, ids):
+        load(layer, s, sid, implicit=qkv)
+    for suffix in ("trellis", "suh", "svh", "mul1"):
+        assert layer.loaded_shard_ids[suffix] == set(ids)
+    method.process_weights_after_loading(layer)
+    out = method.apply(layer, torch.ones(1, 2, 128, dtype=torch.half))
+    assert out.shape == (1, 2, 128 * len(ids))
+    assert out[0, 0, ::128].tolist() == rates
+    assert [entry[1] for entry in ext.calls] == rates
+    assert all("_pqx" not in k for k in layer.state_dict())
+
+
+def test_signs_and_mixed_suffixes(runtime, ext):
+    layer = runtime.linear.MergedColumnParallelLinear()
+    specs = [leaf(su_suffix="su", sv_suffix="sv"), leaf()]
+    method = create(runtime, layer, specs)
+    for i, s in enumerate(specs):
+        load(layer, s, i)
+    method.process_weights_after_loading(layer)
+    signs = [-1] + [1] * 14 + [-1]
+    assert layer._pqx_suh_0.tolist() == layer._pqx_svh_0.tolist() == signs * 8
+    assert layer.loaded_shard_ids["suh"] == {0, 1} and layer.loaded_shard_ids["svh"] == {0, 1}
+    assert layer._pqx_suh_abs[0] == 1 and layer._pqx_suh_max == 127
+
+
+def test_invalid_load(runtime, ext):
+    layer = runtime.linear.ReplicatedLinear()
+    method = create(runtime, layer, [leaf()])
+    with pytest.raises(ValueError, match="ready"):
+        method.apply(layer, torch.zeros(2, 128))
+    with pytest.raises(ValueError, match="missing"):
+        method.process_weights_after_loading(layer)
+    with pytest.raises(ValueError, match="mul1"):
+        layer.mul1.weight_loader(layer.mul1, torch.tensor(0, dtype=torch.int32))
+    with pytest.raises(ValueError, match="suh"):
+        layer.suh.weight_loader(layer.suh, torch.zeros(10, dtype=torch.half))
+    load(layer, leaf())
+    with pytest.raises(ValueError, match="duplicate"):
+        load(layer, leaf())
+    layer._pqx_svh_0 = None
+    with pytest.raises(ValueError, match="svh"):
+        method.process_weights_after_loading(layer)
+    assert not ext.calls
+
+
+def test_padding_and_rotation(runtime):
+    layer = runtime.linear.MergedColumnParallelLinear()
+    layer.padding_size = 1
+    with pytest.raises(ValueError, match="padding_size"):
+        create(runtime, layer, [leaf()])
+    with pytest.raises(ValueError, match="rotation"):
+        create(runtime, runtime.linear.ReplicatedLinear(), [leaf(rotation={"sides": "none"})])
+
+
+def test_short_conv_in_proj(runtime, ext):
+    layer = runtime.linear.MergedColumnParallelLinear()
+    layer.shard_ids = (0, 1, 2)
+    s = leaf(n=384)
+    method = create(runtime, layer, [s], widths=[128] * 3)
+    load(layer, s)
+    method.process_weights_after_loading(layer)
+    assert method.ns == (384,)
+    assert all(ids == {0, 1, 2} for ids in layer.loaded_shard_ids.values())
+    assert method.apply(layer, torch.ones(2, 128, dtype=torch.half)).shape == (2, 384)
+    layer.tp_size = 2
+    with pytest.raises(NotImplementedError, match="tp_size=1"):
+        create(runtime, layer, [s], widths=[64] * 3)
+
+
+def test_quantized_head_tie_weights(runtime):
+    head, embed = runtime.head(), torch.nn.Embedding(128, 128)
+    cfg = runtime.config.from_config({"quant_method": "exl3"})
+    method = create(runtime, head, [leaf()], is_lm_head=True, config=cfg)
+    assert method.tie_weights(head, embed) is head and not hasattr(head, "weight")
+    cfg._tied = True
+    with pytest.raises(ValueError, match="cannot tie quantized lm_head"):
+        method.tie_weights(head, embed)
+
+
+def test_tp_alignment(runtime):
+    layer = runtime.head()
+    layer.tp_rank, layer.tp_size = 1, 2
+    layer.padding_size = 64
+    layer.num_embeddings = layer.num_embeddings_padded = 248320
+    create(runtime, layer, [leaf(n=248320)], widths=[124160], is_lm_head=True)
+    layer.num_embeddings = layer.num_embeddings_padded = 151936
+    with pytest.raises(ValueError, match="unit.*dim=1.*first=75968.*last=151936.*tp_size=2"):
+        create(runtime, layer, [leaf(n=151936)], widths=[75968], is_lm_head=True)
+
+
+def test_aux_rank(runtime, ext):
+    layer = runtime.aux()
+    layer.tp_size, layer.tp_rank = 4, 3
+    specs = [leaf(n=n) for n in (512, 256, 256, 640)]
+    method = create(runtime, layer, specs, widths=[128, 128, 128, 640], partition_modes=("column", "kv", "kv", "replicated"))
+    for i, s in enumerate(specs):
+        load(layer, s, i)
+    method.process_weights_after_loading(layer)
+    assert [getattr(layer, f"_pqx_svh_{i}")[0].item() for i in range(4)] == [384, 128, 128, 0]
+    assert layer._pqx_svh_3.numel() == 640
+    assert layer._pqx_trellis_1.shape == (8, 8, 48)
+    assert layer._pqx_trellis_1[0, 0, 0].item() == 384
+    assert method.apply(layer, torch.zeros(1, 128, dtype=torch.half)).shape == (1, 1024)
+
+
+def test_row_rank(runtime, ext):
+    layer = runtime.linear.RowParallelLinear()
+    layer.tp_size, layer.tp_rank = 2, 1
+    spec = leaf(d=256)
+    method = create(runtime, layer, [spec])
+    load(layer, spec)
+    method.process_weights_after_loading(layer)
+    assert layer._pqx_trellis_0[0, 0, 0].item() == 3072
+    assert layer._pqx_suh_0[0].item() == 128
+    assert layer._pqx_svh_0[0].item() == 0
+
+
+def test_prefill_modes(runtime, ext):
+    layer = runtime.linear.MergedColumnParallelLinear()
+    specs = [leaf(k, compute_hint={"prefill_activation": hint})
+             for k, hint in [(3, "fp16"), (6, "int8"), (2.5, "unknown"), (6, "auto")]]
+    method = create(runtime, layer, specs)
+    for i, s in enumerate(specs):
+        load(layer, s, i)
+    method.process_weights_after_loading(layer)
+    method.apply(layer, torch.zeros(144, 128, dtype=torch.half))
+    assert [e[0] for e in ext.calls] == ["gemm"] * 4
+    method.apply(layer, torch.zeros(145, 128, dtype=torch.half))
+    assert [e[0] for e in ext.calls[4:]] == ["fp16", "fp16", "int8", "fp16"]
+
+
+def test_logical_shape_and_bias(runtime, ext):
+    layer = runtime.linear.ReplicatedLinear()
+    spec = leaf(logical_shape=(72, 78))
+    method = create(runtime, layer, [spec], d=72, widths=[78], dtype=torch.bfloat16)
+    load(layer, spec)
+    method.process_weights_after_loading(layer)
+    x = torch.zeros(2, 72, dtype=torch.bfloat16)
+    y = method.apply(layer, x, torch.ones(78, dtype=x.dtype))
+    assert y.dtype == x.dtype and y.shape == (2, 78) and (y == 4).all()
+    assert ext.calls[-1][-1] == torch.float32
+    assert method.apply(layer, x[:0]).shape == (0, 78)
+    with pytest.raises(ValueError):
+        method.apply(layer, x.float())
+
+
+def test_warmup(runtime, ext):
+    model = torch.nn.ModuleList()
+    for k, n, fp32 in [(3, 128, False), (3, 128, False), (3.5, 128, False),
+                       (3, 256, False), (3, 128, True)]:
+        layer = runtime.linear.ReplicatedLinear()
+        spec = leaf(k, n, compute_hint={"out_dtype": "fp32" if fp32 else "fp16"})
+        method = create(runtime, layer, [spec])
+        load(layer, spec)
+        method.process_weights_after_loading(layer)
+        model.append(layer)
+    keys = set()
+    for layer in model:
+        layer.quant_method.warmup(layer, (1, 2, 3, 4, 17, 31, 32, 128, 144), keys)
+    assert len(ext.calls) == len(keys) == 24
+    assert {k[0] for k in keys} == {1, 2, 3, 4, 32, 128}
+    assert {c[2] for c in ext.calls} == {1, 2, 3, 4, 32, 128}
+    assert (1, 2, 3, 4) == ops.CAPTURE_SIZES[:4]
+
+
+def test_op_registration(runtime):
+    ops.register_custom_ops()
+    ops.register_custom_ops()
+    assert set(runtime.custom) == {"pqx_gemm_fwd", "pqx_fp16_prefill", "pqx_int8_prefill",
+                                   "pqx_ring_embedding", "pqx_reconstruct_fwd"}
+    args = tuple(t.to("meta") for t in inputs(2))
+    for name, (_, fake) in runtime.custom.items():
+        if name == "pqx_ring_embedding":
+            ids = torch.empty((2, 3), dtype=torch.long, device="meta")
+            y = fake(ids, args[1], args[2], 128, 3, torch.bfloat16)
+            assert y.shape == (2, 3, 128) and y.dtype == torch.bfloat16
+            continue
+        if name == "pqx_reconstruct_fwd":
+            y = fake(*args, "in_only")
+            assert y.shape == (2, 128) and y.dtype == torch.float32
+            continue
+        extra = (3.0,) if name.endswith("prefill") else ()
+        y = fake(*args, *extra, True, 100)
+        assert y.shape == (2, 100) and y.dtype == torch.float32
+
+
+@pytest.mark.parametrize("mode", ["fp16", "int8"])
+def test_registered_dispatch_uses_actual_rows(runtime, ext, mode):
+    ops.register_custom_ops()
+    run, _ = runtime.custom[f"pqx_{mode}_prefill"]
+    for m in (145, 1, 144, 145):
+        y = run(*inputs(m), 3.0, True, 128)
+        assert y.shape == (m, 128) and y.dtype == torch.float32
+    assert [c[0] for c in ext.calls] == [mode, "gemm", "gemm", mode]
+
+
+@pytest.mark.parametrize("plan", ["MixedRateMoEPlan", "OptionBMoePlan"])
+def test_extension_selection(monkeypatch, plan):
+    from vllm_pqx import _runtime
+    _runtime.reset_warnings()
+    primary = SimpleNamespace(**{plan: object()})
+    legacy = SimpleNamespace(OptionBMoePlan=object())
+    for name, module in {"pqx_ext": primary, "pqx_moe_ext": None, "exllamav3_ext": legacy,
+                         "optionb_moe_ext": legacy, "exl3_ext": object()}.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.delenv("PQX_DISABLE_LEGACY_EXT", raising=False)
+    monkeypatch.setenv("PQX_INT8_GEMV", "2")
+    monkeypatch.setenv("EXL3_INT8_GEMV", "")
+    monkeypatch.delenv("EXL3_INT8_GEMV")
+    assert ops.get_ext() is ops.get_mixed_moe_ext() is primary
+    assert os.environ["EXL3_INT8_GEMV"] == "2"
+    monkeypatch.delenv("EXL3_INT8_GEMV")
+    monkeypatch.delenv("PQX_INT8_GEMV")
+    assert ops.get_ext() is primary
+    assert os.environ["EXL3_INT8_GEMV"] == "0"
+    monkeypatch.delenv("EXL3_INT8_GEMV")
+    assert ops.get_mixed_moe_ext() is primary
+    assert os.environ["EXL3_INT8_GEMV"] == "0"
+    monkeypatch.setenv("EXL3_INT8_GEMV", "1")
+    monkeypatch.setenv("PQX_INT8_GEMV", "2")
+    assert ops.get_ext() is primary
+    assert os.environ["EXL3_INT8_GEMV"] == "1"
+    monkeypatch.delenv("EXL3_INT8_GEMV")
+    monkeypatch.setitem(sys.modules, "pqx_ext", None)
+    with pytest.warns(DeprecationWarning) as log:
+        for _ in range(2):
+            assert ops.get_ext() is ops.get_mixed_moe_ext() is legacy
+    assert len(log) == 2 and os.environ["EXL3_INT8_GEMV"] == "2"
+    monkeypatch.setenv("PQX_DISABLE_LEGACY_EXT", "1")
+    with pytest.raises(ImportError, match="pqx_ext"):
+        ops.get_ext()
+    with pytest.raises(ImportError, match="mixed-rate MoE"):
+        ops.get_mixed_moe_ext()
+    monkeypatch.setitem(sys.modules, "pqx_ext", object())
+    monkeypatch.setitem(sys.modules, "pqx_moe_ext", primary)
+    assert ops.get_mixed_moe_ext() is primary
+
+
+@pytest.mark.parametrize("case", ["in_only", "factored", "wide", "zero", "large"])
+def test_rtq1_linear(runtime, ext, tmp_path, monkeypatch, case):
+    from _checkpoint import NAME, configured, dense, write
+    from vllm_pqx import spec_ext
+
+    data = dense(ext=True)
+    sides = "in_only" if case == "in_only" else "in_out"
+    rotation = dict(spec_ext.DEFAULT_TRELLIS_ROTATION, sides=sides)
+    tokens = ["rtq1", "custom_rotation"]
+    dtype = torch.float16 if case == "in_only" else torch.bfloat16
+    if dtype == torch.bfloat16:
+        tokens.append("bf16_scales")
+        rotation["scale_dtype"] = "bf16"
+        for scale in ("suh", "svh"):
+            data[NAME + "." + scale] = ("BF16", [128], bytes(256))
+    cfg = configured(runtime, write(tmp_path, data, extended=True, changes=dict(must_understand=tokens),
+                     edit=lambda s: s[NAME].update(quant_format="rtq1", rotation=rotation)))
+    layer = runtime.linear.ReplicatedLinear()
+    method = cfg.get_quant_method(layer, NAME)
+    method.create_weights(layer, 128, [128], 128, 128, torch.bfloat16)
+    u, v = torch.full((128,), 2., dtype=dtype), torch.full((128,), 3., dtype=dtype)
+    if case == "wide":
+        u[1] = 2.**-60
+    if case == "zero":
+        v.zero_()
+    if case == "large":
+        u.fill_(2.**68)
+        v.fill_(2.**68)
+    for name, tensor in [("trellis", torch.zeros(8, 8, 48, dtype=torch.short)), ("suh", u), ("svh", v),
+                         ("mul1", torch.tensor(-2082680531, dtype=torch.int32))]:
+        param = getattr(layer, name)
+        param.weight_loader(param, tensor)
+    method.process_weights_after_loading(layer)
+    x = torch.ones(2, 128, dtype=torch.bfloat16)
+    calls = []
+
+    def reconstruct(a, b, su, sv, mode):
+        calls.append(mode)
+        assert su.dtype == sv.dtype == dtype and torch.equal(su, u) and torch.equal(sv, v)
+        return a.float() * su.float() * sv.float()
+
+    def fused(a, b, su, sv, fp32, n):
+        assert su.dtype == sv.dtype == torch.half and fp32
+        calls.append("fused")
+        return a.float() * su * sv
+
+    monkeypatch.setattr(ops, "pqx_reconstruct_fwd", reconstruct)
+    monkeypatch.setattr(ops, "pqx_gemm_fwd", fused)
+    if case in ("in_only", "wide", "zero"):
+        method.warmup(layer, [1], set())
+        assert not calls
+    if case == "large":
+        x.fill_(2.**-12)
+    result = method.apply(layer, x)
+    expected = (x.double() * u.double() * v.double()).bfloat16()
+    assert torch.equal(result, expected)
+    assert calls == ([] if case == "zero" else [sides if case in ("in_only", "wide") else "fused"])

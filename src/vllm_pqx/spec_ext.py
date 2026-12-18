@@ -1,0 +1,416 @@
+"""Validate effective PQX metadata against physical tensor descriptors."""
+
+import json
+import math
+import os
+import re
+import struct
+from dataclasses import dataclass
+
+from ._runtime import get_ext
+
+QUANT_METHOD, COMPAT_QUANT_METHOD = "pqx", "exl3"
+QUANT_METHODS = frozenset({QUANT_METHOD, COMPAT_QUANT_METHOD})
+QUANT_FORMAT_EXL3, QUANT_FORMAT_MUL1 = "exl3", "mul1"
+QUANT_FORMAT_RTQ1, QUANT_FORMAT_RTQ2 = "rtq1", "rtq2"
+CODEBOOK = QUANT_FORMAT_MUL1
+CODEBOOKS = frozenset({CODEBOOK, QUANT_FORMAT_RTQ1, QUANT_FORMAT_RTQ2})
+LEAF_TRELLIS_FORMATS = CODEBOOKS | {QUANT_FORMAT_EXL3}
+FORMAT_VERSION = "1.0"
+COMPAT_STRICT, COMPAT_PQX = "exllamav3-1.7-strict", "pqx-1.0"
+PAD_TENSOR_PREFIX, LEGACY_PAD_TENSOR_PREFIX = "__pqx_pad__.", "__exl3_pad__."
+PAD_TENSOR_PREFIXES = (PAD_TENSOR_PREFIX, LEGACY_PAD_TENSOR_PREFIX)
+SIDECAR_NGRAM = "ngram_embedding.safetensors"
+MIN_ALIGN_BYTES, RECOMMENDED_ALIGN_BYTES = 4096, 16384
+ALLOWED_HEADER_ALIGNS = (MIN_ALIGN_BYTES, RECOMMENDED_ALIGN_BYTES, 65536)
+ALLOWED_TENSOR_ALIGNS = (128, *ALLOWED_HEADER_ALIGNS)
+MUL1_MULTIPLIER = 0x83DCD12D
+STRICT_INT_RATES = tuple(range(1, 9))
+STRICT_HALF_RATES = (1.5, 2.5, 3.5)
+STRICT_RATES = STRICT_INT_RATES + STRICT_HALF_RATES
+EXTENDED_HALF_RATES = (4.5, 5.5, 6.5)
+HALF_MASK = 0xAAAA
+PAD_TO = 128
+TILE = 16
+F16_MIN_NORMAL = 2.0 ** -14
+F16_MAX = 65504.0
+M_MID = math.sqrt(F16_MAX * F16_MIN_NORMAL)
+RESERVED_MUST_UNDERSTAND_TOKENS = frozenset({
+    "per_expert_mixed_k", "split_gate_up_k", "extended_half_rates", "period16_mask",
+    "custom_rotation", "native_fp8_fp4", "bf16_scales", "pad_tensors", "rtq1", "rtq2",
+})
+DEFAULT_TRELLIS_ROTATION = dict(kind="hadamard", block_size=128, sides="in_out", scale_dtype="fp16")
+DEFAULT_NATIVE_ROTATION = dict(kind="none", block_size=0, sides="none", scale_dtype="none")
+NATIVE_FORMATS = ("fp8_e4m3", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "nvfp4")
+FLOAT_DTYPES = ("F16", "BF16", "F32")
+SIDES = ("in_out", "in_only", "out_only", "none")
+MAX_SAFETENSORS_HEADER_BYTES = 100_000_000
+TORCH_TO_WIRE_DTYPE = {
+    "torch.int8": "I8", "torch.uint8": "U8", "torch.int16": "I16", "torch.int32": "I32",
+    "torch.int64": "I64", "torch.float16": "F16", "torch.bfloat16": "BF16",
+    "torch.float32": "F32", "torch.float8_e4m3fn": "F8_E4M3", "torch.float8_e5m2": "F8_E5M2",
+}
+WIRE_WIDTH = dict(I8=1, U8=1, I16=2, I32=4, I64=8, F16=2, BF16=2, F32=4, F8_E4M3=1, F8_E5M2=1)
+STRICT_DTYPES = frozenset({"I8", "U8", "I16", "I32", "I64", *FLOAT_DTYPES})
+_MULTI_SUFFIX = re.compile(r"\.(ext\.(?:trellis|weight|weight_packed)|shard_[0-9]+\.trellis)\Z")
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def is_pad_key(key):
+    return key.startswith(PAD_TENSOR_PREFIXES)
+
+
+def split_tensor_key(key):
+    match = _MULTI_SUFFIX.search(key)
+    if match:
+        leaf, suffix = key[:match.start()], match[1]
+    else:
+        leaf, _, suffix = key.rpartition(".")
+    require(leaf and suffix and leaf != "ext" and not leaf.endswith(".ext"), f"invalid tensor key {key}")
+    return leaf, suffix
+
+
+def extract_leaf_suffix(leaf_name, key):
+    name, suffix = split_tensor_key(key)
+    require(name == leaf_name, f"{key} does not belong to leaf {leaf_name}")
+    return suffix
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"duplicate key {key}")
+        result[key] = value
+    return result
+
+
+def _reject_constant(value):
+    raise ValueError(f"invalid JSON constant {value}")
+
+
+def _json(data):
+    obj = json.loads(data, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    require(isinstance(obj, dict), "invalid JSON object")
+    return obj
+
+
+def valid_shape(shape):
+    return isinstance(shape, list) and all(type(s) is int and s >= 0 for s in shape)
+
+
+def read_header(file):
+    """Return descriptors in physical order without reading any tensor data."""
+    size = os.fstat(file.fileno()).st_size
+    prefix = file.read(8)
+    require(len(prefix) == 8, "short safetensors header")
+    length, = struct.unpack("<Q", prefix)
+    require(0 < length <= min(MAX_SAFETENSORS_HEADER_BYTES, size - 8), "invalid header length")
+    header = _json(file.read(length).decode("utf-8"))
+    metadata = header.pop("__metadata__", {})
+    require(isinstance(metadata, dict) and all(isinstance(v, str) for v in metadata.values()), "invalid metadata")
+    spans = []
+    for key, desc in header.items():
+        require(isinstance(desc, dict), key)
+        bounds = desc.get("data_offsets")
+        require(valid_shape(bounds) and len(bounds) == 2, f"{key} offsets")
+        spans.append((*bounds, key))
+    tensors, cursor = {}, 0
+    for start, end, key in sorted(spans):
+        desc = header[key]
+        dtype, shape = desc.get("dtype"), desc.get("shape")
+        require(valid_shape(shape) and isinstance(dtype, str) and dtype in WIRE_WIDTH,
+                f"{key} shape or dtype")
+        require(cursor == start and end - start == math.prod(shape) * WIRE_WIDTH[dtype],
+                f"{key} non-contiguous offsets or byte width")
+        tensors[key] = dict(dtype=dtype, shape=shape, n_bytes=end - start)
+        cursor = end
+    require(cursor == size - 8 - length, "truncated shard or trailing bytes")
+    return metadata, tensors, 8 + length
+
+
+def validate_extended_tokens(must_understand, required_tokens, supported_tokens, compat_profile):
+    require(compat_profile in (COMPAT_STRICT, COMPAT_PQX), "invalid compat_profile")
+    for group in (must_understand, required_tokens, supported_tokens):
+        require(isinstance(group, (list, tuple, set, frozenset)) and
+                all(isinstance(t, str) for t in group), "invalid must_understand tokens")
+    tokens = frozenset(must_understand)
+    require(len(tokens) == len(must_understand), "duplicate must_understand tokens")
+    require(compat_profile == COMPAT_PQX or not tokens, "strict forbids must_understand")
+    unknown = (tokens | set(required_tokens)) - RESERVED_MUST_UNDERSTAND_TOKENS
+    missing = set(required_tokens) - tokens
+    unsupported = tokens - set(supported_tokens)
+    require(not unknown, f"unknown must_understand {sorted(unknown)}")
+    require(not missing, f"undeclared must_understand {sorted(missing)}")
+    require(not unsupported, f"unsupported must_understand {sorted(unsupported)}")
+    return tokens
+
+
+def rotation_tokens(name, rotation, default):
+    require(isinstance(rotation, dict) and rotation.keys() == default.keys(), f"{name} rotation keys")
+    kind, block = rotation["kind"], rotation["block_size"]
+    require(kind in ("hadamard", "none") and type(block) is int and
+            block == (PAD_TO if kind == "hadamard" else 0), f"{name} rotation kind or block_size")
+    sides, dtype = rotation["sides"], rotation["scale_dtype"]
+    require(sides in SIDES and ((kind == "none") == (sides == "none")), f"{name} rotation sides")
+    allowed_dtypes = ("fp16", "bf16", "none") if default["scale_dtype"] == "none" else ("fp16", "bf16")
+    require(dtype in allowed_dtypes, f"{name} rotation scale_dtype")
+    tokens = {"custom_rotation"} if rotation != default else set()
+    if dtype == "bf16":
+        tokens.add("bf16_scales")
+    return tokens
+
+
+@dataclass(frozen=True)
+class ExtendedLeafPlan:
+    bits_per_weight: float
+    ka: int
+    period16_mask: int
+    tile_words: int
+    trellis_suffix: str
+    required_tokens: frozenset
+    execution_path: str
+    needs_bf16_scale_factoring: bool
+
+
+def validate_trellis_ext_leaf(name, bits_per_weight, ka, period16_mask, rotation,
+                              trellis_suffix, tile_words, *, quant_format=QUANT_FORMAT_MUL1,
+                              in_mixed_k_cohort=False, available_backends=frozenset()):
+    require(quant_format in LEAF_TRELLIS_FORMATS and quant_format != QUANT_FORMAT_RTQ2,
+            f"{name} unsupported quant_format")
+    require(type(ka) is int and 1 <= ka <= 8, f"{name} ka")
+    require(type(period16_mask) is int and 0 <= period16_mask <= 0xFFFE
+            and (ka < 8 or period16_mask == 0), f"{name} period16_mask")
+    words = TILE * ka + period16_mask.bit_count()
+    require(type(tile_words) is int and tile_words == words, f"{name} tile_words or period16_mask")
+    k = bits_per_weight
+    require(type(k) in (int, float) and k == words / TILE, f"{name} bits_per_weight")
+    tokens = rotation_tokens(name, rotation, DEFAULT_TRELLIS_ROTATION)
+    if quant_format == QUANT_FORMAT_RTQ1:
+        tokens.add("rtq1")
+    if k in EXTENDED_HALF_RATES and period16_mask == HALF_MASK:
+        tokens.add("extended_half_rates")
+    elif period16_mask and (k not in STRICT_HALF_RATES or period16_mask != HALF_MASK):
+        tokens.add("period16_mask")
+    suffix = "ext.trellis" if tokens or in_mixed_k_cohort else "trellis"
+    require(trellis_suffix in (suffix, "." + suffix), f"{name} requires .{suffix}")
+    for capability in ("extended_half_rates", "period16_mask"):
+        if capability in tokens and capability not in available_backends:
+            raise NotImplementedError(f"{name} needs backend capability {capability}")
+    sides = rotation["sides"]
+    path = "fused" if sides == "in_out" else "reconstruct_" + sides
+    return ExtendedLeafPlan(k, ka, period16_mask, words, suffix, frozenset(tokens), path,
+                            "bf16_scales" in tokens)
+
+
+def validate_pad_tensors(ordered_keys, has_index, compat_profile, must_understand):
+    pads, seen_shard, pad_after_shard = set(), False, False
+    for key in ordered_keys:
+        if is_pad_key(key):
+            require(compat_profile == COMPAT_PQX, "pad_tensors require pqx-1.0 profile")
+            require(isinstance(must_understand, (list, tuple, set, frozenset))
+                    and "pad_tensors" in must_understand, "undeclared pad_tensors")
+            require(has_index is True, "pad_tensors require index")
+            pad_after_shard = seen_shard
+            pads.add(key)
+        elif re.search(r"(?:^|\.)shard_\d+\.trellis$", key):
+            require(not pad_after_shard, f"pad between PLE shards at {key}")
+            seen_shard = True
+    return frozenset(pads)
+
+
+def validate_native_layout(fmt, strategy, group, block, scale, has_input):
+    require(fmt in NATIVE_FORMATS, f"unknown quant_format {fmt}")
+    require(type(has_input) is bool and (not has_input or fmt == "nvfp4"), "input_global_scale")
+    expected_scale = "weight_scale_inv" if fmt == "fp8_e4m3" and strategy == "block" else "weight_scale"
+    require(scale == expected_scale, f"{fmt} {strategy} requires {expected_scale}")
+    if fmt == "fp8_e4m3":
+        require(strategy in ("block", "channel") and group is None, f"{fmt} scale_strategy or group_size")
+    else:
+        expected = ("tensor_group", 16) if fmt == "nvfp4" else ("group", 32)
+        require(type(group) is int and (strategy, group) == expected, f"{fmt} scale_strategy or group_size")
+    if strategy == "block":
+        require(isinstance(block, (list, tuple)) and tuple(block) == (PAD_TO, PAD_TO)
+                and all(type(n) is int for n in block), f"{fmt} block_structure")
+    else:
+        require(block is None, f"{fmt} unexpected block_structure")
+
+
+def native_rotation_tokens(name, rotation, d, n):
+    tokens = rotation_tokens(name, rotation, DEFAULT_NATIVE_ROTATION)
+    if tokens:
+        require(rotation["block_size"] == PAD_TO and rotation["scale_dtype"] != "none",
+                f"{name} custom_rotation requires block_size 128 and scales")
+        sides = rotation["sides"]
+        require(sides not in ("in_out", "in_only") or d % PAD_TO == 0, f"{name} input alignment")
+        require(sides not in ("in_out", "out_only") or n % PAD_TO == 0, f"{name} output alignment")
+    return tokens | {"native_fp8_fp4"}
+
+
+@dataclass(frozen=True)
+class NativeLeafPlan:
+    in_features: int
+    out_features: int
+    weight_name: str
+    weight_scale_name: str
+    has_input_global_scale: bool
+    is_rotated: bool
+    required_tokens: frozenset
+
+
+def validate_native_leaf(name, quant_format, parts, scale_strategy, group_size, block_structure, rotation):
+    """Use the plugin's suffix -> (wire dtype, shape) map."""
+    fmt = quant_format
+    scale = "weight_scale_inv" if "weight_scale_inv" in parts else "weight_scale"
+    has_input = "input_global_scale" in parts
+    validate_native_layout(fmt, scale_strategy, group_size, block_structure, scale, has_input)
+    packed = fmt in ("nvfp4", "mxfp4")
+    weight = "weight_packed" if packed else "weight"
+    if rotation != DEFAULT_NATIVE_ROTATION:
+        weight = "ext." + weight
+    actual = {}
+    for key, (tag, shape) in parts.items():
+        require(isinstance(shape, (list, tuple)) and all(type(i) is int and i > 0 for i in shape),
+                f"{name}.{key} shape")
+        actual[key] = (tag, tuple(shape))
+    require(weight in actual and len(actual[weight][1]) == 2, f"{name}.{weight} shape")
+    n, cols = actual[weight][1]
+    d = cols * 2 if packed else cols
+    tag = "U8" if packed else ("F8_E5M2" if fmt == "mxfp8_e5m2" else "F8_E4M3")
+    expected = {weight: (tag, (n, cols))}
+    if fmt == "fp8_e4m3":
+        shape = (n, 1) if scale_strategy == "channel" else (-(-n // PAD_TO), -(-d // PAD_TO))
+        expected[scale] = ("F32", shape)
+    else:
+        require(d % group_size == 0, f"{name} input width must divide into groups of {group_size}")
+        expected[scale] = ("F8_E4M3" if fmt == "nvfp4" else "U8", (n, d // group_size))
+        if fmt == "nvfp4":
+            expected["weight_global_scale"] = ("F32", (1,))
+            if has_input:
+                expected["input_global_scale"] = ("F32", (1,))
+    tokens = native_rotation_tokens(name, rotation, d, n)
+    if "custom_rotation" in tokens:
+        dtype = "BF16" if rotation["scale_dtype"] == "bf16" else "F16"
+        if rotation["sides"] in ("in_only", "in_out"):
+            expected["suh"] = (dtype, (d,))
+        if rotation["sides"] in ("out_only", "in_out"):
+            expected["svh"] = (dtype, (n,))
+    if "bias" in actual:
+        b_dtype, b_shape = actual["bias"]
+        require(b_dtype in FLOAT_DTYPES and b_shape == (n,),
+                f"{name}.bias expected one of {FLOAT_DTYPES} ({n},), got {actual['bias']}")
+        expected["bias"] = (b_dtype, (n,))
+    require(actual.keys() == expected.keys(), f"{name} invalid suffixes {actual.keys() ^ expected.keys()}")
+    for key, desc in expected.items():
+        require(actual[key] == desc, f"{name}.{key} expected {desc}, got {actual[key]}")
+    return NativeLeafPlan(d, n, weight, scale, has_input, "custom_rotation" in tokens, frozenset(tokens))
+
+
+@dataclass(frozen=True)
+class ScaleFactorResult:
+    mode: str
+    suh_f16: object | None
+    svh_f16: object | None
+    alpha_u: float | None
+    alpha_v: float | None
+    is_zero: bool
+
+
+def factor_bf16_scales(suh, svh):
+    """Factor at load time. Keep both compensation factors in binary64."""
+    import torch
+
+    sides = []
+    for name, scale in (("suh", suh), ("svh", svh)):
+        require(scale.dtype == torch.bfloat16 and scale.ndim == 1 and scale.numel(), f"{name} BF16 vector")
+        values = scale.double()
+        require(torch.isfinite(values).all(), f"{name} non-finite scale")
+        nonzero = values != 0
+        sides.append((values, nonzero, values[nonzero].abs()))
+    if any(not mag.numel() for _, _, mag in sides):
+        u, v = (torch.zeros_like(t, dtype=torch.float16) for t in (suh, svh))
+        return ScaleFactorResult("factored", u, v, 1.0, 1.0, True)
+    fallback = ScaleFactorResult("fp32_fallback", None, None, None, None, False)
+    factors = []
+    for values, nonzero, mag in sides:
+        low, high = (float(t) for t in torch.aminmax(mag))
+        if high / low > F16_MAX / F16_MIN_NORMAL:
+            return fallback
+        alpha = math.sqrt(high * low) / M_MID
+        half = (values / alpha).half().contiguous()
+        check = half[nonzero]
+        if not (torch.isfinite(check).all() and (check.abs() >= F16_MIN_NORMAL).all()
+                and torch.equal(check.signbit(), values[nonzero].signbit())):
+            return fallback
+        factors.append((half, alpha))
+    (u, a), (v, b) = factors
+    return ScaleFactorResult("factored", u, v, a, b, False)
+
+
+def reconstruct_rotated_forward(x, trellis, suh, svh, *, sides, ext=None,
+                                period16_mask=None, slice_width=32768):
+    """Return padded FP32 rows. Use original BF16 scales for the wide-range fallback."""
+    import torch
+
+    require(sides in SIDES and type(slice_width) is int and slice_width > 0 and
+            slice_width % PAD_TO == 0, "invalid sides or slice_width")
+    require(trellis.ndim == 3 and trellis.dtype == torch.int16, "invalid trellis")
+    rows, cols, words = trellis.shape
+    d, n, k = rows * TILE, cols * TILE, words / TILE
+    if period16_mask is not None and (type(period16_mask) is not int or
+                                      period16_mask != (0 if k.is_integer() else HALF_MASK)):
+        raise NotImplementedError("reconstruct_slice lacks period16_mask")
+    if k not in STRICT_RATES:
+        raise NotImplementedError(f"reconstruct_slice lacks extended_half_rates for K={k}")
+    require(d and n and d % PAD_TO == n % PAD_TO == 0 and x.ndim == 2 and x.size(1) == d,
+            "invalid padded dimensions")
+    # The kernel indexes packed words and output int4 vectors with signed 32-bit offsets.
+    require(rows <= 65535 and trellis.numel() <= 2**31 and d * min(n, slice_width) // 8 <= 2**31
+            and max(x.size(0), n) < 2**31, "reconstruct_slice exceeds native index limits")
+    require(suh.shape == (d,) and svh.shape == (n,) and suh.dtype == svh.dtype
+            and suh.dtype in (torch.half, torch.bfloat16), "invalid suh or svh")
+    wide = suh.dtype == torch.bfloat16
+    require(x.dtype == torch.half or (wide and x.dtype in (torch.bfloat16, torch.float)), "invalid x dtype")
+    for t in (x, trellis, suh, svh):
+        require(t.device == x.device and t.is_contiguous() and not t.is_neg() and t.data_ptr() % 16 == 0,
+                "reconstruction requires aligned contiguous tensors on one device")
+    if ext is None:
+        require(x.is_cuda, "reconstruction requires CUDA")
+        ext = get_ext()
+    if not hasattr(ext, "reconstruct_slice"):
+        raise NotImplementedError("reconstruct_slice is not exposed by the active native extension")
+
+    def had(t, pre=None, post=None):
+        result = torch.empty_like(t)
+        ext.had_r_128(t, result, pre, post, 1.0)
+        return result
+
+    output = x.new_empty((x.size(0), n), dtype=torch.float32)
+    if not x.size(0):
+        return output
+    if wide:
+        x = x.float() * suh.float()
+    if sides in ("in_out", "in_only"):
+        x = had(x, None if wide else suh)
+    elif not wide:
+        x = x * suh
+    for start in range(0, n, slice_width):
+        width = min(slice_width, n - start)
+        w = x.new_empty((d, width), dtype=torch.float16)
+        ext.reconstruct_slice(w, trellis, k, False, True, start)
+        if wide:
+            y = x @ w.float()
+        else:
+            y = output.new_empty((x.size(0), width))
+            ext.hgemm_recon(x, w, y)
+        v = svh[start:start + width]
+        if sides in ("in_out", "out_only"):
+            y = had(y, post=None if wide else v)
+        if wide or sides in ("in_only", "none"):
+            y = y * v.float()
+        output[:, start:start + width] = y
+        del w
+    return output

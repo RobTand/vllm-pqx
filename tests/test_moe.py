@@ -1,0 +1,589 @@
+import json
+import os
+import struct
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch import nn
+
+from vllm_pqx import spec
+
+from _checkpoint import configured, dense, write
+
+
+def test_optional_checkpoint_header():
+    path = os.getenv("VLLM_PQX_VALIDATE_HEADER")
+    if not path:
+        pytest.skip("VLLM_PQX_VALIDATE_HEADER not set")
+    with open(path, "rb") as f:
+        length, = struct.unpack("<Q", f.read(8))
+        assert 0 < length <= 100_000_000
+        header = json.loads(f.read(length))
+    header.pop("__metadata__", None)
+    body = {}
+    fixed = {"model.embed_tokens.weight": [128000, 2048], "model.embedding_norm.weight": [2048]}
+    for i in range(24):
+        base = f"model.layers.{i}."
+        for norm in ("operator_norm", "ffn_norm"):
+            fixed[base + norm + ".weight"] = [2048]
+        if i in (2, 6, 10, 14, 18, 21):
+            for p, width in zip(("q", "k", "v", "out"), (2048, 512, 512, 2048)):
+                body[base + f"self_attn.{p}_proj.weight"] = [width, 2048]
+            for p in ("q", "k"):
+                fixed[base + f"self_attn.{p}_layernorm.weight"] = [64]
+        else:
+            fixed[base + "conv.conv.weight"] = [2048, 1, 3]
+            body[base + "conv.in_proj.weight"] = [6144, 2048]
+            body[base + "conv.out_proj.weight"] = [2048, 2048]
+        ff = base + "feed_forward."
+        if i >= 2:
+            fixed[ff + "gate.weight"] = [32, 2048]
+            fixed[ff + "expert_bias"] = [32]
+        width = 7168 if i < 2 else 1792
+        for name in ([ff] if i < 2 else [ff + f"experts.{e}." for e in range(32)]):
+            body[name + "w1.weight"] = body[name + "w3.weight"] = [width, 2048]
+            body[name + "w2.weight"] = [2048, width]
+    assert (len(header), len(body), len(fixed)) == (2302, 2178, 124)
+    assert set(header) == body.keys() | fixed.keys()
+    for key, shape in (body | fixed).items():
+        assert header[key]["shape"] == shape, key
+        assert header[key]["dtype"] == ("F32" if key.endswith(".expert_bias") else "BF16"), key
+
+
+PARENTS = {"model.layers.0.conv.conv.weight": ("BF16", [128, 1, 3], bytes(768)),
+           "model.layers.2.feed_forward.expert_bias": ("F32", [2], bytes(8))}
+
+
+@pytest.mark.parametrize("suffix", ["expert_bias", "e_score_correction_bias"])
+def test_router_bias(tmp_path, suffix):
+    key = "router." + suffix
+    data = {key: ("F32", [2], bytes(8))}
+    spec.load_and_validate_checkpoint(write(tmp_path, data))
+    with pytest.raises(ValueError, match=suffix):
+        spec.load_and_validate_checkpoint(write(tmp_path, {key: ("F32", [1, 2], bytes(8))}))
+    data["router.weight"] = ("BF16", [2, 128], bytes(512))
+    if suffix == "e_score_correction_bias":
+        data["router.bias"] = ("F16", [2], bytes(4))
+        spec.load_and_validate_checkpoint(write(tmp_path, data))
+        data[key] = ("F16", [3], bytes(6))
+    with pytest.raises(ValueError, match=suffix):
+        spec.load_and_validate_checkpoint(write(tmp_path, data))
+
+
+def test_legacy_parent_keys(tmp_path):
+    ck = spec.load_and_validate_checkpoint(write(tmp_path, legacy=True, extra=PARENTS))
+    for key in PARENTS:
+        assert key in ck.leaves[key.rpartition(".")[0]].stored_tensors
+    with pytest.raises(ValueError, match="tensor_storage"):
+        spec.load_and_validate_checkpoint(write(tmp_path, extra=PARENTS))
+    for extra in ({"stray.weight": ("F16", [1], bytes(2))},
+                  {"x.expert_bias": ("I32", [1], bytes(4))},
+                  {"x.expert_bias": ("F32", [], bytes(4))},
+                  {"x.expert_bias": ("F32", [1, 1], bytes(4))}):
+        with pytest.raises(ValueError):
+            spec.load_and_validate_checkpoint(write(tmp_path, legacy=True, extra=PARENTS | extra))
+    with pytest.raises(ValueError, match="collision"):
+        spec.load_and_validate_checkpoint(write(tmp_path, dense("model.layers.2.feed_forward"),
+                                                legacy=True, extra=PARENTS))
+
+
+def test_lfm25_consumption(runtime, tmp_path):
+    dense_ff, routed_ff = (f"model.layers.{i}.feed_forward" for i in (0, 2))
+    data = dense(dense_ff + ".w1") | dense(dense_ff + ".w3")
+    data[routed_ff + ".gate.weight"] = ("BF16", [2, 128], bytes(512))
+    data.update(expert_data(prefix=routed_ff + ".experts", names=LFM))
+    cfg = configured(runtime, write(tmp_path, data, legacy=True, extra=PARENTS))
+    rename = {".conv.": ".short_conv."}
+    cfg.apply_vllm_mapper(runtime.mapper(orig_to_new_substr=rename))
+    model = nn.Module()
+    model.model = nn.Module()
+    model.model.hf_to_vllm_mapper = runtime.mapper(
+        orig_to_new_substr=rename | {"expert_bias": "gate.e_score_correction_bias"})
+    layers = model.model.layers = nn.ModuleList(nn.Module() for _ in range(3))
+    layers[0].short_conv = nn.Module()
+    layers[0].short_conv.conv = nn.Conv1d(128, 128, 3, groups=128, bias=False)
+    layers[0].feed_forward = nn.Module()
+    w13 = layers[0].feed_forward.w13 = runtime.linear.MergedColumnParallelLinear()
+    assert len(cfg.get_quant_method(w13, dense_ff + ".w13").leaf_specs) == 2
+    ff = layers[2].feed_forward = nn.Module()
+    ff.gate = nn.Linear(128, 2, bias=False)
+    ff.experts = nn.Module()
+    ff.experts.routed_experts = runtime.experts()
+    bias = ff.gate.e_score_correction_bias = nn.Parameter(torch.zeros(2))
+    ff.experts.routed_experts.e_score_correction_bias = bias
+    layer = ff.experts.routed_experts
+    layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name = LFM
+    method = cfg.get_quant_method(layer, routed_ff + ".experts")
+    assert not method.is_monolithic and not method.supports_eplb
+    assert method.get_fused_moe_quant_config(layer) is None
+    cfg.verify_complete_consumption(model)
+    del ff.gate.e_score_correction_bias
+    with pytest.raises(ValueError, match="feed_forward"):
+        cfg.verify_complete_consumption(model)
+    ff.gate.e_score_correction_bias = bias
+    del layers[0].short_conv.conv
+    with pytest.raises(ValueError, match="short_conv.conv"):
+        cfg.verify_complete_consumption(model)
+
+
+PREFIX = "mlp.experts"
+DEFAULT = ("gate_proj", "up_proj", "down_proj")
+LFM = ("w1", "w3", "w2")
+UNIFORM = [(3, 3), (3, 3)]
+MIXED = [(4, 3), (2.5, 4)]
+
+
+def expert_data(rates=UNIFORM, names=DEFAULT, prefix=PREFIX):
+    return {key: value for e, (gu, down) in enumerate(rates)
+            for proj, k in zip(names, (gu, gu, down)) if proj
+            for key, value in dense(f"{prefix}.{e}.{proj}", k).items()}
+
+
+def make_method(layer, rates=UNIFORM, names=DEFAULT, legacy=False, **kwargs):
+    from vllm_pqx.moe import PqxMoEMethod
+
+    layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name = names
+    moe = layer.moe_config
+    width = moe.intermediate_size_per_partition * moe.tp_size
+    leaves = {}
+    for e, (gu, down) in enumerate(rates):
+        for proj, k in zip(names, (gu, gu, down)):
+            if proj:
+                name = f"{PREFIX}.{e}.{proj}"
+                shape = (width, 128) if proj == names[2] else (128, width)
+                leaf = spec.LeafSpec(name, "exl3", k, *shape, has_mul1=True)
+                if legacy:
+                    leaf.su_suffix, leaf.sv_suffix = "su", "sv"
+                leaves[name] = leaf
+    return PqxMoEMethod(moe, leaves, prefix=PREFIX, **kwargs)
+
+
+def create(layer, method):
+    c = layer.moe_config
+    method.create_weights(layer, c.num_local_experts, c.hidden_dim,
+                          c.intermediate_size_per_partition, torch.bfloat16)
+
+
+def send(layer, e, sid, kind, value):
+    name = ("w2_" if sid == "w2" else "w13_") + kind
+    p = getattr(layer, name)
+    return p.weight_loader(param=p, loaded_weight=value, weight_name=name,
+                           shard_id=sid, expert_id=e, return_success=True)
+
+
+def load(layer, method, rates=UNIFORM, legacy=False):
+    create(layer, method)
+    c = layer.moe_config
+    width = c.tp_size * c.intermediate_size_per_partition
+    for e, (gu, down) in enumerate(rates):
+        local = layer._map_global_expert_id_to_local_expert_id(e) != -1
+        for sid, k in zip(("w1", "w3", "w2"), (gu, gu, down)):
+            if sid == "w3" and not c.is_act_and_mul:
+                continue
+            d, n = (width, 128) if sid == "w2" else (128, width)
+            shape = (d // 16, n // 16, int(16 * k))
+            t = torch.arange(d * n // 256 * shape[-1], dtype=torch.int32).short().view(shape)
+            assert send(layer, e, sid, "trellis", t) is local
+            for suffix, length in (("su", d), ("sv", n)):
+                if legacy:
+                    scale = torch.full((length // 16,), -32767, dtype=torch.short)
+                else:
+                    suffix += "h"
+                    scale = torch.arange(length + 1, dtype=torch.half)[1:]
+                assert send(layer, e, sid, suffix, scale) is local
+            assert send(layer, e, sid, "mul1", torch.tensor(-2082680531, dtype=torch.int32)) is local
+    method.process_weights_after_loading(layer)
+
+
+@pytest.fixture
+def kernels(monkeypatch):
+    calls = SimpleNamespace(coop=[], fused=[], gather=[], plans=[], runs=[], allocations=[])
+
+    def concurrency(device):
+        calls.allocations.append(device)
+        return 2
+
+    def coop(x, sel, rw, lo, hi, padded, gt, gs, gv, ut, us, uv, dt, ds, dv, gb, ub, db,
+             kg, ku, kd, mcg, mul1, act, limit, limit2, gated, hg, hu, gg, gu, a, d, ctr, out, sh, sw):
+        assert x.dtype == rw.dtype == torch.half and sel.dtype == torch.long
+        assert (lo, hi) == (0, len(ut)) and kg == ku
+        assert (gb, ub, db, mcg, mul1, limit, limit2, sh, sw) == (None, None, None, False, True, 0, 0, None, None)
+        for t in (gt, gs, gv, ut, us, uv, dt, ds, dv):
+            assert t.is_contiguous() and t.shape == (hi,) and t.dtype == torch.long
+            assert all(p and p % 16 == 0 for p in t.tolist())
+        if not gated:
+            assert gt is ut and gs is us and gv is uv
+        b = min(32, 256 // sel.shape[1])
+        slots = b * sel.shape[1]
+        assert hg.shape == hu.shape == d.shape == (slots, padded)
+        assert gg.shape == gu.shape == a.shape and len(a) == slots
+        assert all(t.dtype == torch.half for t in (hg, hu, gg, gu, a))
+        assert out.shape == (b, padded) and out.dtype == d.dtype == torch.float32
+        assert ctr.dtype == torch.int32 and not ctr.any()
+        assert len(ctr) == slots * (a.shape[1] // 128) + b * (padded // 128) + 2 * slots + 3
+        calls.coop.append((x, sel, gt, kg, kd, act, out))
+        out.fill_(len(calls.coop))
+
+    def fused(x, out, counts, tokens, rw, hg, hu, ig, iu, act, kg, ku, kd, gt, gs, gv, ut, us, uv,
+              dt, ds, dv, gm, g1, um, u1, dm, d1, limit, limit2, active, scratch, base, lo, hi, tile, order):
+        assert x.shape == out.shape and out.dtype == torch.float32 and not out.any()
+        assert hg.shape == hu.shape == (2, 256, x.shape[1])
+        assert ig.shape == iu.shape and ig.shape[:2] == (2, 256)
+        assert kg == ku and (gm, g1, um, u1, dm, d1) == (False, True) * 3
+        assert counts.dtype == tokens.dtype == base.dtype == torch.long
+        assert counts.shape == (len(gt) + 1,) and counts[-1] == 0
+        assert rw.dtype == torch.half and rw.is_contiguous() and len(rw) == len(tokens) == counts.sum()
+        assert scratch.dtype == torch.float32 and len(scratch) >= len(tokens)
+        selected = [i for i, n in enumerate(counts.tolist()) if lo <= n <= hi]
+        assert len(selected) == active
+        if tile == 64:
+            assert order.dtype == torch.int32 and order.is_contiguous()
+            assert order.tolist() == sorted(selected, key=lambda i: -int(counts[i]))
+        else:
+            assert order is None
+        calls.fused.append((kg, kd, tile, counts.tolist(), gt.tolist()))
+        for i in selected:
+            start, n = int(counts[:i].sum()), int(counts[i])
+            rows = slice(start, start + n)
+            dst = int(base[i])
+            scratch[dst:dst + n] = x[tokens[rows]].float() * rw[rows, None] * (kg + kd)
+
+    def gather(out, scratch, flat, inv, start, base, kind, rw):
+        assert rw.dtype == torch.half and rw.is_contiguous() and len(scratch) == len(flat)
+        assert torch.equal(start, base) and torch.equal(inv.argsort(), flat.argsort(stable=True))
+        calls.gather.append((len(out), flat.tolist()))
+        active = flat < len(kind)
+        assert (kind[flat[active]] == 1).all()
+        slots = torch.zeros_like(scratch)
+        slots[active] = scratch[inv[active]]
+        out.add_(slots.view(len(out), -1, out.shape[1]).sum(1))
+
+    class Plan:
+        def __init__(self, **kwargs):
+            calls.plans.append(kwargs)
+
+        def run(self, x, sel, rw, out, mode):
+            assert x.dtype == rw.dtype == torch.half and sel.dtype == torch.long
+            assert out.dtype == torch.float32 and out.shape == x.shape
+            calls.runs.append((sel, mode))
+            out.copy_(x)
+
+    monkeypatch.setitem(sys.modules, "pqx_ext", SimpleNamespace(
+        exl3_moe_coop=coop, exl3_moe=fused, exl3_moe_gather=gather, exl3_moe_max_concurrency=concurrency,
+        OptionBMoePlan=Plan))
+    monkeypatch.setitem(sys.modules, "pqx_moe_ext", None)
+    return calls
+
+
+@pytest.mark.parametrize("names", [DEFAULT, LFM])
+@pytest.mark.parametrize("pair", [(3, 3), (2.5, 4)])
+def test_uniform(runtime, kernels, names, pair, monkeypatch):
+    monkeypatch.setitem(sys.modules, "optionb_moe_ext", None)
+    layer = runtime.experts()
+    rates = [pair] * 2
+    method = make_method(layer, rates, names)
+    load(layer, method, rates)
+    assert not method.is_mixed and method.bsz_max == 32
+    assert all(not p.numel() and not p.requires_grad for p in layer.parameters())
+    assert all(not key.startswith("_pqx") for key in layer.state_dict())
+    x = torch.full((32, 128), 65536.0, dtype=torch.bfloat16)
+    ids = torch.tensor([[1, 0]], dtype=torch.int32).expand(32, -1)
+    rw = torch.ones(32, 2)
+    assert method.apply(layer, x[:0], rw[:0], ids[:0]).shape == (0, 128)
+    assert not kernels.coop and not kernels.allocations
+    first = method.apply(layer, x[:1], rw[:1], ids[:1])
+    second = method.apply(layer, x, rw, ids)
+    assert first.dtype == second.dtype == x.dtype and (first == 1).all() and (second == 2).all()
+    assert kernels.coop[0][0][0, 0] == 65504 and kernels.coop[0][3:5] == pair
+    assert kernels.coop[0][-1] is kernels.coop[1][-1] and not kernels.allocations
+
+
+@pytest.mark.parametrize("duplicate, chunks", [(False, [256, 44]), (True, [128, 128, 44])])
+def test_chunked_prefill(runtime, kernels, duplicate, chunks):
+    layer = runtime.experts()
+    layer.moe_config.hidden_dim = 124
+    method = make_method(layer)
+    load(layer, method)
+    x = torch.arange(300, dtype=torch.half)[:, None].expand(-1, 124)
+    ids = torch.tensor([[0, 0 if duplicate else 1]]).expand(300, -1)
+    out = method.apply(layer, x, torch.full((300, 2), 0.5), ids)
+    assert torch.equal(out, x * 6) and out.dtype == x.dtype
+    assert [n for n, _ in kernels.gather] == chunks
+    assert len(kernels.allocations) == 1 and not kernels.coop
+    assert all(tile == 64 and max(counts) <= 256 for _, _, tile, counts, _ in kernels.fused)
+
+
+def test_mixed(runtime, kernels, tmp_path, monkeypatch):
+    data = {k.replace(".trellis", ".ext.trellis"): v for k, v in expert_data(MIXED).items()}
+    with pytest.raises(ValueError, match="per_expert_mixed_k"):
+        configured(runtime, write(tmp_path, data, extended=True))
+    cfg = configured(runtime, write(tmp_path, data, extended=True,
+                                    changes={"must_understand": ["per_expert_mixed_k"]}))
+    layer = runtime.experts()
+    with monkeypatch.context() as context:
+        context.delattr(sys.modules["pqx_ext"], "OptionBMoePlan")
+        context.setitem(sys.modules, "optionb_moe_ext", None)
+        with pytest.raises(ImportError, match="optionb_moe_ext"):
+            cfg.get_quant_method(layer, PREFIX)
+        assert not cfg._claimed_leaves and not cfg._claimed_modules
+    method = cfg.get_quant_method(layer, PREFIX)
+    load(layer, method, MIXED)
+    assert method.is_mixed and method.decode_max_b == 8
+    plan, = kernels.plans
+    assert (plan["Hi"], plan["H"], plan["I"], plan["Ho"], plan["H_out"]) == (128,) * 5
+    assert (plan["topk_max"], plan["max_bsz"], plan["E"], plan["act"], plan["gated"]) == (2, 8, 2, "silu", True)
+    for name, values in (("k2_gate", [8, 5]), ("k2_up", [8, 5]), ("k2_down", [6, 8])):
+        assert plan[name].dtype == torch.uint8 and plan[name].tolist() == values
+    x = torch.arange(1, 10, dtype=torch.half)[:, None].expand(-1, 128)
+    ids = torch.tensor([[0, 1]] * 8 + [[-1, 2]], dtype=torch.int32)
+    rw = torch.tensor([[0.5, 0.25]] * 9)
+    rw[0, 0] = 0
+    assert torch.equal(method.apply(layer, x[:8], rw[:8], ids[:8]), x[:8])
+    assert len(kernels.runs) == 1 and kernels.runs[0][1] == "auto"
+    out = method.apply(layer, x, rw, ids)
+    expected = x * (rw[:, :1] * 7 + rw[:, 1:] * 6.5)
+    expected[-1] = 0
+    assert torch.equal(out, expected.half())
+    assert [f[:3] for f in kernels.fused] == [(2.5, 4, 16), (4, 3, 16)]
+    assert [f[-1] for f in kernels.fused] == [[plan["g_trellis"][i].item()] for i in (1, 0)]
+    assert kernels.gather == [(9, [2, 0] + [1, 0] * 7 + [2, 2])]
+    assert not kernels.coop
+
+
+def test_ep(runtime, kernels):
+    layer = runtime.experts(4, expert_map=[1, -1, 0, -1])
+    rates = UNIFORM * 2
+    method = make_method(layer, rates)
+    load(layer, method, rates)
+    assert layer._pqx_moe_g2l.tolist() == [1, -1, 0, -1]
+    x = torch.ones(3, 128, dtype=torch.half)
+    method.apply(layer, x, torch.ones(3, 2), torch.tensor([[0, 1], [2, 3], [-1, 4]]))
+    assert kernels.coop[0][1].tolist() == [[1, -1], [0, -1], [-1, -1]]
+    assert len(kernels.coop[0][2]) == 2
+    assert send(layer, 1, "w1", "mul1", None) is False
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_mixed_global_uniform_local(runtime, kernels, monkeypatch, legacy):
+    from contextlib import nullcontext
+    from vllm_pqx import _runtime
+    _runtime.reset_warnings()
+    prefix = "EXL3_MOE_OPTIONB_" if legacy else "PQX_MOE_"
+    monkeypatch.setenv(prefix + "MAX_B", "2")
+    monkeypatch.setenv(prefix + "MODE", "mma")
+    ext = sys.modules["pqx_ext"]
+    monkeypatch.setattr(ext, "MixedRateMoEPlan", ext.OptionBMoePlan, raising=False)
+    monkeypatch.delattr(ext, "OptionBMoePlan")
+    layer = runtime.experts(4, expert_map=[-1, 1, -1, 0])
+    method = make_method(layer, MIXED * 2)
+    with pytest.warns(DeprecationWarning) if legacy else nullcontext() as log:
+        load(layer, method, MIXED * 2)
+    if legacy:
+        assert len(log) == 2
+    assert kernels.plans[0]["k2_up"].tolist() == [5, 5]
+    x = torch.ones(3, 128, dtype=torch.half)
+    ids = torch.tensor([[1, 2], [3, 0], [-1, -1]])
+    rw = torch.ones(3, 2)
+    method.apply(layer, x[:2], rw[:2], ids[:2])
+    assert kernels.runs[0][0].tolist() == [[1, -1], [0, -1]] and kernels.runs[0][1] == "mma"
+    assert method.apply(layer, x, rw, ids)[:, 0].tolist() == [6.5, 6.5, 0.0]
+
+
+def test_tp(runtime, kernels):
+    layer = runtime.experts()
+    layer.moe_config.tp_size, layer.moe_config.tp_rank = 2, 1
+    method = make_method(layer)
+    load(layer, method)
+    for role in ("w1", "w3", "w2"):
+        trellis = getattr(layer, f"_pqx_moe_{role}_trellis_0")
+        assert trellis.is_contiguous() and trellis.shape == (8, 8, 48)
+        assert trellis[0, 0, 0] == (3072 if role == "w2" else 384)
+        for side in ("suh", "svh"):
+            scale = getattr(layer, f"_pqx_moe_{role}_{side}_0")
+            assert scale.shape == (128,) and scale.data_ptr() % 16 == 0
+            assert scale[0] == (129 if (side == "suh") == (role == "w2") else 1)
+    layer.moe_config.intermediate_size_per_partition = 64
+    with pytest.raises(ValueError, match="128"):
+        create(layer, make_method(layer))
+
+
+def test_gateless_legacy(runtime, kernels):
+    layer = runtime.experts()
+    layer.moe_config.activation = SimpleNamespace(value="relu2_no_mul")
+    layer.moe_config.is_act_and_mul = False
+    method = make_method(layer, names=("up_proj", None, "down_proj"), legacy=True)
+    load(layer, method, legacy=True)
+    assert not method.gated and method.act_id == 2
+    assert layer._pqx_moe_w1_suh_0.tolist() == layer._pqx_moe_w2_svh_1.tolist() == ([-1] + [1] * 14 + [-1]) * 8
+    x = torch.ones(1, 128, dtype=torch.half)
+    method.apply(layer, x, torch.ones(1, 2), torch.tensor([[0, 1]]))
+    assert kernels.coop[0][5] == 2
+
+
+@pytest.mark.parametrize("names", [DEFAULT, LFM])
+def test_split_gate_up(runtime, tmp_path, names):
+    data = expert_data(names=names)
+    bad = f"{PREFIX}.0.{names[1]}"
+    with pytest.raises(ValueError, match="split_gate_up_k"):
+        spec.load_and_validate_checkpoint(write(tmp_path, data | dense(bad, 4)))
+    with pytest.raises(ValueError, match="unsupported.*split_gate_up_k"):
+        spec.load_and_validate_checkpoint(write(tmp_path, data, extended=True,
+                                                changes={"must_understand": ["split_gate_up_k"]}))
+    cfg = configured(runtime, write(tmp_path, data))
+    cfg.checkpoint.leaves[bad].bits_per_weight = 4
+    layer = runtime.experts()
+    layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name = names
+    with pytest.raises(ValueError, match="K_gate"):
+        cfg.get_quant_method(layer, PREFIX)
+    assert not cfg._claimed_leaves
+
+
+@pytest.mark.parametrize("field,value", [
+    ("activation", "gelu"), ("activation", "swigluoai"), ("activation", "relu2"),
+    ("apply_router_weight_on_input", True), ("has_bias", True), ("enable_eplb", True),
+    ("swiglu_limit", 0), ("swiglu_alpha", 1), ("swiglu_beta", 0)])
+def test_unsupported(runtime, field, value):
+    layer = runtime.experts()
+    setattr(layer if hasattr(layer, field) else layer.moe_config, field, value)
+    with pytest.raises(NotImplementedError, match=field):
+        create(layer, make_method(layer))
+
+
+@pytest.mark.parametrize("case", ["bias", "mixed", "missing"])
+def test_invalid_expert_group(runtime, tmp_path, case):
+    data = expert_data()
+    name = PREFIX + ".0.gate_proj"
+    if case == "bias":
+        data[name + ".bias"] = ("F16", [128], bytes(256))
+    else:
+        for key in dense(name):
+            del data[key]
+        if case == "mixed":
+            data[name + ".weight"] = ("BF16", [128, 128], bytes(32768))
+    cfg = configured(runtime, write(tmp_path, data))
+    with pytest.raises((ValueError, NotImplementedError), match=case):
+        cfg.get_quant_method(runtime.experts(), PREFIX)
+    assert not cfg._claimed_leaves and not cfg._claimed_modules
+
+
+def test_shard_errors(runtime):
+    layer = runtime.experts()
+    method = make_method(layer)
+    create(layer, method)
+    with pytest.raises(ValueError, match="missing"):
+        method.process_weights_after_loading(layer)
+    with pytest.raises(ValueError, match="ready"):
+        method.apply(layer, torch.empty(0, 128), None, None)
+    with pytest.raises(ValueError, match="shard"):
+        layer.w13_suh.weight_loader(layer.w13_suh, None, shard_id="w2", expert_id=0)
+    for kind, t in (("mul1", torch.tensor(0, dtype=torch.int32)),
+                    ("mul1", torch.tensor([-2082680531], dtype=torch.int32)),
+                    ("suh", torch.ones(128)), ("suh", torch.ones(127, dtype=torch.half)),
+                    ("suh", torch._neg_view(torch.ones(128, dtype=torch.half))),
+                    ("trellis", torch.ones(8, 8, 64, dtype=torch.int16))):
+        with pytest.raises(ValueError, match=kind):
+            send(layer, 0, "w1", kind, t)
+    assert send(layer, 0, "w1", "svh", torch.ones(128, dtype=torch.half))
+    with pytest.raises(ValueError, match="duplicate"):
+        send(layer, 0, "w1", "svh", torch.ones(128, dtype=torch.half))
+
+
+def test_inputs(runtime, kernels):
+    layer = runtime.experts()
+    layer.moe_config.activation = "gelu_tanh"
+    method = make_method(layer)
+    load(layer, method)
+    x = torch.ones(1, 128, dtype=torch.half)
+    ids, rw = torch.tensor([[0, 1]]), torch.ones(1, 2)
+    for args in ((x.float(), rw, ids), (x[:, :-1], rw, ids), (x[0], rw, ids),
+                 (x, rw, ids[:0]), (x, rw[:, :1], ids), (x, rw[:, :1], ids[:, :1])):
+        with pytest.raises(ValueError):
+            method.apply(layer, *args)
+    assert not kernels.coop
+    method.apply(layer, x, rw, ids)
+    assert kernels.coop[0][5] == 1
+
+
+@pytest.mark.parametrize("value", ["0", "33"])
+def test_invalid_mixed_batch(runtime, kernels, monkeypatch, value):
+    monkeypatch.setenv("PQX_MOE_MAX_B", value)
+    layer = runtime.experts()
+    with pytest.raises(ValueError, match="PQX_MOE_MAX_B"):
+        load(layer, make_method(layer, MIXED), MIXED)
+    assert not kernels.plans
+
+
+def test_capture_limit_guard(runtime, kernels, monkeypatch):
+    from types import SimpleNamespace
+
+    mode_pw = SimpleNamespace(name="PIECEWISE", value=1)
+    mode_none = SimpleNamespace(name="NONE", value=0)
+    state = {"cfg": None}
+    runtime.module("vllm.config", get_current_vllm_config_or_none=lambda: state["cfg"])
+
+    # Uniform (topk=2 -> bsz_max=32): >32 rejected, <=32, empty, NONE, and enforce_eager allowed.
+    state["cfg"] = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=False),
+        compilation_config=SimpleNamespace(cudagraph_mode=mode_pw, cudagraph_capture_sizes=[1, 8, 64],
+                                           max_cudagraph_capture_size=64))
+    with pytest.raises(ValueError, match="max-cudagraph-capture-size 32"):
+        create(runtime.experts(), make_method(runtime.experts()))
+    state["cfg"].compilation_config.cudagraph_capture_sizes = [1, 8, 32]
+    create(runtime.experts(), make_method(runtime.experts()))
+    state["cfg"].compilation_config.cudagraph_capture_sizes = []
+    create(runtime.experts(), make_method(runtime.experts()))
+    state["cfg"].compilation_config.cudagraph_capture_sizes = None
+    state["cfg"].compilation_config.cudagraph_mode = mode_none
+    create(runtime.experts(), make_method(runtime.experts()))
+    state["cfg"].compilation_config.cudagraph_mode = mode_pw
+    state["cfg"].model_config.enforce_eager = True
+    create(runtime.experts(), make_method(runtime.experts()))
+
+    # Mixed (default PQX_MOE_MAX_B=8): >8 rejected and names PQX_MOE_MAX_B.
+    state["cfg"] = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=False),
+        compilation_config=SimpleNamespace(cudagraph_mode=mode_pw, cudagraph_capture_sizes=None,
+                                           max_cudagraph_capture_size=16))
+    with pytest.raises(ValueError, match="PQX_MOE_MAX_B"):
+        create(runtime.experts(), make_method(runtime.experts(), MIXED))
+    monkeypatch.setenv("PQX_MOE_MAX_B", "16")
+    create(runtime.experts(), make_method(runtime.experts(), MIXED))
+
+
+def test_prefill_row_tiers(runtime, kernels):
+    layer = runtime.experts(4, topk=1)
+    method = make_method(layer, UNIFORM * 2)
+    load(layer, method, UNIFORM * 2)
+    ids = torch.tensor([0] * 33 + [1] * 32 + [2] * 16 + [3] * 40)[:, None]
+    x = torch.ones(len(ids), 128, dtype=torch.half)
+    out = method.apply(layer, x, torch.ones_like(ids, dtype=torch.float32), ids)
+    assert (out == 6).all() and [f[2] for f in kernels.fused] == [64, 32, 16]
+    assert len(kernels.gather) == 1
+
+
+def test_capacity(runtime, kernels):
+    layer = runtime.experts(16, topk=16)
+    rates = UNIFORM * 8
+    method = make_method(layer, rates)
+    load(layer, method, rates)
+    x = torch.ones(17, 128, dtype=torch.half)
+    ids = torch.arange(16).expand(17, -1)
+    rw = torch.ones(17, 16)
+    method.apply(layer, x[:16], rw[:16], ids[:16])
+    method.apply(layer, x, rw, ids)
+    assert len(kernels.coop) == len(kernels.gather) == 1
+
+
+def test_invalid_shapes(runtime):
+    layer = runtime.experts()
+    layer.moe_config.hidden_dim = 126
+    with pytest.raises(ValueError, match="hidden_size"):
+        create(layer, make_method(layer))
+    layer.moe_config.hidden_dim = 256
+    with pytest.raises(ValueError, match="shape"):
+        create(layer, make_method(layer))
+    layer = runtime.experts(expert_map=[0, 0])
+    with pytest.raises(ValueError, match="duplicate"):
+        load(layer, make_method(layer))
