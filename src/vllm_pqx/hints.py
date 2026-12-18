@@ -9,6 +9,7 @@ from ._runtime import env_with_fallback
 
 DEFAULT_INT8_PREFILL_MAX_K = 5.0
 VALID_PREFILL_HINTS = ("auto", "int8", "fp16", "fp8", "bf16")
+VALID_PREFILL_TERMS = ("auto", 1, 2)
 VALID_DECODE_HINTS = ("auto", "int8", "fp16")
 VALID_OUT_DTYPES = ("auto", "fp16", "fp32")
 _LOGGED_ONCE = set()
@@ -21,6 +22,7 @@ class ResolvedHint:
     decode: str
     out_dtype: str
     warnings: tuple = ()
+    prefill_terms: str | int = "auto"
 
 
 def reset_logged_warnings():
@@ -49,15 +51,15 @@ def resolve_compute_hint(hint, *, bits_per_weight, is_mul1=True, has_int8_prefil
         warn("compute_hint", hint, "expected an object")
         hint = {}
     for key, value in hint.items():
-        if key not in ("prefill_activation", "decode_activation", "out_dtype"):
+        if key not in ("prefill_activation", "prefill_activation_terms", "decode_activation", "out_dtype"):
             warn(key, value, "unknown field")
 
     def read(field, choices):
         value = hint.get(field, choices[0])
-        if value not in choices:
-            warn(field, value, "unknown value")
-            return choices[0]
-        return value
+        if type(value) is not bool and value in choices:
+            return value
+        warn(field, value, "unknown value")
+        return choices[0]
 
     limit = env_with_fallback("PQX_INT8_PREFILL_MAX_K", "EXL3_INT8_PREFILL_MAX_K", DEFAULT_INT8_PREFILL_MAX_K)
     try:
@@ -93,5 +95,6 @@ def resolve_compute_hint(hint, *, bits_per_weight, is_mul1=True, has_int8_prefil
         warn("decode_activation", decode, "INT8 disabled or unavailable")
         decode = "fp16"
     out = read("out_dtype", VALID_OUT_DTYPES)
+    terms = read("prefill_activation_terms", VALID_PREFILL_TERMS)
     return ResolvedHint(prefill, "fp16" if decode == "auto" else decode,
-                        "fp32" if force_fp32_out or out == "fp32" else "fp16", tuple(warnings))
+                        "fp32" if force_fp32_out or out == "fp32" else "fp16", tuple(warnings), terms)

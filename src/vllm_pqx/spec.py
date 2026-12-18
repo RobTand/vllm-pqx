@@ -15,14 +15,16 @@ from .spec_ext import (
     FLOAT_DTYPES, FORMAT_VERSION, HALF_MASK, LEAF_TRELLIS_FORMATS, MUL1_MULTIPLIER,
     NATIVE_FORMATS, PAD_TO, QUANT_FORMAT_EXL3, QUANT_FORMAT_MUL1, QUANT_FORMAT_RTQ1,
     QUANT_FORMAT_RTQ2, QUANT_METHOD, QUANT_METHODS, RESERVED_MUST_UNDERSTAND_TOKENS,
-    SIDECAR_NGRAM, STRICT_DTYPES, TILE, TORCH_TO_WIRE_DTYPE, _json, extract_leaf_suffix,
-    is_pad_key, native_rotation_tokens, read_header, require, rotation_tokens, split_tensor_key,
+    SIDECAR_NGRAM, STRICT_DTYPES, TILE, TORCH_TO_WIRE_DTYPE, is_pad_key,
+    native_rotation_tokens, read_header, read_metadata, require, rotation_tokens, split_tensor_key,
     valid_shape, validate_extended_tokens, validate_native_leaf, validate_pad_tensors,
-    validate_trellis_ext_leaf,
+    validate_period16_mask, validate_trellis_ext_leaf,
 )
 
 SUPPORTED_TOKENS = frozenset({"pad_tensors", "per_expert_mixed_k", "native_fp8_fp4",
                               "custom_rotation", "bf16_scales", "rtq1"})
+SIDECAR_ONLY_KEYS = frozenset({"tensor_storage", "leaf_defaults", "leaf_overrides"})
+SIDECAR_CONFIG_NAMES = ("quantization_config.json", "quantization_config.json.zst", "quantization_config.json.gz")
 
 
 @dataclass
@@ -86,6 +88,10 @@ def validate_raw_quant_config(cfg_qcfg, *, supported_tokens=SUPPORTED_TOKENS):
     strict = profile == COMPAT_STRICT
     require(profile in (COMPAT_STRICT, COMPAT_PQX), "invalid compat_profile")
     require(strict or method == QUANT_METHOD, "pqx-1.0 requires quant_method pqx")
+    if "leaf_defaults" in q or "leaf_overrides" in q:
+        require(not strict, "leaf_defaults and leaf_overrides require pqx-1.0")
+        require("leaf_defaults" in q and "tensor_storage" not in q,
+                "leaf_overrides require leaf_defaults, which excludes tensor_storage")
     if "avg_bits" in q:
         require(legacy, "avg_bits forbidden with format_version")
         avg = q.pop("avg_bits")
@@ -99,6 +105,12 @@ def validate_raw_quant_config(cfg_qcfg, *, supported_tokens=SUPPORTED_TOKENS):
     tokens = q.get("must_understand", [])
     require(isinstance(tokens, list), "invalid must_understand")
     required = {"rtq2"} if codebook == QUANT_FORMAT_RTQ2 else set()
+    if "leaf_defaults" in q:
+        leaf_defaults = _object(q["leaf_defaults"], "leaf_defaults")
+        require(not {"stored_tensors", "logical_shape"}.intersection(leaf_defaults),
+                "leaf_defaults forbids stored_tensors and logical_shape")
+        if "period16_mask" in leaf_defaults:
+            validate_period16_mask("leaf_defaults", leaf_defaults["period16_mask"], required)
     defaults = _object(q.get("rotation_defaults", {}), "rotation_defaults")
     require(defaults.keys() <= {"trellis", "exl3", "native"}, "unknown rotation_defaults group")
     if "exl3" in defaults and "trellis" in defaults:
@@ -130,8 +142,34 @@ def validate_raw_quant_config(cfg_qcfg, *, supported_tokens=SUPPORTED_TOKENS):
 
 def check_parity(a, b):
     def summary(q):
-        return json.dumps({k: v for k, v in q.items() if k != "tensor_storage"}, sort_keys=True)
+        return json.dumps({k: v for k, v in q.items() if k not in SIDECAR_ONLY_KEYS}, sort_keys=True)
     require(summary(a) == summary(b), "quantization_config mismatch")
+
+
+def _config(root, cfg, supported_tokens):
+    paths = [root / name for name in SIDECAR_CONFIG_NAMES]
+    found = [p for p in paths if p.exists() or p.is_symlink()]
+    require(len(found) <= 1, f"ambiguous quantization_config sidecar files: {', '.join(p.name for p in found)}")
+    summary = cfg.get("quantization_config")
+    if summary is not None:
+        extra = SIDECAR_ONLY_KEYS.intersection(_object(summary, "quantization_config"))
+        require(not extra, f"config.json summary forbids {sorted(extra)}")
+        summary = validate_raw_quant_config(summary, supported_tokens=supported_tokens)
+    q = summary
+    if found:
+        path, = found
+        require(path.is_file(), f"invalid sidecar {path.name}")
+        if path.suffix != ".json":
+            require(summary and summary.get("compat_profile") == COMPAT_PQX,
+                    "compressed sidecars require pqx-1.0")
+        q = validate_raw_quant_config(read_metadata(path), supported_tokens=supported_tokens)
+        if summary is not None:
+            check_parity(summary, q)
+    require(q is not None, "missing quantization_config")
+    if "format_version" in q:
+        require(summary is not None and found and ("tensor_storage" in q or "leaf_defaults" in q),
+                "PQX requires config.json and a sidecar with tensor_storage or leaf_defaults")
+    return q
 
 
 def _blocks(file, offset, length):
@@ -168,12 +206,19 @@ def _physical(root, q):
     profile = q.get("compat_profile", COMPAT_STRICT)
     align = q.get("shard_alignment", {})
     if indexed:
-        obj = _json(index.read_bytes())
+        obj = read_metadata(index)
         weights = obj.get("weight_map")
         require(isinstance(weights, dict) and weights, "invalid weight_map")
         require(all(isinstance(s, str) for s in weights.values()), "invalid shard names")
         files = set(weights.values())
         require(SIDECAR_NGRAM not in files, "sidecar in weight_map")
+        metadata = _object(obj.get("metadata"), "index metadata")
+        if "shard_sha256" in metadata:
+            hashes = _object(metadata["shard_sha256"], "shard_sha256")
+            require(hashes.keys() == files, "shard_sha256 must cover exactly the indexed shards")
+            for name, digest in hashes.items():
+                require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest),
+                        f"invalid shard_sha256 for {name}")
     else:
         require(not sidecar.exists(), "ngram sidecar requires index")
         require(not align.get("pad_tensors"), "pad_tensors require index")
@@ -196,7 +241,7 @@ def _physical(root, q):
             cursor += desc["n_bytes"]
     if indexed:
         require(weights.keys() == tensors.keys(), "incomplete weight_map")
-        total = _object(obj.get("metadata"), "index metadata").get("total_size")
+        total = metadata.get("total_size")
         require(type(total) is int and total == sum(t["n_bytes"] for t in tensors.values()), "total_size")
     sidecar_spec, sidecar_tensors = None, {}
     if sidecar.is_file():
@@ -208,15 +253,40 @@ def _physical(root, q):
     return tensors, sidecar_tensors, frozenset(pads), sidecar_spec, locations
 
 
-def _infer(physical):
-    storage = {}
-    for key, tensor in physical.items():
-        name, suffix = split_tensor_key(key)
-        entry = storage.setdefault(name, {"stored_tensors": {}})
-        entry["stored_tensors"][key] = tensor
-        if suffix in ("trellis", "ext.trellis") and len(tensor["shape"]) == 3:
-            entry.update(quant_format=QUANT_FORMAT_EXL3, bits_per_weight=tensor["shape"][2] / TILE,
-                         mul1_multiplier=MUL1_MULTIPLIER)
+def _merge_leaf(defaults, override):
+    if override is None:
+        return dict(defaults)
+    if "quant_format" in override and override["quant_format"] != defaults.get("quant_format"):
+        return dict(override)
+    merged = defaults | override
+    for key in ("rotation", "compute_hint"):
+        if isinstance(defaults.get(key), dict) and isinstance(override.get(key), dict):
+            merged[key] = defaults[key] | override[key]
+    return merged
+
+
+def _storage(q, grouped):
+    if "leaf_defaults" in q:
+        overrides = _object(q.get("leaf_overrides", {}), "leaf_overrides")
+        for name, override in overrides.items():
+            require(name in grouped and isinstance(override, dict), f"invalid leaf_overrides entry {name!r}")
+        return {name: _merge_leaf(q["leaf_defaults"], overrides.get(name)) for name in grouped}
+    if "tensor_storage" not in q:  # Legacy metadata without descriptors.
+        storage = q["tensor_storage"] = {}
+        for name, tensors in grouped.items():
+            entry = storage[name] = {"stored_tensors": tensors}
+            for key, t in tensors.items():
+                if key.endswith(".trellis") and len(t["shape"]) == 3:
+                    entry.update(quant_format=QUANT_FORMAT_EXL3, bits_per_weight=t["shape"][2] / TILE,
+                                 mul1_multiplier=MUL1_MULTIPLIER)
+    storage = _object(q["tensor_storage"], "tensor_storage")
+    require(storage, "invalid tensor_storage")
+    if "format_version" not in q:
+        # Stock 1.7.4 omits these parent-owned tensors from tensor_storage.
+        for name in grouped.keys() - storage.keys():
+            if all(k.endswith(("conv.conv.weight", ".expert_bias")) and t["dtype"] in FLOAT_DTYPES
+                   and t["shape"] for k, t in grouped[name].items()):
+                storage[name] = {"stored_tensors": grouped[name]}
     return storage
 
 
@@ -315,22 +385,29 @@ def _plain(leaf, parts, meta):
         require(d in FLOAT_DTYPES and dims == shape[:1], f"{name}.{suffix}")
 
 
-def _leaf(name, meta, q, physical, sidecar, sidecar_spec, required):
-    stored = _object(meta, name).get("stored_tensors")
-    require(name and isinstance(stored, dict) and stored, f"{name} missing stored_tensors")
+def _leaf(name, meta, q, tensors, sidecar, sidecar_spec, required):
+    _object(meta, name)
+    if "stored_tensors" not in meta:
+        require(q.get("compat_profile") == COMPAT_PQX, f"{name} missing stored_tensors")
+        stored = tensors
+    else:
+        stored = _object(meta["stored_tensors"], f"{name} stored_tensors")
+        if stored.keys() != tensors.keys():
+            raise ValueError(f"{name} stored_tensors mismatch {stored.keys() ^ tensors.keys()}")
     parts = {}
-    for key, t in stored.items():
-        suffix = extract_leaf_suffix(name, key)
-        tag = _object(t, key).get("dtype")
-        require(isinstance(tag, str), f"{key} dtype")
-        dtype = TORCH_TO_WIRE_DTYPE.get(tag, tag)
-        require(valid_shape(t.get("shape")) and type(t.get("n_bytes")) is int and
-                physical.get(key) == dict(dtype=dtype, shape=t["shape"], n_bytes=t["n_bytes"]),
-                f"{key} stored_tensors mismatch")
-        parts[suffix] = (dtype, t["shape"])
+    for key, tensor in tensors.items():
+        if stored is not tensors:
+            desc = _object(stored[key], key)
+            tag = desc.get("dtype")
+            require(isinstance(tag, str) and len(desc) == 3 and valid_shape(desc.get("shape"))
+                    and type(desc.get("n_bytes")) is int and TORCH_TO_WIRE_DTYPE.get(tag, tag) == tensor["dtype"]
+                    and desc["shape"] == tensor["shape"] and desc["n_bytes"] == tensor["n_bytes"],
+                    f"{key} stored_tensors mismatch")
+        parts[key[len(name) + 1:]] = (tensor["dtype"], tensor["shape"])
     fmt = meta.get("quant_format")
     require(fmt is None or isinstance(fmt, str), f"{name} quant_format")
     trellis = fmt in LEAF_TRELLIS_FORMATS
+    require(trellis or "period16_mask" not in meta, f"{name} period16_mask requires trellis")
     defaults = q.get("rotation_defaults", {})
     base = DEFAULT_TRELLIS_ROTATION if trellis else DEFAULT_NATIVE_ROTATION
     group = defaults.get("trellis", defaults.get("exl3", {})) if trellis else defaults.get("native", {})
@@ -338,9 +415,9 @@ def _leaf(name, meta, q, physical, sidecar, sidecar_spec, required):
     hints = q.get("compute_hint", {}) | _object(meta.get("compute_hint", {}), f"{name} compute_hint")
     leaf = LeafSpec(name, fmt, meta.get("bits_per_weight"), raw_name=name, rotation=rot, compute_hint=hints,
                     has_bias="bias" in parts, stored_tensors=stored, has_mul1="mul1" in parts)
-    if stored.keys() & sidecar.keys():
+    if tensors.keys() & sidecar.keys():
         require(fmt in (None, "mul1_ring") and sidecar_spec and sidecar_spec.prefix == name and
-                stored.keys() == sidecar.keys(), f"{name} PLE sidecar tensor_storage mismatch")
+                tensors.keys() == sidecar.keys(), f"{name} PLE sidecar tensor_storage mismatch")
         _ring_metadata(meta, name, "ple", sidecar_spec.k)
         leaf.is_ple_sidecar = True
         leaf.plan = sidecar_spec
@@ -411,35 +488,21 @@ def _tied(cfg, hf_config, leaves):
 
 def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=SUPPORTED_TOKENS) -> CheckpointSpec:
     root = Path(model_dir)
-    cfg = _json((root / "config.json").read_bytes())
-    path = root / "quantization_config.json"
-    summary = cfg.get("quantization_config")
-    q = validate_raw_quant_config(_json(path.read_bytes()) if path.is_file() else summary,
-                                  supported_tokens=supported_tokens)
-    if summary is not None and path.is_file():
-        check_parity(validate_raw_quant_config(summary, supported_tokens=supported_tokens), q)
+    cfg = read_metadata(root / "config.json")
+    q = _config(root, cfg, supported_tokens)
     current = "format_version" in q
-    require(not current or (summary is not None and path.is_file() and "tensor_storage" in q),
-            "PQX requires config.json and quantization_config.json with tensor_storage")
     shards, sidecar, pads, sidecar_spec, locations = _physical(root, q)
     physical = shards | sidecar
-    if "tensor_storage" not in q:
-        q["tensor_storage"] = _infer(physical)
-    storage = q["tensor_storage"]
-    require(isinstance(storage, dict) and storage, "invalid tensor_storage")
+    grouped = {}
+    for key, tensor in physical.items():
+        name, _ = split_tensor_key(key)
+        grouped.setdefault(name, {})[key] = tensor
+    require(grouped, "no non-pad physical leaves")
+    storage = _storage(q, grouped)
+    if storage.keys() != grouped.keys():
+        raise ValueError(f"tensor_storage mismatch {storage.keys() ^ grouped.keys()}")
     required = {"pad_tensors"} if pads else set()
-    leaves = {n: _leaf(n, t, q, physical, sidecar, sidecar_spec, required) for n, t in storage.items()}
-    keys = {key for leaf in leaves.values() for key in leaf.stored_tensors}
-    # Stock 1.7.4 omits these parent-owned tensors from tensor_storage.
-    if not current:
-        inferred = _infer({k: shards[k] for k in shards.keys() - keys
-                           if k.endswith(("conv.conv.weight", ".expert_bias"))
-                           and shards[k]["dtype"] in FLOAT_DTYPES and shards[k]["shape"]})
-        for name, meta in inferred.items():
-            require(name not in leaves, f"{name} legacy leaf collision")
-            leaves[name] = _leaf(name, meta, q, physical, sidecar, sidecar_spec, required)
-            keys.update(leaves[name].stored_tensors)
-    require(keys == physical.keys(), f"tensor_storage mismatch {keys ^ physical.keys()}")
+    leaves = {n: _leaf(n, t, q, grouped[n], sidecar, sidecar_spec, required) for n, t in storage.items()}
     profile = q.get("compat_profile", COMPAT_STRICT)
     mixed = _cohorts(leaves, required)
     tokens = q.get("must_understand", [])
@@ -453,7 +516,7 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
             None, QUANT_FORMAT_EXL3, QUANT_FORMAT_MUL1)
         require(all(t["dtype"] in STRICT_DTYPES for t in physical.values()), "strict dtype")
         require(all(s.quant_format in formats for s in leaves.values()), "strict quant_format")
-        require(not any(extract_leaf_suffix(s.raw_name, key).startswith("ext.")
+        require(not any(key.startswith(s.raw_name + ".ext.")
                         for s in leaves.values() for key in s.stored_tensors), "strict forbids .ext.*")
     tied = _tied(cfg, hf_config, leaves)
     _check_mx_scales(leaves, physical, locations)

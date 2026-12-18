@@ -59,12 +59,27 @@ def test_periodic_fields(changes, field):
         periodic(**changes)
 
 
-def test_mask_needs_backend_even_at_same_width():
-    with pytest.raises(NotImplementedError, match="period16_mask"):
-        periodic(period16_mask=0x5555, trellis_suffix="ext.trellis")
-    plan = periodic(period16_mask=7, tile_words=35, bits_per_weight=2.1875,
-                    trellis_suffix="ext.trellis", available_backends={"period16_mask"})
-    assert plan.required_tokens == {"period16_mask"} and plan.tile_words == 35
+def test_canonical_masks():
+    masks = spec.CANONICAL_PERIOD16_MASKS
+    assert len(masks) == 16 and masks[8] == spec.HALF_MASK == 0xAAAA
+    for p, mask in enumerate(masks):
+        assert mask.bit_count() == p
+        assert mask == sum(1 << i for i in range(16) if (i + 1) * p // 16 > i * p // 16)
+
+
+@pytest.mark.parametrize("mask,k", [(0x8888, 2.25), (0x1111, 2.25), (0x5555, 2.5), (7, 2.1875)])
+def test_mask_needs_backend_even_at_same_width(mask, k):
+    args = dict(quant_format="rtq1", period16_mask=mask, tile_words=int(k * 16), bits_per_weight=k,
+                trellis_suffix="ext.trellis")
+    with pytest.raises(NotImplementedError, match="capability period16_mask"):
+        periodic(**args)
+    needed = {"period16_mask"}
+    if mask != 0x8888:
+        with pytest.raises(NotImplementedError, match="arbitrary_period16_mask"):
+            periodic(**args, available_backends=needed)
+        needed.add("arbitrary_period16_mask")
+    plan = periodic(**args, available_backends=needed)
+    assert plan.required_tokens == {"rtq1"} | needed and plan.tile_words == k * 16
 
 
 @pytest.mark.parametrize("update", [dict(kind="dct"), dict(block_size=0), dict(sides="both"), dict(sides="none"),
@@ -251,6 +266,18 @@ def resolve(monkeypatch):
         return hints.resolve_compute_hint(hint, bits_per_weight=k, **({"has_int8_prefill": True} | caps))
 
     return resolve
+
+
+@pytest.mark.parametrize("value", ["auto", 1, 2])
+def test_prefill_terms(resolve, value):
+    hint = resolve({"prefill_activation_terms": value})
+    assert not hint.warnings and hint.prefill_terms == value
+
+
+@pytest.mark.parametrize("value", [True, 0, 3, "2"])
+def test_invalid_prefill_terms(resolve, value):
+    hint = resolve({"prefill_activation_terms": value})
+    assert hint.prefill_terms == "auto" and "prefill_activation_terms" in hint.warnings[0]
 
 
 def test_compute_policy(resolve, monkeypatch):

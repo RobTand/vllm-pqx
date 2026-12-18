@@ -2,10 +2,10 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/RobTand/vllm-pqx/main/docs/pqx_config.schema.json",
   "title": "PQX v1.0 Quantization Configuration",
-  "description": "Validates config.json[\"quantization_config\"] (summary) and quantization_config.json (summary + tensor_storage) for PQX v1.0 checkpoints (profiles exllamav3-1.7-strict and pqx-1.0).",
+  "description": "Validates the PQX v1.0 configuration summary and the decoded metadata sidecar with explicit or default leaf descriptors.",
   "type": "object",
   "if": {
-    "required": ["tensor_storage"]
+    "$ref": "#/$defs/hasSidecarKeys"
   },
   "then": {
     "$ref": "#/$defs/quantizationConfigFile"
@@ -14,6 +14,20 @@
     "$ref": "#/$defs/quantizationConfigSummary"
   },
   "$defs": {
+    "hasSidecarKeys": {
+      "anyOf": [
+        { "required": ["tensor_storage"] },
+        { "required": ["leaf_defaults"] },
+        { "required": ["leaf_overrides"] }
+      ]
+    },
+    "canonicalPeriod16Mask": {
+      "enum": [0, 32768, 32896, 33824, 34952, 37448, 42148, 43604,
+               43690, 54698, 56026, 60854, 61166, 64478, 65278, 65534]
+    },
+    "canonicalMaskIfPresent": {
+      "properties": { "period16_mask": { "$ref": "#/$defs/canonicalPeriod16Mask" } }
+    },
     "mustUnderstandToken": {
       "type": "string",
       "enum": [
@@ -22,6 +36,7 @@
         "rtq1",
         "extended_half_rates",
         "period16_mask",
+        "arbitrary_period16_mask",
         "custom_rotation",
         "bf16_scales",
         "native_fp8_fp4",
@@ -77,9 +92,9 @@
         }
       ]
     },
-    "rotation": {
+    "rotationFields": {
       "type": "object",
-      "required": ["kind", "block_size", "sides", "scale_dtype"],
+      "additionalProperties": false,
       "properties": {
         "kind": {
           "type": "string",
@@ -97,7 +112,11 @@
           "type": "string",
           "enum": ["fp16", "bf16", "none"]
         }
-      },
+      }
+    },
+    "rotation": {
+      "$ref": "#/$defs/rotationFields",
+      "required": ["kind", "block_size", "sides", "scale_dtype"],
       "allOf": [
         {
           "if": {
@@ -117,8 +136,7 @@
             }
           }
         }
-      ],
-      "additionalProperties": false
+      ]
     },
     "defaultTrellisRotation": {
       "type": "object",
@@ -205,6 +223,7 @@
           "type": "string",
           "enum": ["auto", "int8", "fp16", "fp8", "bf16"]
         },
+        "prefill_activation_terms": { "enum": ["auto", 1, 2] },
         "decode_activation": {
           "type": "string",
           "enum": ["auto", "int8", "fp16"]
@@ -241,7 +260,6 @@
     },
     "baseLeaf": {
       "type": "object",
-      "required": ["stored_tensors"],
       "properties": {
         "stored_tensors": {
           "type": "object",
@@ -558,9 +576,58 @@
       ],
       "unevaluatedProperties": false
     },
+    "quantFormat": {
+      "enum": [
+        "mul1", "exl3", "rtq1", "rtq2", "mul1_ring",
+        "fp8_e4m3", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "nvfp4",
+        "fp16", "bf16"
+      ]
+    },
+    "leafDefaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "quant_format": { "$ref": "#/$defs/quantFormat" },
+        "bits_per_weight": { "type": "number", "minimum": 0.5, "maximum": 32, "multipleOf": 0.0625 },
+        "mul1_multiplier": { "type": "integer", "const": 2212286765 },
+        "codebook": { "enum": ["mul1", "rtq1", "rtq2"] },
+        "ka": { "type": "integer", "minimum": 0, "maximum": 8 },
+        "period16_mask": { "type": "integer", "minimum": 0, "maximum": 65534 },
+        "tile_words": { "type": "integer", "minimum": 8, "maximum": 128 },
+        "rtq2_id": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "ring_kind": { "enum": ["embed", "ple"] },
+        "scale_strategy": { "enum": ["channel", "block", "group", "tensor_group"] },
+        "group_size": { "enum": [16, 32] },
+        "block_structure": { "const": [128, 128] },
+        "rotation": { "$ref": "#/$defs/rotationFields" },
+        "compute_hint": { "$ref": "#/$defs/computeHint" }
+      }
+    },
+    "leafOverride": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "quant_format": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/quantFormat" }] },
+        "bits_per_weight": { "$ref": "#/$defs/leafDefaults/properties/bits_per_weight" },
+        "mul1_multiplier": { "$ref": "#/$defs/leafDefaults/properties/mul1_multiplier" },
+        "codebook": { "$ref": "#/$defs/leafDefaults/properties/codebook" },
+        "ka": { "$ref": "#/$defs/leafDefaults/properties/ka" },
+        "period16_mask": { "$ref": "#/$defs/leafDefaults/properties/period16_mask" },
+        "tile_words": { "$ref": "#/$defs/leafDefaults/properties/tile_words" },
+        "rtq2_id": { "$ref": "#/$defs/leafDefaults/properties/rtq2_id" },
+        "ring_kind": { "$ref": "#/$defs/leafDefaults/properties/ring_kind" },
+        "scale_strategy": { "$ref": "#/$defs/leafDefaults/properties/scale_strategy" },
+        "group_size": { "$ref": "#/$defs/leafDefaults/properties/group_size" },
+        "block_structure": { "$ref": "#/$defs/leafDefaults/properties/block_structure" },
+        "rotation": { "$ref": "#/$defs/rotationFields" },
+        "compute_hint": { "$ref": "#/$defs/computeHint" },
+        "stored_tensors": { "$ref": "#/$defs/baseLeaf/properties/stored_tensors" },
+        "logical_shape": { "$ref": "#/$defs/logicalShape" }
+      }
+    },
     "leafDescriptor": {
       "type": "object",
-      "required": ["stored_tensors"],
+      "properties": { "quant_format": { "$ref": "#/$defs/quantFormat" } },
       "allOf": [
         {
           "if": { "properties": { "quant_format": { "enum": ["mul1", "exl3"] } }, "required": ["quant_format"] },
@@ -598,22 +665,11 @@
             ]
           },
           "then": { "$ref": "#/$defs/unquantizedLeaf" }
-        },
-        {
-          "properties": {
-            "quant_format": {
-              "type": "string",
-              "enum": [
-                "mul1", "exl3", "rtq1", "rtq2", "mul1_ring",
-                "fp8_e4m3", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "nvfp4",
-                "fp16", "bf16"
-              ]
-            }
-          }
         }
       ]
     },
     "strictLeafDescriptor": {
+      "required": ["stored_tensors"],
       "allOf": [
         { "$ref": "#/$defs/leafDescriptor" },
         {
@@ -777,17 +833,47 @@
     "quantizationConfigSummary": {
       "allOf": [
         { "$ref": "#/$defs/quantizationConfigBase" },
-        { "not": { "required": ["tensor_storage"] } }
+        { "not": { "$ref": "#/$defs/hasSidecarKeys" } }
       ],
       "unevaluatedProperties": false
     },
     "quantizationConfigFile": {
+      "properties": {
+        "tensor_storage": { "$ref": "#/$defs/tensorStorage" },
+        "leaf_defaults": { "$ref": "#/$defs/leafDefaults" },
+        "leaf_overrides": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/tensorStorage/propertyNames" },
+          "additionalProperties": { "$ref": "#/$defs/leafOverride" }
+        }
+      },
+      "oneOf": [{ "required": ["tensor_storage"] }, { "required": ["leaf_defaults"] }],
+      "dependentRequired": { "leaf_overrides": ["leaf_defaults"] },
       "allOf": [
         { "$ref": "#/$defs/quantizationConfigBase" },
         {
-          "required": ["tensor_storage"],
-          "properties": {
-            "tensor_storage": { "$ref": "#/$defs/tensorStorage" }
+          "if": { "required": ["leaf_defaults"] },
+          "then": { "properties": { "compat_profile": { "const": "pqx-1.0" } } }
+        },
+        {
+          "if": {
+            "not": {
+              "properties": {
+                "tensor_storage": { "additionalProperties": { "$ref": "#/$defs/canonicalMaskIfPresent" } },
+                "leaf_defaults": { "$ref": "#/$defs/canonicalMaskIfPresent" },
+                "leaf_overrides": { "additionalProperties": { "$ref": "#/$defs/canonicalMaskIfPresent" } }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "must_understand": {
+                "allOf": [
+                  { "contains": { "const": "period16_mask" } },
+                  { "contains": { "const": "arbitrary_period16_mask" } }
+                ]
+              }
+            }
           }
         },
         {
