@@ -1238,7 +1238,7 @@ def test_explicit_consumption(runtime, tmp_path):
     for bad in ([], ["missing"], ["head.suh"]):
         with pytest.raises(ValueError):
             cfg.register_stacked_raw("stacked_raw", bad)
-    cfg.register_stacked_raw("stacked_raw", keys, synthetic_padding=True)
+    cfg.register_stacked_raw("stacked_raw", keys)
     with pytest.raises(ValueError):
         cfg.register_stacked_raw("other", keys[:1])
     with pytest.raises(ValueError):
@@ -1301,3 +1301,50 @@ def test_mapped_child_buffer(runtime, tmp_path):
     cfg.register_buffer_destinations([key])
     cfg.record_write(key, "backbone.new.weight")
     cfg.verify_complete_consumption(model, require_writes=True)
+
+
+def test_sidecar_rejects_auxiliary_group(tmp_path):
+    external_table(tmp_path)
+    owner = spec.load_and_validate_checkpoint(tmp_path).sidecar_spec.prefix
+    aux = spec.AuxiliaryGroupSpec(owner, {"aux_a": spec.AuxiliaryTensorSpec("BF16", (2,))})
+    with pytest.raises(ValueError, match="overlaps sidecar"):
+        spec.load_and_validate_checkpoint(tmp_path, auxiliary_groups=[aux])
+
+
+@pytest.mark.parametrize("method", ["exclude", "stacked", "buffer", "verify"])
+def test_destination_methods_require_checkpoint(runtime, method):
+    cfg = runtime.config({})
+    calls = {
+        "exclude": lambda: cfg.exclude_leaves(["ignore"], reason="unused"),
+        "stacked": lambda: cfg.register_stacked_raw("stacked_raw", ["raw_a.weight"]),
+        "buffer": lambda: cfg.register_buffer_destinations(["buf_a"]),
+        "verify": cfg.verify_complete_consumption,
+    }
+    with pytest.raises(ValueError, match="local checkpoint"):
+        calls[method]()
+
+
+def test_stacked_raw_rejects_synthetic_padding(runtime, tmp_path):
+    cfg = configured(runtime, write(tmp_path, {"raw_a.weight": ("BF16", [2], bytes(4))}))
+    with pytest.raises(TypeError):
+        cfg.register_stacked_raw("stacked_raw", ["raw_a.weight"], synthetic_padding=True)
+
+
+@pytest.mark.parametrize("setup,register,target", [
+    ("claim", "stacked", ["raw_a.weight"]),
+    ("claim", "buffer", ["raw_a"]),
+    ("write", "stacked", ["raw_b.weight"]),
+    ("write", "buffer", ["raw_b.weight"]),
+])
+def test_destinations_reject_claimed_and_written(runtime, tmp_path, setup, register, target):
+    plain = ("BF16", [2], bytes(4))
+    cfg = configured(runtime, write(tmp_path, {"raw_a.weight": plain, "raw_b.weight": plain}))
+    if setup == "claim":
+        cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), "raw_a")
+    else:
+        cfg.record_write("raw_b.weight", "raw_b.weight")
+    with pytest.raises(ValueError, match=r"raw_[ab]\.weight"):
+        if register == "stacked":
+            cfg.register_stacked_raw("stacked_raw", target)
+        else:
+            cfg.register_buffer_destinations(target)

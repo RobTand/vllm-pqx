@@ -125,7 +125,6 @@ class PqxConfig(QuantizationConfig):
         self._excluded_leaves = {}
         self._stacked_raw = {}
         self._buffer_keys = set()
-        self._synthetic_padding = set()
         self._sidecar_binding = None
         self._sidecar_bound = False
         self.checkpoint = None
@@ -254,53 +253,60 @@ class PqxConfig(QuantizationConfig):
         if raw in leaf.stored_tensors:
             self.record_write(raw, destination, shard_id)
 
+    def _require_checkpoint(self):
+        require(self.checkpoint is not None,
+                "Validate the local checkpoint before registering or checking destinations")
+        return self.checkpoint
+
     def exclude_leaves(self, names, *, reason):
+        ck = self._require_checkpoint()
         require(_nonempty(reason), "empty exclusion reason")
         names = _names(names)
         for name in names:
-            require(name in self.checkpoint.leaves and name not in self._claimed_leaves and
+            require(name in ck.leaves and name not in self._claimed_leaves and
                     self._excluded_leaves.get(name, reason) == reason and
                     not (self._sidecar_binding and name == self._sidecar_binding.owner),
                     f"unknown, claimed or conflicting exclusion {name}")
-            keys = self.checkpoint.leaves[name].stored_tensors.keys()
+            keys = ck.leaves[name].stored_tensors.keys()
             require(not (keys & self._stacked_raw.keys() or keys & self._buffer_keys or keys & self.written_keys.keys()),
                     f"{name} already has a destination")
         self._excluded_leaves.update(dict.fromkeys(names, reason))
         self._checked = False
 
     def _destinations(self, raw_keys, *, buffers):
+        ck = self._require_checkpoint()
         keys = set()
         for name in _names(raw_keys):
-            if buffers and name in self.checkpoint.leaves:
-                keys.update(self.checkpoint.leaves[name].stored_tensors)
+            if buffers and name in ck.leaves:
+                keys.update(ck.leaves[name].stored_tensors)
             else:
                 keys.add(name)
         for key in keys:
-            require(key in self.checkpoint.physical_non_pad_keys, f"unknown key {key}")
+            require(key in ck.physical_non_pad_keys, f"unknown key {key}")
             leaf = self._raw_leaves[split_tensor_key(key)[0]]
             binding = self._sidecar_binding
-            require(leaf.name not in self._excluded_leaves and key not in self._stacked_raw and
-                    key not in self._buffer_keys and not (binding and key in binding.tensor_keys),
+            require(leaf.name not in self._excluded_leaves and leaf.name not in self._claimed_leaves and
+                    key not in self._stacked_raw and key not in self._buffer_keys and
+                    key not in self.written_keys and not (binding and key in binding.tensor_keys),
                     f"unknown or conflicting key {key}")
             require(buffers or (leaf.quant_format in (None, "fp16", "bf16") and not leaf.is_ring_embedding),
                     f"{key} requires an unquantized tensor")
         return keys
 
-    def register_stacked_raw(self, destination, raw_keys, *, synthetic_padding=False):
+    def register_stacked_raw(self, destination, raw_keys):
         _names((destination,))
-        require(type(synthetic_padding) is bool, "invalid synthetic_padding")
         keys = self._destinations(raw_keys, buffers=False)
         self._stacked_raw.update(dict.fromkeys(keys, destination))
-        if synthetic_padding:
-            self._synthetic_padding.add(destination)
 
     def register_buffer_destinations(self, raw_keys):
         self._buffer_keys.update(self._destinations(raw_keys, buffers=True))
 
     def verify_complete_consumption(self, model=None, *, require_writes=False):
+        """Check declared destinations; require_writes=True is per-rank for PP=1, EP=1 runs."""
+        ck = self._require_checkpoint()
         if self._checked and model is None and not require_writes and not self._excluded_leaves:
             return
-        leaves, binding = self.checkpoint.leaves, self._sidecar_binding
+        leaves, binding = ck.leaves, self._sidecar_binding
         excluded = {key for n in self._excluded_leaves for key in leaves[n].stored_tensors}
         conflicts = (self._claimed_leaves & self._excluded_leaves.keys()) | (excluded & self.written_keys.keys())
         require(not conflicts, f"excluded leaves claimed or written {sorted(conflicts)}")

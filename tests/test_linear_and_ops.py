@@ -1108,25 +1108,17 @@ def test_partial_qkv_head_attrs(runtime):
         create(runtime, layer, [leaf(n=384, logical_shape=(128, 384))], widths=[128, 64, 64])
 
 
-def test_cropped_rate_output(rates_ext, monkeypatch):
-    original = torch.Tensor.to
-
-    def legacy_to(t, *args, **kwargs):
-        if kwargs.get("dtype") == t.dtype and kwargs.get("memory_format") == torch.contiguous_format:
-            return t
-        return original(t, *args, **kwargs)
-
-    for convert in (original, legacy_to):
-        monkeypatch.setattr(torch.Tensor, "to", convert)
-        for fp32, wide in ((True, False), (False, False), (False, True)):
+def test_cropped_rate_output(rates_ext):
+    for out_n in (91, 111):
+        for fp32, wide in ((True, False), (False, False), (False, True), (True, True)):
             u = torch.ones(128, dtype=torch.bfloat16 if wide else torch.half)
             x = torch.arange(256).reshape(2, 128).to(u.dtype)
             b = torch.zeros(8, 8, 72, dtype=torch.int16)
-            handle = ops.prepare_ext_rates(b, u, u, 4.5, 128, 111, sides="none", wide=wide)
-            y = ops.pqx_ext_rates_fwd(x, u, u, 111, "none", fp32, wide, handle.plan_id)
-            assert y.is_contiguous() and y.shape == (2, 111)
+            handle = ops.prepare_ext_rates(b, u, u, 4.5, 128, out_n, sides="none", wide=wide)
+            y = ops.pqx_ext_rates_fwd(x, u, u, out_n, "none", fp32, wide, handle.plan_id)
+            assert y.is_contiguous() and y.stride() == (out_n, 1) and y.shape == (2, out_n)
             assert y.dtype == (torch.float32 if fp32 or wide else torch.half)
-            assert torch.equal(y, extended_expected(rates_ext, x, u, u, "none")[:, :111])
+            assert torch.equal(y, extended_expected(rates_ext, x, u, u, "none")[:, :out_n].to(y.dtype))
 
 
 def test_grouped_columns(runtime, tmp_path, ext):

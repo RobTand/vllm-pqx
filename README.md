@@ -89,4 +89,6 @@ Use `exclude_leaves` with exact names and a reason. Declare packed raw keys
 with `register_stacked_raw` and buffers with `register_buffer_destinations`.
 Call `record_write` for each physical key loaded outside the plugin. Then call
 `config.verify_complete_consumption(model, require_writes=True)` to check
-destinations and require one write per included key.
+destinations and require one write per included key. `require_writes=True`
+enforces per-rank completeness for single-stage (`PP=1`), `EP=1` runs where
+every included key is written on that rank.

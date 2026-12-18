@@ -476,6 +476,7 @@ def _leaf(name, meta, q, tensors, sidecar, sidecar_spec, required, auxiliary):
     leaf = LeafSpec(name, fmt, meta.get("bits_per_weight"), raw_name=name, rotation=rot, compute_hint=hints,
                     has_bias="bias" in parts, stored_tensors=stored, has_mul1="mul1" in parts)
     if auxiliary is not None:
+        require(not (tensors.keys() & sidecar.keys()), f"{name} auxiliary group overlaps sidecar")
         auxiliary.validate(leaf, parts)
     elif tensors.keys() & sidecar.keys():
         require(fmt in (None, "mul1_ring") and sidecar_spec and sidecar_spec.prefix == name and

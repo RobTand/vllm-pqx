@@ -226,8 +226,7 @@ def ext_rates_forward(x, ext_plan, suh, svh, out_n, *, sides, fp32, has_mma, max
     del w
     if out_n < out_pad:
         y = y[:, :out_n]
-    y = y.to(dtype=out_dtype, memory_format=torch.contiguous_format)
-    return y if y.is_contiguous() else y.contiguous()
+    return y.to(dtype=out_dtype, memory_format=torch.contiguous_format).contiguous()
 
 
 def pqx_ext_rates_fwd(x: Tensor, suh: Tensor, svh: Tensor, out_n: int, sides: str,
