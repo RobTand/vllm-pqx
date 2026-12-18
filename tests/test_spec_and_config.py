@@ -1,13 +1,17 @@
+import gzip
+import io
+import json
 import os
 import struct
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from vllm_pqx import spec
+from vllm_pqx import spec, spec_ext
 
-from _checkpoint import INDEX, MODEL, NAME, PAD, QCFG, change, configured, dense, ple, shard, write
+from _checkpoint import INDEX, MODEL, NAME, PAD, QCFG, change, configured, dense, descriptors, ple, shard, write
 
 
 @pytest.mark.parametrize("legacy", [True, False])
@@ -36,6 +40,282 @@ def test_valid(tmp_path, legacy, fallback):
     leaf = ck.leaves[NAME]
     assert (leaf.bits_per_weight, leaf.in_pad, leaf.out_pad) == (3, 128, 128)
     assert ck.physical_non_pad_keys == set(dense())
+
+
+def test_optional_stored_tensors(tmp_path):
+    write(tmp_path, edit=lambda s: s[NAME].pop("stored_tensors"))
+    with pytest.raises(ValueError, match="stored_tensors"):
+        spec.load_and_validate_checkpoint(tmp_path)
+    data = ple(tmp_path)
+    expected = descriptors(dense() | data)
+    for name in (NAME, "ple"):
+        change(tmp_path / QCFG, lambda q: q["tensor_storage"][name].pop("stored_tensors"))
+        ck = spec.load_and_validate_checkpoint(tmp_path)
+        assert ck.leaves[name].stored_tensors == expected[name]["stored_tensors"]
+
+
+@pytest.mark.parametrize("bad", [None, {}, "mismatch", "partial"])
+def test_explicit_stored_tensors(tmp_path, bad):
+    write(tmp_path, extended=True)
+    stored = descriptors(dense())[NAME]["stored_tensors"]
+    assert spec.load_and_validate_checkpoint(tmp_path).leaves[NAME].stored_tensors == stored
+    if bad == "mismatch":
+        stored[NAME + ".suh"]["shape"] = [64]
+    elif bad == "partial":
+        del stored[NAME + ".svh"]
+    else:
+        stored = bad
+    change(tmp_path / QCFG, lambda q: q["tensor_storage"][NAME].update(stored_tensors=stored))
+    with pytest.raises(ValueError, match="stored_tensors"):
+        spec.load_and_validate_checkpoint(tmp_path)
+
+
+DEFAULTS = dict(quant_format="mul1", bits_per_weight=3, mul1_multiplier=2212286765)
+
+
+def compact(root, defaults=DEFAULTS, **fields):
+    def edit(q):
+        del q["tensor_storage"]
+        q.update(leaf_defaults=defaults, **fields)
+    change(root / QCFG, edit)
+    return root
+
+
+def test_uniform_defaults(tmp_path):
+    write(tmp_path, dense() | dense("other") | {PAD: ("U8", [3], bytes(3))}, extended=True,
+          index=True, changes=dict(must_understand=["pad_tensors"]))
+    ck = spec.load_and_validate_checkpoint(compact(tmp_path))
+    assert ck.leaves.keys() == {NAME, "other"}
+    for name, leaf in ck.leaves.items():
+        assert leaf.plan.bits_per_weight == 3 and leaf.stored_tensors.keys() == dense(name).keys()
+
+
+def test_nested_defaults(tmp_path):
+    defaults = dict(DEFAULTS, quant_format="rtq1", rotation=dict(sides="in_only"),
+                    compute_hint=dict(prefill_activation="fp16", out_dtype="fp16"))
+    override = dict(quant_format="rtq1", rotation=dict(scale_dtype="bf16"), compute_hint=dict(out_dtype="fp32"))
+    tensors = dense(ext=True) | dense("other", ext=True)
+    for suffix in (".suh", ".svh"):
+        tensors[NAME + suffix] = ("BF16", [128], bytes(256))
+    write(tmp_path, tensors, extended=True, changes=dict(must_understand=["rtq1", "custom_rotation", "bf16_scales"]))
+    ck = spec.load_and_validate_checkpoint(compact(tmp_path, defaults, leaf_overrides={NAME: override}))
+    assert ck.leaves[NAME].rotation == dict(spec.DEFAULT_TRELLIS_ROTATION, sides="in_only", scale_dtype="bf16")
+    assert ck.leaves[NAME].compute_hint == dict(prefill_activation="fp16", out_dtype="fp32")
+    assert ck.leaves["other"].rotation["scale_dtype"] == "fp16"
+    assert ck.leaves["other"].compute_hint["out_dtype"] == "fp16"
+
+
+def test_format_switch(tmp_path):
+    data = dense() | {"norm.weight": ("BF16", [8], bytes(16)), "router.weight": ("F32", [8], bytes(32)),
+                      "proj.weight": ("F8_E4M3", [8, 8], bytes(64)), "proj.weight_scale": ("F32", [8, 1], bytes(32))}
+    changes = dict(must_understand=["native_fp8_fp4"], compute_hint={"out_dtype": "fp32"})
+    write(tmp_path, data, extended=True, changes=changes)
+    overrides = dict(norm={"quant_format": "bf16"}, router={"quant_format": None},
+                     proj=dict(quant_format="fp8_e4m3", scale_strategy="channel"))
+    defaults = dict(DEFAULTS, compute_hint={"out_dtype": "fp16"}, rotation=spec.DEFAULT_TRELLIS_ROTATION)
+    ck = spec.load_and_validate_checkpoint(compact(tmp_path, defaults, leaf_overrides=overrides))
+    for name, override in overrides.items():
+        leaf = ck.leaves[name]
+        assert leaf.quant_format == override["quant_format"] and leaf.bits_per_weight is None
+        assert leaf.rotation == spec.DEFAULT_NATIVE_ROTATION
+        assert leaf.compute_hint == {"out_dtype": "fp32"}
+        assert spec._merge_leaf(defaults, override) == override
+    assert ck.leaves["proj"].plan.in_features == 8
+
+
+@pytest.mark.parametrize("defaults,overrides", [
+    (None, {}), ({"stored_tensors": {}}, {}), ({"logical_shape": [1, 1]}, {}), (DEFAULTS, None),
+    (DEFAULTS, {NAME: None}), (DEFAULTS, {"unknown": {}}), (DEFAULTS, {"": {}}), (DEFAULTS, {PAD: {}}),
+    (DEFAULTS, {"ext": {}}), (DEFAULTS, {"a.ext": {}})])
+def test_invalid_defaults(tmp_path, defaults, overrides):
+    compact(write(tmp_path, extended=True), defaults, leaf_overrides=overrides)
+    with pytest.raises(ValueError, match="leaf_defaults|leaf_overrides"):
+        spec.load_and_validate_checkpoint(tmp_path)
+
+
+@pytest.mark.parametrize("fields,keep", [({}, False), (dict(leaf_overrides={}), False),
+                                         (dict(leaf_defaults=DEFAULTS), True), (dict(leaf_overrides={}), True)])
+def test_sidecar_exclusivity(tmp_path, fields, keep):
+    write(tmp_path, extended=True)
+    if not keep:
+        change(tmp_path / QCFG, lambda q: q.pop("tensor_storage"))
+    change(tmp_path / QCFG, lambda q: q.update(fields))
+    with pytest.raises(ValueError, match="tensor_storage|leaf_defaults"):
+        spec.load_and_validate_checkpoint(tmp_path)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_strict_forbids_defaults(tmp_path, legacy):
+    compact(write(tmp_path, legacy=legacy))
+    with pytest.raises(ValueError, match="leaf_defaults"):
+        spec.load_and_validate_checkpoint(tmp_path)
+
+
+@pytest.mark.parametrize("key", ["tensor_storage", "leaf_defaults", "leaf_overrides"])
+def test_summary_excludes_leaf_metadata(tmp_path, key):
+    spec.check_parity({"bits": 3}, {"bits": 3, key: {}})
+    write(tmp_path, extended=True)
+    change(tmp_path / "config.json", lambda c: c["quantization_config"].update({key: {}}))
+    with pytest.raises(ValueError, match=key):
+        spec.load_and_validate_checkpoint(tmp_path)
+
+
+@pytest.mark.parametrize("bad", [None, {}, {MODEL: "A" * 64}, {MODEL: "a" * 63}, {MODEL: "a" * 64 + "\n"},
+                                  {MODEL: 42}, {MODEL: "a" * 64, spec.SIDECAR_NGRAM: "b" * 64}])
+def test_shard_sha256(tmp_path, bad):
+    path = write(tmp_path, index=True) / INDEX
+    change(path, lambda idx: idx["metadata"].update(shard_sha256={MODEL: "abcd0123" * 8}))
+    assert spec.load_and_validate_checkpoint(tmp_path).physical_non_pad_keys == dense().keys()
+    change(path, lambda idx: idx["metadata"].update(shard_sha256=bad))
+    with pytest.raises(ValueError, match="shard_sha256"):
+        spec.load_and_validate_checkpoint(tmp_path)
+
+
+@pytest.mark.parametrize("name", ["config.json", QCFG, INDEX])
+def test_metadata_limit(tmp_path, monkeypatch, name):
+    path = write(tmp_path, index=True) / name
+    limit = max((tmp_path / n).stat().st_size for n in ("config.json", QCFG, INDEX))
+    monkeypatch.setattr(spec_ext, "MAX_METADATA_BYTES", limit)
+    assert NAME in spec.load_and_validate_checkpoint(tmp_path).leaves
+    path.write_bytes(path.read_bytes().ljust(limit + 1))
+    with pytest.raises(ValueError, match=name):
+        spec.load_and_validate_checkpoint(tmp_path)
+
+
+def compressed(root, suffix=".gz"):
+    path = root / QCFG
+    raw = path.read_bytes()
+    target = path.rename(root / (QCFG + suffix))
+    target.write_bytes(gzip.compress(raw) if suffix == ".gz" else b"frame")
+    return target, raw
+
+
+def test_gzip_metadata(tmp_path, monkeypatch):
+    path, raw = compressed(compact(write(tmp_path, extended=True)))
+    monkeypatch.setattr(spec_ext, "MAX_METADATA_BYTES", len(raw))
+    assert spec.load_and_validate_checkpoint(tmp_path).leaves[NAME].has_mul1
+    path.write_bytes(gzip.compress(raw + bytes(65536)))
+    with pytest.raises(ValueError, match="limit"):
+        spec.load_and_validate_checkpoint(tmp_path)
+    path.write_bytes(gzip.compress(raw)[:-4])
+    with pytest.raises(ValueError, match="gz"):
+        spec.load_and_validate_checkpoint(tmp_path)
+
+
+@pytest.mark.parametrize("backend", [None, "compression.zstd", "zstandard"])
+def test_zstd_metadata(tmp_path, monkeypatch, backend):
+    _, raw = compressed(write(tmp_path, extended=True), ".zst")
+    for module in ("compression", "compression.zstd", "zstandard"):
+        monkeypatch.setitem(sys.modules, module, None)
+    if backend is None:
+        with pytest.raises(ImportError, match="pip install zstandard"):
+            spec.load_and_validate_checkpoint(tmp_path)
+        return
+
+    class ZstdError(Exception):
+        pass
+
+    class Reader(io.BytesIO):
+        def read(self, n):
+            assert n == min(65536, limit + 1 - self.tell())
+            return super().read(n)
+
+    def open_zstd(file, mode="rb"):
+        assert mode == "rb" and file.read() == b"frame"
+        if payload is None:
+            raise ZstdError
+        return Reader(payload)
+
+    def stream_reader(file, *, read_across_frames=False):
+        assert read_across_frames is True
+        return open_zstd(file)
+
+    decoder = SimpleNamespace(ZstdError=ZstdError, open=open_zstd,
+                              ZstdDecompressor=lambda: SimpleNamespace(stream_reader=stream_reader))
+    monkeypatch.setitem(sys.modules, backend, decoder)
+    if backend == "compression.zstd":
+        monkeypatch.setitem(sys.modules, "compression", SimpleNamespace(zstd=decoder))
+    payload = raw.ljust(65540)
+    limit = len(payload)
+    monkeypatch.setattr(spec_ext, "MAX_METADATA_BYTES", limit)
+    assert NAME in spec.load_and_validate_checkpoint(tmp_path).leaves
+    payload += b" "
+    with pytest.raises(ValueError, match="limit"):
+        spec.load_and_validate_checkpoint(tmp_path)
+    payload = None
+    with pytest.raises(ValueError, match="zst"):
+        spec.load_and_validate_checkpoint(tmp_path)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_strict_forbids_compression(tmp_path, legacy):
+    compressed(write(tmp_path, legacy=legacy))
+    with pytest.raises(ValueError, match="compressed"):
+        spec.load_and_validate_checkpoint(tmp_path)
+
+
+def test_ambiguous_metadata(tmp_path):
+    write(tmp_path, extended=True)
+    (tmp_path / (QCFG + ".zst")).symlink_to("missing")
+    with pytest.raises(ValueError, match="ambiguous quantization_config sidecar files"):
+        spec.load_and_validate_checkpoint(tmp_path)
+
+
+def test_unsupported_metadata_suffix(tmp_path):
+    path = tmp_path / "metadata.txt"
+    path.write_text("{}")
+    with pytest.raises(ValueError, match="unsupported metadata file"):
+        spec_ext.read_metadata(path)
+
+
+def test_sidecar_schema():
+    jsonschema = pytest.importorskip("jsonschema")
+    schema = json.loads((Path(__file__).resolve().parents[1] / "docs/pqx_config.schema.json").read_text())
+    validator = jsonschema.Draft202012Validator(schema)
+    assert schema["$defs"]["canonicalPeriod16Mask"]["enum"] == list(spec_ext.CANONICAL_PERIOD16_MASKS)
+    summary = dict(quant_method="pqx", bits=3, format_version="1.0", codebook="mul1",
+                   compat_profile="pqx-1.0", must_understand=[])
+    strict = dict(summary, compat_profile="exllamav3-1.7-strict")
+    storage = {NAME: DEFAULTS}
+    validator.validate(summary)
+    validator.validate(dict(strict, tensor_storage=descriptors(dense())))
+    validator.validate(dict(summary, tensor_storage=storage))
+    validator.validate(dict(summary, leaf_defaults=DEFAULTS))
+    validator.validate(dict(summary, leaf_defaults=DEFAULTS, leaf_overrides={
+        NAME: dict(rotation={"sides": "in_out"}, compute_hint={"prefill_activation_terms": 2}),
+        "norm": dict(quant_format=None)}))
+    for bad in (dict(strict, tensor_storage=storage), dict(strict, leaf_defaults=DEFAULTS),
+                dict(summary, tensor_storage=storage, leaf_defaults=DEFAULTS),
+                dict(summary, tensor_storage=storage, leaf_overrides={}), dict(summary, leaf_overrides={}),
+                dict(summary, leaf_defaults={"logical_shape": [1, 1]}),
+                dict(summary, tensor_storage={NAME: {"stored_tensors": {}}}),
+                dict(summary, compute_hint={"prefill_activation_terms": True})):
+        assert not validator.is_valid(bad), bad
+
+    for mask in (0x8888, 0x1111):
+        leaf = dict(DEFAULTS, quant_format="rtq1", period16_mask=mask, bits_per_weight=2.25)
+        for fields in (dict(tensor_storage={NAME: leaf}), dict(leaf_defaults=leaf),
+                       dict(leaf_defaults=DEFAULTS, leaf_overrides={NAME: leaf})):
+            q = dict(summary, **fields, must_understand=["rtq1", "period16_mask"])
+            if mask == 0x1111:
+                assert not validator.is_valid(q)
+                assert not validator.is_valid(dict(q, must_understand=["rtq1", "arbitrary_period16_mask"]))
+                q["must_understand"].append("arbitrary_period16_mask")
+            validator.validate(q)
+
+
+def test_no_physical_leaves(tmp_path):
+    compact(write(tmp_path, {}, extended=True))
+    with pytest.raises(ValueError, match="no non-pad"):
+        spec.load_and_validate_checkpoint(tmp_path)
+
+
+def test_overridden_mask_still_needs_declaration(tmp_path):
+    write(tmp_path, dense(k=2.5, ext=True), extended=True, changes=dict(must_understand=["rtq1"]))
+    defaults = dict(DEFAULTS, quant_format="rtq1", bits_per_weight=2.5, period16_mask=0x5555)
+    compact(tmp_path, defaults, leaf_overrides={NAME: {"period16_mask": 0xAAAA}})
+    with pytest.raises(ValueError, match="arbitrary_period16_mask"):
+        spec.load_and_validate_checkpoint(tmp_path)
 
 
 def test_indexed_padding(tmp_path):
@@ -196,18 +476,20 @@ def test_no_bool(tmp_path, field):
         spec.load_and_validate_checkpoint(tmp_path)
 
 
-@pytest.mark.parametrize("token", ["extended_half_rates", "period16_mask", "custom_rotation",
+@pytest.mark.parametrize("token", ["extended_half_rates", "period16_mask", "arbitrary_period16_mask", "custom_rotation",
                                    "bf16_scales", "split_gate_up_k", "per_expert_mixed_k",
                                    "native_fp8_fp4"])
 def test_undeclared_extension(tmp_path, token):
-    extra = token in ("period16_mask", "extended_half_rates", "custom_rotation", "bf16_scales")
+    extra = token in ("period16_mask", "arbitrary_period16_mask", "extended_half_rates", "custom_rotation", "bf16_scales")
     data = dense(k=4.5 if token == "extended_half_rates" else 2.5, ext=extra)
     meta, changes = {}, {}
     if extra:
         meta.update(quant_format="rtq1")
         changes.update(must_understand=["rtq1"])
-    if token == "period16_mask":
+    if token.endswith("period16_mask"):
         meta.update(period16_mask=0x5555)
+    if token == "arbitrary_period16_mask":
+        changes["must_understand"].append("period16_mask")
     if token == "custom_rotation":
         changes.update(rotation_defaults={"exl3": {"sides": "in_only"}})
     if token == "bf16_scales":
@@ -225,7 +507,7 @@ def test_undeclared_extension(tmp_path, token):
         meta.update(quant_format="fp8_e4m3", scale_strategy="channel")
     write(tmp_path, data, extended=True, changes=changes, edit=lambda s: s[NAME].update(meta))
     with pytest.raises(ValueError, match=token):
-        spec.load_and_validate_checkpoint(tmp_path)
+        spec.load_and_validate_checkpoint(tmp_path, supported_tokens=spec.RESERVED_MUST_UNDERSTAND_TOKENS)
 
 
 @pytest.mark.parametrize("extended", [False, True])
@@ -800,5 +1082,6 @@ def test_rtq1_mask_is_not_implied_by_width(tmp_path, k):
     if k == 2.5:
         meta["period16_mask"] = 0x5555
     write(tmp_path, data, extended=True, changes=changes, edit=lambda s: s[NAME].update(meta))
-    with pytest.raises(ValueError, match="extended_half_rates" if k == 4.5 else "period16_mask"):
+    error = {2.25: "requires period16_mask", 2.5: "arbitrary_period16_mask", 4.5: "extended_half_rates"}
+    with pytest.raises(ValueError, match=error[k]):
         spec.load_and_validate_checkpoint(tmp_path)

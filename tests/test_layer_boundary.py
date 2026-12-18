@@ -41,7 +41,8 @@ def test_imports():
 
 
 def test_cold_import():
-    blocked = FORBIDDEN | {"torch", "vllm", "pqx_ext", "pqx_moe_ext", "exllamav3_ext", "optionb_moe_ext"}
+    blocked = FORBIDDEN | {"torch", "vllm", "pqx_ext", "pqx_moe_ext", "exllamav3_ext", "optionb_moe_ext",
+                           "jsonschema", "zstandard"}
     code = f"""
 import sys
 class Block:

@@ -13,7 +13,7 @@
 **PQX** (`pqx`) is a standalone **Layer 1** checkpoint wire format built strictly on top of standard Hugging Face `safetensors` (verified against `safetensors 0.8.0`). It defines two interoperability profiles:
 
 1. **`"exllamav3-1.7-strict"`** — strict backward-compatible baseline using the unmodified `mul1` trellis codebook (`0x83DCD12D`), integer bitrates `1..8`, half-rates `{1.5, 2.5, 3.5}`, and `must_understand: []`. Checkpoints emitted with `quant_method: "exl3"` under this profile load unmodified in stock `exllamav3 1.7.4` and `TabbyAPI` (and in `transformers` `Exl3HfQuantizer` strictly when no `mul1_ring` token/n-gram embeddings are present).
-2. **`"pqx-1.0"`** — full PQX v1.0 superset (`quant_method: "pqx"`) adding the `must_understand` fail-closed capability registry, **`.ext.trellis`** / **`.ext.weight`** / **`.ext.weight_packed`** isolation for extended and mixed-rate layouts, `rtq1` extended `mul1` trellis quantization (`4.5/5.5/6.5` half-rates, arbitrary `period16_mask` `1/16`-bpw rates, `R_IN_ONLY` / unrotated modes, `bf16` scales), a reserved `rtq2` codebook slot, per-expert mixed-rate and split gate/up MoE, explicit alignment padding tensors, and native `fp8_e4m3`, `mxfp8_e4m3`, `mxfp8_e5m2`, `mxfp4`, and `nvfp4` leaves.
+2. **`"pqx-1.0"`** — full PQX v1.0 superset (`quant_method: "pqx"`) adding the `must_understand` fail-closed capability registry, **`.ext.trellis`** / **`.ext.weight`** / **`.ext.weight_packed`** isolation for extended and mixed-rate layouts, `rtq1` extended `mul1` trellis quantization (`4.5/5.5/6.5` half-rates, canonical `period16_mask` `1/16`-bpw rates, `R_IN_ONLY` / unrotated modes, `bf16` scales), a reserved `rtq2` codebook slot, per-expert mixed-rate and split gate/up MoE, explicit alignment padding tensors, and native `fp8_e4m3`, `mxfp8_e4m3`, `mxfp8_e5m2`, `mxfp4`, and `nvfp4` leaves.
 
 ### 1.1 Zero-`exllama` Layering Diagram
 
@@ -28,7 +28,7 @@ PQX establishes a strict license and dependency boundary between **Layer 2** enc
 +-----------------------------------+-----------------------------------+
                                     |
         ======== STRICT WIRE BOUNDARY (no encoder internals) ========
-        * Valid HF safetensors + config.json + quantization_config.json
+        * Valid HF safetensors + config.json + one metadata sidecar
         * ZERO solver/allocator receipts, calibration-pipeline state,
           internal model/repo IDs, or local host paths on the wire
                                     |
@@ -84,16 +84,18 @@ A PQX checkpoint directory contains:
      }
      ```
    - `metadata.total_size` **MUST** equal the exact sum of tensor payload bytes (`n_bytes`) across **all** tensors in all indexed shards, including any explicit `__pqx_pad__.*` (or legacy `__exl3_pad__.*`) padding tensors.
+   - Writers **MAY** add `metadata.shard_sha256`. This object maps each distinct shard filename in `weight_map` to the lowercase SHA-256 digest of the full file (`^[0-9a-f]{64}$`). It **MUST** cover exactly those files and exclude `ngram_embedding.safetensors`. Loaders check the names and digest format at startup. Full-file verification is optional and can run offline (§9).
    - Because legacy readers discover shards via `glob("*.safetensors")`, writers **MUST NOT** leave stray, temporary, or unindexed `*.safetensors` files in the directory.
 2. **Optional n-gram / PLE sidecar:** `ngram_embedding.safetensors`.
    - When present, it **MUST** be stored **outside** `model.safetensors.index.json` (excluded from `weight_map` and `metadata.total_size`) and **MUST** accompany a sharded index (`model.safetensors.index.json` present).
-   - Its tensor keys **MUST** be disjoint from all model shards. Writers **MUST** list each sidecar leaf and all its tensors in `tensor_storage`.
+   - Its tensor keys **MUST** be disjoint from all model shards. The leaf metadata in §2.3 **MUST** cover its leaves and tensors.
    - Quantized `mul1_ring` PLE leaves with `.trellis` or `.shard_N.trellis` **MUST** reside entirely in the sidecar. Unquantized `BF16`/`F16` PLE `.weight` leaves **MUST** reside in the indexed model shards.
    - Loaders that do not explicitly bind `ngram_embedding.safetensors` **MUST** fail closed when it is present.
 3. **`config.json`:** Standard Hugging Face model configuration containing `"quantization_config"` (§2.2).
    - If a separate `lm_head` tensor is emitted alongside `embed_tokens` (or when `lm_head` is quantized), writers **MUST** explicitly set `"tie_word_embeddings": false` at **both** root `config.json` and nested `config.json["text_config"]` (when present) in **both** `"exllamav3-1.7-strict"` and `"pqx-1.0"` profiles (omitting the key is rejected because some model loaders default `tie_word_embeddings` to `true`).
-4. **`quantization_config.json`:** Exact copy of `config.json["quantization_config"]` plus `"tensor_storage"` (§2.3).
-   - Every key other than `"tensor_storage"` **MUST** match `config.json["quantization_config"]` identically (including exact value types and nested contents).
+4. **Quantization metadata sidecar.** A v1.0 checkpoint **MUST** contain exactly one `quantization_config.json`, `quantization_config.json.zst` (Zstandard), or `quantization_config.json.gz` (gzip). Only `pqx-1.0` permits compression. Strict and legacy readers use plain JSON. Readers **MUST** reject multiple candidates, including symbolic links.
+   - Writers **SHOULD** emit compact UTF-8 JSON for all three variants (§2.3). The limit for each metadata file is 256 MiB of decoded JSON. `config.json` and `model.safetensors.index.json` **MUST** remain uncompressed.
+   - The sidecar copies `config.json["quantization_config"]` and adds leaf metadata (§2.3). Only the sidecar can contain `tensor_storage`, `leaf_defaults`, or `leaf_overrides`. Every other key, value, type, and nested field **MUST** match the summary exactly.
    - *Legacy read-only alias:* When reading pre-PQX checkpoints that omit `format_version`, readers **MAY** normalize `avg_bits` to `bits` (rejecting mismatched values if both appear). Compliant PQX v1.0 writers **MUST** emit `bits` and **MUST NOT** emit `avg_bits`.
 5. **Tokenizer / processor files** and (for published releases) **`SHA256SUMS`**.
 
@@ -163,18 +165,36 @@ A PQX checkpoint directory contains:
 | `head_bits` | No | `number` (`1..16`) | Informational `lm_head` bitrate. |
 | `out_scales` | No | `string` | Informational scale mode (e.g. `"auto"`). |
 | `mtp_bits` | No | `number` (`1..16`) | Informational multi-token prediction head bitrate. |
-| `rotation_defaults` | No | `object` | Optional per-family defaults (`"trellis"` / `"native"` in `"pqx-1.0"`; `"exl3"` accepted as strict alias for `"trellis"`, **MUST NOT** conflict with `"trellis"`). Omitted in strict defaults to `DEFAULT_TRELLIS_ROT` (§5). |
+| `rotation_defaults` | No | `object` | Optional per-family defaults (`"trellis"` / `"native"` in `"pqx-1.0"`). The strict alias `"exl3"` **MUST NOT** conflict with `"trellis"`. The strict trellis default is `DEFAULT_TRELLIS_ROT` (§6). |
 | `shard_alignment` | No | `object` | `header_align_bytes` (`4096` \| `16384` \| `65536`; **16384 recommended**), `tensor_ordering` (`"tiered_desc"` \| `"padded_aligned"` \| `"unspecified"`), `pad_tensors` (`boolean`), optional `tensor_align_bytes` (`128` \| `4096` \| `16384` \| `65536`, only when `pad_tensors: true`). |
-| `compute_hint` | No | `object` | Optional top-level advisory defaults (§6). |
+| `compute_hint` | No | `object` | Optional top-level advisory defaults (§7). |
 | `calibration` | No | `object` | Optional, purely informational summary (e.g. `num_samples`, `seq_len`). **MUST NOT** contain host paths, solver receipts, or internal IDs. |
 
 Unknown top-level keys are **forbidden** by `pqx_config.schema.json` (`unevaluatedProperties: false`) so encoder-internal provenance cannot leak onto the wire.
 
-### 2.3 `quantization_config.json["tensor_storage"]`
+### 2.3 Leaf metadata in the quantization sidecar
 
-Keys are canonical leaf module paths (e.g. `lm_head`, `model.layers.0.mlp.experts.0.up_proj`). Padding tensors (`__pqx_pad__.*`, `__exl3_pad__.*`) **MUST NOT** appear in `tensor_storage`.
+Writers **SHOULD** use compact UTF-8 JSON (`separators=(",", ":")`, no indentation or insignificant whitespace), including before compression. Reference measurements for GLM-5.3-Flash, a 37,152-leaf MoE model, show the effect on sidecar size.
 
-Each entry contains `stored_tensors` (mapping each physical tensor key to `{"shape": [...], "n_bytes": <int>, "dtype": "<dtype>"}`) plus leaf-specific metadata:
+| Encoding | With `stored_tensors` | Without `stored_tensors` |
+|---|---:|---:|
+| Pretty JSON | 37.71 MB | — |
+| Compact JSON | 23.14 MB | 4.82 MB |
+| Compact JSON, `.zst` | 0.28 MB | 0.06 MB (about 628× smaller than pretty JSON) |
+| Compact JSON, `.gz` | — | 0.10 MB |
+
+The sidecar **MUST** use exactly one of these two forms.
+
+1. `tensor_storage` is a non-empty object with one descriptor for each physical leaf. This form excludes both `leaf_defaults` and `leaf_overrides`.
+2. Only `pqx-1.0` permits `leaf_defaults` with optional `leaf_overrides` (default `{}`). Strict and pre-PQX checkpoints **MUST NOT** use either field. `leaf_defaults` is an object of shared descriptor fields. It **MUST NOT** contain `stored_tensors` or `logical_shape`. `leaf_overrides` is an object that maps existing physical leaf names to descriptor objects.
+
+Readers group the non-pad tensor keys from all model shards and the optional PLE sidecar once by leaf name (§3.3). The resulting set **MUST** be non-empty. Leaf names are non-empty module paths such as `lm_head` or `model.layers.0.mlp.experts.0.up_proj`. Reject unknown names, padding keys, `ext`, and names ending in `.ext`.
+
+For each physical leaf, copy `leaf_defaults` and replace fields supplied by its override. Merge `rotation` and `compute_hint` one field at a time when both values are objects. If an override explicitly changes `quant_format`, use the override alone. This drops all previous format fields, including `mul1_multiplier` and `bits_per_weight`. An override can set `quant_format` to `null` to select the omitted format. Apply the top-level `rotation_defaults` and `compute_hint` beneath the resulting descriptor in both cases.
+
+In `exllamav3-1.7-strict` v1.0, every leaf **MUST** include `stored_tensors`. In `pqx-1.0`, any leaf **MAY** omit it. On omission, readers derive the map from that leaf's physical headers. An explicit map **MUST** be a non-empty object with exactly the same keys, normalized dtypes, shapes, and byte counts as the headers. Reject `null`, `{}`, and partial maps. Validate each resulting leaf and its cohort identically in both forms (§9).
+
+An explicit `tensor_storage` entry can include both the physical tensor map and leaf-specific fields.
 
 ```json
 "model.layers.0.mlp.experts.0.up_proj": {
@@ -229,7 +249,7 @@ Each entry contains `stored_tensors` (mapping each physical tensor key to `{"sha
 | Trellis tensor suffix | `.trellis` only (`.ext.*` forbidden) | `.trellis` for unmodified `mul1` outside mixed-`K` cohorts; **`.ext.trellis` REQUIRED** for `rtq1`, `rtq2`, any leaf in a `per_expert_mixed_k` cohort, or any non-strict rate/mask/rotation/scale |
 | Native weight suffix | *(not allowed)* | `.weight` (`fp8`/`mxfp8`) or `.weight_packed` (`mxfp4`/`nvfp4`) when unrotated; **`.ext.weight`** / **`.ext.weight_packed`** **REQUIRED** when rotated |
 | Allowed `mul1` rates `K` | `{1..8} ∪ {1.5, 2.5, 3.5}` | Strict `mul1` + `rtq1` (`{4.5, 5.5, 6.5}` & `period16_mask`) |
-| Trellis rotation | `hadamard`, `block_size=128`, `sides="in_out"`, `scale_dtype="fp16"` only | Arbitrary valid rotation (§5) with `custom_rotation` / `bf16_scales` |
+| Trellis rotation | `hadamard`, `block_size=128`, `sides="in_out"`, `scale_dtype="fp16"` only | Any valid rotation (§6) with `custom_rotation` / `bf16_scales` |
 | MoE rates | Uniform `K` per `(layer, projection)` AND `K_gate == K_up` | Mixed per-expert `K` and/or `K_gate != K_up` (with tokens) |
 | Explicit pad tensors | Forbidden (`pad_tensors: false`) | Allowed (`__pqx_pad__.*`, `pad_tensors: true` + token) |
 | Wire dtypes | Strict 8 dtypes (`I8..I64`, `F16`, `BF16`, `F32`) | Strict 8 + `F8_E4M3`, `F8_E5M2` |
@@ -244,12 +264,31 @@ Every compliant PQX reader **MUST** perform a `must_understand` preflight **befo
 | `"split_gate_up_k"` | Any gated MoE expert has `K_gate != K_up`. |
 | `"rtq1"` | Any leaf has `quant_format == "rtq1"`. *(Writers **MUST** also include every applicable granular token below so partial-`rtq1` runtimes fail closed accurately.)* |
 | `"extended_half_rates"` | Any leaf uses `K ∈ {4.5, 5.5, 6.5}` with canonical mask `0xAAAA`. |
-| `"period16_mask"` | Any leaf uses a non-canonical 16-bit `period16_mask` (`K = ka + popcount(mask) / 16`), including `K = 7.5` (`0xAAAA` is outside `{4.5, 5.5, 6.5}`). |
+| `"period16_mask"` | Any leaf uses a nonzero mask except `0xAAAA` at `K ∈ {1.5, 2.5, 3.5, 4.5, 5.5, 6.5}`. This includes `K = 7.5` and every non-canonical mask. |
+| `"arbitrary_period16_mask"` | Any explicit descriptor, default, or override has a mask different from the canonical mask for its popcount (§5.2). Writers **MUST** also declare `"period16_mask"`. |
 | `"custom_rotation"` | Any leaf's effective `rotation` differs from its group default (`DEFAULT_TRELLIS_ROT` for trellis; `DEFAULT_NATIVE_ROT` for native), including `R_IN_ONLY` (`"in_only"`), `"out_only"`, `"none"`, non-128 `block_size`, or future `kind`. |
 | `"bf16_scales"` | Any leaf sets `scale_dtype == "bf16"` or stores `suh`/`svh` in `BF16`. |
 | `"native_fp8_fp4"` | Any leaf has `quant_format` in `{"fp8_e4m3", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "nvfp4"}`. |
 | `"pad_tensors"` | Any shard contains explicit padding tensors (`__pqx_pad__.*`, legacy `__exl3_pad__.*`) or `shard_alignment.pad_tensors == true`. |
 | `"rtq2"` | **Reserved Phase-3 slot.** Any leaf has `quant_format == "rtq2"` (or `codebook == "rtq2"`). PQX v1.0 readers without a finalized `rtq2` decoder **MUST** reject. |
+
+#### Runtime support
+
+| Token | `pqx_ext` v0.1 | `pqx_ext` v0.2 *(source)* | `vllm-pqx` 0.1.0 | Status / Notes |
+|---|---|---|---|---|
+| `pad_tensors` | N/A (loader) | N/A (loader) | Supported | The loader skips pads. |
+| `per_expert_mixed_k` | CUDA only (`OptionBMoePlan`) | CUDA + ROCm wave32 (`OptionBMoePlan`) | Supported | Decode and single-sort prefill. |
+| `split_gate_up_k` | No | No | Rejected | Planned. |
+| `rtq1` | Partial, strict-rate `in_out` only, no `reconstruct_slice` | Partial, adds `reconstruct_slice` and `ExtRatesPlan` for `4.5/5.5/6.5`, no `period16_mask` | Supported for strict rates | Other rotation sides and the wide-range `bf16` fallback require `reconstruct_slice`. Plugin integration of `ExtRatesPlan` is planned. |
+| `extended_half_rates` | No | Yes, `ExtRatesPlan` for `4.5/5.5/6.5` on CUDA + ROCm wave32 | Rejected | In/out features `1..32768`; MMA is CUDA-only. Plugin integration is planned. |
+| `period16_mask` | No | No | Rejected | Planned for the 15 nonzero canonical masks, including `K=7.5`. |
+| `arbitrary_period16_mask` | No | No | Rejected | Reserved for future support. |
+| `custom_rotation` | Partial, native FP8/FP4 via wrapper, no `reconstruct_slice` for trellis | Yes, `reconstruct_slice` and `ExtRatesPlan` with `in_only` at `4.5/5.5/6.5` | Supported | Native wrapper and trellis via `reconstruct_slice`. |
+| `bf16_scales` | Partial, plugin factors in-range scales, no `reconstruct_slice` | Yes, `reconstruct_slice` enables wide-range fallback | Supported | The plugin factors scales. Wide-range fallback requires `reconstruct_slice`. |
+| `native_fp8_fp4` | N/A (delegated) | N/A (delegated) | Supported | `fp8_e4m3`, `mxfp8_e4m3`, `mxfp4`, `nvfp4`. The plugin rejects `mxfp8_e5m2` and stacked or merged native projections. |
+| `rtq2` | No | No | Rejected | Reserved for Phase 3. |
+
+Source only: the `pqx_ext` v0.2 column reflects staged kernel source, with no wheel build, ROCm compile, or device run yet. The extension repository tracks builds and verification.
 
 ### 3.3 Fail-Closed Isolation & Deterministic Validation
 
@@ -259,7 +298,7 @@ The protection depends on the reader.
 
 1. **Method selection.** Every `"pqx-1.0"` checkpoint **MUST** set `"quant_method": "pqx"`. This prevents automatic selection of `Exl3HfQuantizer`. It does not protect generic `transformers` loaders that ignore an unknown method.
 2. **Suffix isolation.** The stock `exllamav3 1.7.4` core fails closed on `<leaf>.ext.*`. The `.ext.trellis` check in `Exl3HfQuantizer` applies only when selected, for example on an `"exl3"` checkpoint.
-   - **Trellis leaves → `<leaf>.ext.trellis`:** Every `"rtq1"` leaf, every `"rtq2"` leaf, every trellis leaf belonging to a `per_expert_mixed_k` MoE `(layer, projection)` cohort (including experts whose `K` happens to equal expert 0), and any trellis leaf with `K ∈ {4.5, 5.5, 6.5}`, a non-canonical `period16_mask`, `rotation != DEFAULT_TRELLIS_ROT`, or `BF16` `suh`/`svh` **MUST** store its packed trellis under **`<leaf>.ext.trellis`** (never `.trellis` or `.trellis_ext`).
+   - **Trellis leaves → `<leaf>.ext.trellis`:** Every `"rtq1"` leaf, every `"rtq2"` leaf, every trellis leaf belonging to a `per_expert_mixed_k` MoE `(layer, projection)` cohort (including experts whose `K` happens to equal expert 0), and any trellis leaf with a rate or mask outside the strict set, `rotation != DEFAULT_TRELLIS_ROT`, or `BF16` `suh`/`svh` **MUST** store its packed trellis under **`<leaf>.ext.trellis`** (never `.trellis` or `.trellis_ext`).
      - *Why `.ext.trellis` instead of `.trellis_ext`:* Stock `exllamav3 1.7.4` core looks for `<leaf>.trellis` (`modules/linear.py:536-540`), fails to find it, and raises `ValueError` (`:595`). When selected, `Exl3HfQuantizer` (`integration/transformers.py:278-302`) scans only keys ending in `.trellis` — it would silently skip `.trellis_ext` and leave `nn.Linear` randomly initialized, whereas for `<leaf>.ext.trellis` it strips `.trellis` to get `<leaf>.ext`, finds no matching `nn.Linear` or expert projection, appends `<leaf>.ext` to `skipped`, and raises `ValueError` (`:299-302`).
      - Unmodified `mul1` leaves **outside** any `per_expert_mixed_k` cohort (including uniform-per-projection `split_gate_up_k`, which stock `exllamav3 1.7.4` guards with a non-strippable `TORCH_CHECK` at `blocksparse_mlp.cpp:493`) **MUST** use `<leaf>.trellis`.
      - PQX parsers **MUST** extract suffixes by matching `<leaf>.` prefixes and known multi-dot suffixes (`.ext.trellis`, `.ext.weight`, `.ext.weight_packed`, `.shard_N.trellis`), **never** via naive `key.rpartition(".")`. Model modules in PQX checkpoints **MUST NOT** have a leaf literally named `ext`.
@@ -269,7 +308,7 @@ The protection depends on the reader.
    - Verify strict `safetensors 0.8.0` contiguity (start offset `0`, no interior gaps, no trailing bytes) and `header_len <= 100_000_000` B.
    - Verify **every** `.mul1` scalar's 4 physical bytes equal `0x83DCD12D` (little-endian `2D D1 DC 83`), not just the first `.mul1` in each file.
    - Verify no `mxfp8_*` or `mxfp4` `.weight_scale` (E8M0 `U8`) tensor contains reserved byte `255` (`0xFF`, NaN).
-   - Verify exact bijection between physical non-pad tensors across the shards and sidecar, `tensor_storage` entries, and model parameters (**complete tensor consumption** — zero silently ignored scales, zero uninitialized model weights).
+   - Verify exact bijection between physical non-pad tensors across the shards and sidecar, materialized leaf descriptors, and model parameters (**complete tensor consumption** — zero silently ignored scales, zero uninitialized model weights).
    - Malformed artifacts **MUST** be rejected outright and **MUST NOT** be silently downgraded from `"exllamav3-1.7-strict"` to `"pqx-1.0"`.
 
 ---
@@ -327,7 +366,7 @@ Let logical linear dimensions be `(in_f, out_f)` with `in_pad = ceil(in_f / 128)
 | `quant_format` | Profile | Bitrate / Divisibility | Exact Tensor Suffixes, Wire Dtype & Shape | Normative Decode / Notes |
 |---|---|---|---|---|
 | `mul1` *(alias `exl3`)* | Strict & `pqx-1.0` | `K ∈ {1..8} ∪ {1.5, 2.5, 3.5}` | `.trellis` *(or `.ext.trellis` inside a `per_expert_mixed_k` cohort)* `I16` `[in_pad/16, out_pad/16, 16*K]`; `.suh` `F16` `[in_pad]` *(legacy `.su` `I16` `[in_pad/16]`)*; `.svh` `F16` `[out_pad]` *(legacy `.sv` `I16` `[out_pad/16]`)*; `.mul1` `I32` `[]` (`0x83DCD12D`); opt `.bias` `F16` `[out_pad]` or `[out_f]` | Unmodified `exllamav3 1.7.4` `mul1` baseline. Stored `[in, out]`, `q256 = 256*K`. Exactly one scale per side (`suh XOR su`, `svh XOR sv`); no `.scale` or `.mcg`. New writers **SHOULD** emit `.suh`/`.svh` (legacy `.su`/`.sv` break some CPU offload paths). |
-| `rtq1` | `pqx-1.0` | `K ∈ {1..8}`, `{1.5..6.5}` half, or `period16_mask` `1/16`-bpw (`16 <= tile_words <= 128`) | **`.ext.trellis`** `I16` `[in_pad/16, out_pad/16, tile_words]`; `.suh` `F16`\|`BF16` `[in_pad]`; `.svh` `F16`\|`BF16` `[out_pad]`; `.mul1` `I32` `[]` (`0x83DCD12D`); opt `.bias` `F16`\|`BF16` `[out_pad]` or `[out_f]` | Extended `mul1` trellis: supports `4.5/5.5/6.5`, arbitrary `period16_mask` (§5.2), `R_IN_ONLY` / `"out_only"` / `"none"` rotation (§6), and `BF16` scales. Always uses `.ext.trellis` (fail-closed) and declares `"rtq1"` plus each active granular token. |
+| `rtq1` | `pqx-1.0` | `K ∈ {1..8}`, `{1.5..6.5}` half, or `period16_mask` `1/16`-bpw (`16 <= tile_words <= 128`) | **`.ext.trellis`** `I16` `[in_pad/16, out_pad/16, tile_words]`; `.suh` `F16`\|`BF16` `[in_pad]`; `.svh` `F16`\|`BF16` `[out_pad]`; `.mul1` `I32` `[]` (`0x83DCD12D`); opt `.bias` `F16`\|`BF16` `[out_pad]` or `[out_f]` | Extended `mul1` trellis with `4.5/5.5/6.5`, `period16_mask` (§5.2), `R_IN_ONLY` / `"out_only"` / `"none"` rotation (§6), and `BF16` scales. Always uses `.ext.trellis` and declares `"rtq1"` plus each applicable token. |
 | `rtq2` | `pqx-1.0` *(reserved Phase 3)* | Defined by future `rtq2` spec | **`.ext.trellis`** `I16` `[in_pad/16, out_pad/16, tile_words]`; **`.rtq2`** `I32` `[]` *(not `.mul1`)*; scales/bias per future spec | Reserved slot for a future codebook family distinct from `mul1`. **MUST** declare `"rtq2"` in `must_understand`. No `rtq2` decode math is finalized in v1.0; v1.0 readers **MUST** fail closed. |
 | `mul1_ring` *(embed)* | Strict *(omitted `quant_format`)* & `pqx-1.0` | `K ∈ {1..8}` int | `.trellis` `I16` `[vocab, G * (1 + 16 * K)]` where `G = ceil(H / 256)`; `.signs` `F16` `[G, 256]` | Per 256-dim group `g`: first `I16` is the `F16` group scale; `group = signs[g] * H_256(mul1_decode(states) * scale)`. Not supported by `transformers` `Exl3HfQuantizer`. |
 | `mul1_ring` *(PLE / n-gram)* | Strict *(omitted `quant_format`)* & `pqx-1.0` | `K ∈ {1..8}` int; `0 < dim <= 256`, `dim % 16 == 0` | `.trellis` *(or physically adjacent `.shard_N.trellis`)* `I16` `[rows, 1 + dim * K / 16]`; `.head_bias` `F16` `[H_n, dim]`; `.head_offsets` `I64` `[H_n]`; `.head_vocab_sizes` `I64` `[H_n]`; `.layer_multipliers` `I64` `[L_n]` | Stored in `ngram_embedding.safetensors` (§2.1; selected by `.trellis` suffix — plain `BF16` PLE uses `.weight`). Word 0 of each row is the `F16` row scale. Sidecar `__metadata__` (§5.3). |
@@ -335,7 +374,9 @@ Let logical linear dimensions be `(in_f, out_f)` with `in_pad = ceil(in_f / 128)
 | `mxfp8_e4m3` / `mxfp8_e5m2` | `pqx-1.0` | 8 bpw; `in_f % 32 == 0` | `.weight` *(or **`.ext.weight`** if rotated)* `F8_E4M3`\|`F8_E5M2` `[out_f, in_f]`; `.weight_scale` `U8` `[out_f, in_f/32]`; opt `.bias` | **MULTIPLY:** `w = w_fp8 * 2^(byte - 127)` (OCP MX E8M0 `U8`, bias 127; `byte == 255` NaN forbidden). Set `scale_strategy: "group"`, `group_size: 32`. |
 | `mxfp4` | `pqx-1.0` | 4 bpw; `in_f % 32 == 0` | `.weight_packed` *(or **`.ext.weight_packed`** if rotated)* `U8` `[out_f, in_f/2]`; `.weight_scale` `U8` `[out_f, in_f/32]`; opt `.bias` | **MULTIPLY:** `w = E2M1(code) * 2^(byte - 127)` (§5.4). Set `scale_strategy: "group"`, `group_size: 32`. |
 | `nvfp4` | `pqx-1.0` | 4 bpw; `in_f % 16 == 0` | `.weight_packed` *(or **`.ext.weight_packed`** if rotated)* `U8` `[out_f, in_f/2]`; `.weight_scale` `F8_E4M3` `[out_f, in_f/16]`; `.weight_global_scale` `F32` `[1]`; req. for W4A4: `.input_global_scale` `F32` `[1]`; opt `.bias` | **MULTIPLY then DIVIDE:** `w = E2M1(code) * weight_scale / weight_global_scale` (**divisor!**; §5.4). Set `scale_strategy: "tensor_group"`, `group_size: 16`. |
-| `fp16` / `bf16` *(or omitted)* | Strict *(omitted)* & `pqx-1.0` | 16 bpw *(or 32 bpw for retained `F32` norms/routers)* | `.weight` `F16`\|`BF16`\|`F32` `[out_f, in_f]` *(or `[d]`, etc.)*; opt `.bias` / `.e_score_correction_bias` / standalone `.expert_bias` | Unquantized passthrough (norms, routers, retained linears, convolutions, embeddings). In strict profile, omit `quant_format`. |
+| `fp16` / `bf16` *(or omitted)* | Strict *(omitted)* & `pqx-1.0` | 16 bpw *(or 32 bpw for retained `F32` norms/routers)* | `.weight` `F16`\|`BF16`\|`F32` `[out_f, in_f]` *(or `[d]`, etc.)*, optional `.bias` / `.e_score_correction_bias` / standalone `.expert_bias` | Unquantized native passthrough with no scale tensor. Omit `quant_format` for retained `F32` tensors and in the strict profile. |
+
+**Scale granularity.** `mul1`/`rtq1` use rank-1 factors `(suh, svh)`, `fp8_e4m3` uses a scalar per channel or `128×128` block, `mxfp8`/`mxfp4` use E8M0 per group of 32, `nvfp4` uses a scale per group of 16 plus a global divisor, and `fp16`/`bf16` use no scale tensor.
 
 *Note on `exl3` alias:* When targeting stock `exllamav3 1.7.4` under `"exllamav3-1.7-strict"` with `quant_method: "exl3"`, writers **MUST** emit `"quant_format": "exl3"` for `mul1` leaves. Under `"pqx-1.0"` (or strict with `quant_method: "pqx"`), writers **SHOULD** emit `"quant_format": "mul1"`, and PQX readers **MUST** accept `"exl3"` as a read-only alias when all strict `mul1` invariants hold.
 
@@ -350,14 +391,41 @@ Each `16×16` trellis tile (256 weights) is partitioned into 16 sub-slots (perio
 - `tile_words = 16 * ka + popcount(period16_mask)` (`16 <= tile_words <= 128`), matching `ext.trellis` `shape[2]`.
 - `bits_per_weight = tile_words / 16 = ka + popcount(period16_mask) / 16` (exact dyadic rational in IEEE-754 binary64).
 
-Canonical masks and required tokens:
+For `p = popcount(period16_mask)`, the canonical Bresenham spread fixes the slot positions as well as the rate. Bit 0 is the rightmost bit in the table.
+
+```python
+def mask(p):
+    return sum(1 << i for i in range(16) if ((i + 1) * p) // 16 > (i * p) // 16)
+```
+
+| `p` | `frac` (bpw) | Hex | Decimal | Binary (15…0) |
+|---:|---:|---:|---:|---:|
+| 0 | 0/16 | `0x0000` | 0 | `0000000000000000` |
+| 1 | 1/16 | `0x8000` | 32768 | `1000000000000000` |
+| 2 | 2/16 | `0x8080` | 32896 | `1000000010000000` |
+| 3 | 3/16 | `0x8420` | 33824 | `1000010000100000` |
+| 4 | 4/16 | `0x8888` | 34952 | `1000100010001000` |
+| 5 | 5/16 | `0x9248` | 37448 | `1001001001001000` |
+| 6 | 6/16 | `0xA4A4` | 42148 | `1010010010100100` |
+| 7 | 7/16 | `0xAA54` | 43604 | `1010101001010100` |
+| 8 | 8/16 | `0xAAAA` | 43690 | `1010101010101010` |
+| 9 | 9/16 | `0xD5AA` | 54698 | `1101010110101010` |
+| 10 | 10/16 | `0xDADA` | 56026 | `1101101011011010` |
+| 11 | 11/16 | `0xEDB6` | 60854 | `1110110110110110` |
+| 12 | 12/16 | `0xEEEE` | 61166 | `1110111011101110` |
+| 13 | 13/16 | `0xFBDE` | 64478 | `1111101111011110` |
+| 14 | 14/16 | `0xFEFE` | 65278 | `1111111011111110` |
+| 15 | 15/16 | `0xFFFE` | 65534 | `1111111111111110` |
+
+Writers **MUST** use `mask(p)` unless they declare both `period16_mask` and `arbitrary_period16_mask`. Readers **MUST** reject unsupported masks even when the tile width matches. At `K=2.25`, `0x8888` is canonical and `0x1111` requires both tokens. At `K=2.5`, `0x5555` also requires both tokens.
 
 | Rate class | `ka` | `period16_mask` | `tile_words` | Suffix | Required `must_understand` |
 |---|---:|---:|---:|---|---|
 | Integer `1..8` | `K` | `0x0000` *(may omit)* | `16 * K` | `.trellis` *(`mul1` uniform)* / `.ext.trellis` *(`rtq1` or mixed-`K`)* | *(none for strict `mul1`)* |
 | Strict half `{1.5, 2.5, 3.5}` | `floor(K)` | `0xAAAA` *(may omit)* | `16 * K` (`24, 40, 56`) | `.trellis` *(`mul1` uniform)* / `.ext.trellis` *(`rtq1` or mixed-`K`)* | *(none for strict `mul1`)* |
 | Extended half `{4.5, 5.5, 6.5}` | `floor(K)` | `0xAAAA` | `72, 88, 104` | `.ext.trellis` | `"rtq1"`, `"extended_half_rates"` |
-| Arbitrary `1/16`-bpw *(or `7.5`)* | `1..7` | Any other `1..0xFFFE` *(or `0xAAAA` for `ka=7`)* | `16*ka + popcount(m)` | `.ext.trellis` | `"rtq1"`, `"period16_mask"` |
+| Other canonical fractions (including `7.5`) | `1..7` | `mask(p)` | `16*ka + p` | `.ext.trellis` | `"rtq1"`, `"period16_mask"` |
+| Non-canonical spread | `1..7` | `m != mask(popcount(m))` | `16*ka + popcount(m)` | `.ext.trellis` | `"rtq1"`, `"period16_mask"`, `"arbitrary_period16_mask"` |
 
 ### 5.3 PLE / N-gram Sidecar `__metadata__`
 
@@ -440,8 +508,13 @@ Field values:
   ```text
   lo = max(L / u_min, v_max / U)
   hi = min(U / u_max, v_min / L)
+  raw = math.sqrt(v_max) / math.sqrt(u_max)
+  if lo <= hi and math.isfinite(raw) and math.isfinite(lo) and math.isfinite(hi):
+      α = clamp(raw, lo, hi)
+  else:
+      α = math.nan
   ```
-  If `lo <= hi`, set `α = clamp(sqrt(v_max / u_max), lo, hi)`, cast `(α · suh, svh / α)` to `F16`, and verify every nonzero entry is finite and within `[L, U]`. If `lo > hi` or post-cast verification fails, writers **MUST** emit the leaf as `rtq1` with `scale_dtype: "bf16"` (`BF16` `suh`/`svh`, `.ext.trellis`, and `"bf16_scales"` + `"custom_rotation"` + `"rtq1"` in `must_understand`).
+  Take the two square roots separately to avoid overflow in the ratio of the extrema. Only if `math.isfinite(α)` and `α > 0`, cast `(α · suh, svh / α)` to `F16`. Check that each originally nonzero entry keeps its sign and has finite magnitude in `[L, U]`. If `lo > hi`, `α` is non-finite or non-positive, or any cast check fails, writers **MUST** emit the leaf as `rtq1` with `scale_dtype: "bf16"` (`BF16` `suh`/`svh`, `.ext.trellis`, and `"bf16_scales"` + `"custom_rotation"` + `"rtq1"` in `must_understand`).
 - **Pre-cast precision requirement:** Encoders emitting `BF16` scales (or performing `α`-balancing range recovery) **MUST** retain and balance `suh` and `svh` in `FP32` or `FP64` **before** any `F16` cast. Upstream quantizers that cast scales to `F16` prior to returning (such as stock `exllamav3 1.7.4`) permanently destroy overflowed entries (`±inf`) and live-channel underflows (`0.0`); those **MUST** be rejected rather than promoted, and promoting an already-`F16` subnormal to `BF16` yields only 8 significant bits instead of 11.
 
 ---
@@ -451,10 +524,11 @@ Field values:
 Advisory per-leaf (or top-level default) object inside `quantization_config.json` — **never** stored as tensor bytes and **never** listed in `must_understand`:
 
 ```json
-{ "prefill_activation": "auto", "decode_activation": "auto", "out_dtype": "fp16" }
+{ "prefill_activation": "auto", "prefill_activation_terms": "auto", "decode_activation": "auto", "out_dtype": "fp16" }
 ```
 
 - `prefill_activation`: `"auto"` | `"int8"` | `"fp16"` | `"fp8"` | `"bf16"` (e.g. `"fp16"` for outlier-sensitive leaves or `mul1` `K >= 6`, where fixed 256-level INT8 activation quantization floors precision; `"int8"` is typically eligible for `mul1` `K <= 5`).
+- `prefill_activation_terms` accepts `"auto"` (default), `1`, or `2`. This optional hint selects one activation term (`T=1`) or an additional quantized residual (`T=2`) for future prefill kernels. It adds zero tensor bytes and **MUST NOT** appear in `must_understand`. Readers that lack this option ignore it. Boolean values are invalid.
 - `decode_activation`: `"auto"` | `"int8"` | `"fp16"`.
 - `out_dtype`: `"auto"` | `"fp16"` | `"bf16"` | `"fp32"` (advisory accumulator/output precision hint).
 - Readers **MUST** safely ignore unknown hint keys or unsupported hint values (falling back to runtime defaults) so hints never break forward compatibility.
@@ -476,13 +550,15 @@ Advisory per-leaf (or top-level default) object inside `quantization_config.json
 
 ## 9. Reference Validation Checklist
 
-A conforming PQX v1.0 validator runs the following checks in order (failing closed on the first error or collecting all errors without downgrading profiles):
+`docs/pqx_config.schema.json` is the normative JSON Schema Draft 2020-12 schema for writers, offline validation, and CI. At startup, the plugin uses a single-pass native Python scan of leaf metadata. It checks the effective descriptors against physical headers and then resolves cohort requirements. It never imports `jsonschema` or runs a schema traversal over a large `tensor_storage` map. The package is optional at runtime.
 
-1. **Strict JSON:** Parse `config.json`, `quantization_config.json`, `model.safetensors.index.json` (if present), and every shard header with duplicate-key rejection and `NaN`/`Infinity` rejection.
-2. **Schema & parity:** Validate `config.json["quantization_config"]` and `quantization_config.json` against `pqx_config.schema.json`. Verify every key except `tensor_storage` is identical between the two files. The schema checks only leaf-level native `rotation`, so the validator **MUST** enforce `.ext.*` for inherited non-default `rotation_defaults`.
+Validators **MUST** reject errors without downgrading profiles.
+
+1. **Strict JSON.** Apply the file selection and size limits in §2.1. Limit decompressed bytes during streaming. Parse the summary, sidecar, optional shard index, and all shard headers. Reject duplicate keys, `NaN`, and `Infinity`.
+2. **Schema and parity.** Check the summary and decoded sidecar against `quantizationConfigSummary` and `quantizationConfigFile` respectively. When using `leaf_defaults` and `leaf_overrides`, offline validators **MUST** also check each merged per-leaf descriptor against `$defs/leafDescriptor` (strict `tensor_storage` entries use `$defs/strictLeafDescriptor`). Exclude only `tensor_storage`, `leaf_defaults`, and `leaf_overrides` from the sidecar for exact comparison with the summary. Check inherited native `rotation_defaults` when enforcing `.ext.*`.
 3. **Preflight `must_understand`:** Reject any token not in the reader's supported subset of §3.2 (and in particular reject `"rtq2"` unless an `rtq2` extension is implemented).
-4. **Physical shards:** Verify no stray `*.safetensors`, no duplicate keys across shards, `header_len <= 100_000_000`, strict byte contiguity, alignment `(8 + header_len) % header_align_bytes == 0` (when declared), `weight_map` + `total_size` exactness (including pad tensors), zero-filled `U8` pad tensors not interleaved between PLE `.shard_N.trellis`, and disjoint `ngram_embedding.safetensors` excluded from `weight_map` with `source == ""`.
+4. **Physical shards.** Verify no stray `*.safetensors`, no duplicate keys across shards, `header_len <= 100_000_000`, strict byte contiguity, alignment `(8 + header_len) % header_align_bytes == 0` (when declared), `weight_map` + `total_size` exactness (including pad tensors), zero-filled `U8` pad tensors not interleaved between PLE `.shard_N.trellis`, and disjoint `ngram_embedding.safetensors` excluded from `weight_map` with `source == ""`. If `metadata.shard_sha256` is present, check exact shard membership and 64 lowercase hexadecimal digits per digest at load time. Validators **MAY** hash full files offline to avoid delaying startup.
 5. **Marker bytes:** Verify every `.mul1` scalar is `I32`, shape `[]`, `n_bytes == 4`, with little-endian bytes `2D D1 DC 83` (`0x83DCD12D`).
-6. **Leaf invariants & bijection:** Verify every `stored_tensors` entry matches the physical shard header (`dtype`, `shape`, `n_bytes`), no pad tensors appear in `tensor_storage`, and the union of `stored_tensors` equals the exact set of non-pad physical keys across the indexed shards and the optional sidecar. Check every §5.3 metadata key against its required value, the trellis width, and the physical row counts. Require all quantized PLE tensors in the sidecar and plain PLE `.weight` tensors in the indexed shards. Enforce `.trellis` vs `.ext.trellis` (including `per_expert_mixed_k` cohorts), `.weight`/`.weight_packed` vs `.ext.weight`/`.ext.weight_packed` (rotated native leaves + `dim % block_size == 0` and side-matched scales), `.weight_scale_inv`-only for block `fp8_e4m3`, `period16_mask` canonicity, `logical_shape` bounds, native divisibility & E8M0 `byte != 255`, MoE role detection across both `{gate_proj,up_proj,down_proj}` and `{w1,w3,w2}`, and explicit `tie_word_embeddings == false` (root + `text_config`) in **both** profiles whenever a separate `lm_head` is present.
+6. **Leaf invariants and bijection.** Materialize each descriptor as specified in §2.3. Verify every `stored_tensors` entry against its header (`dtype`, `shape`, `n_bytes`). The union of all maps **MUST** equal the exact set of non-pad keys across all shards and the optional sidecar. Check every §5.3 metadata key against its required value, the trellis width, and the physical row counts. Require all quantized PLE tensors in the sidecar and plain PLE `.weight` tensors in the indexed shards. Enforce `.trellis` vs `.ext.trellis` (including `per_expert_mixed_k` cohorts), `.weight`/`.weight_packed` vs `.ext.weight`/`.ext.weight_packed` (rotated native leaves + `dim % block_size == 0` and side-matched scales), `.weight_scale_inv`-only for block `fp8_e4m3`, `period16_mask` canonicity, `logical_shape` bounds, native divisibility & E8M0 `byte != 255`, MoE role detection across both `{gate_proj,up_proj,down_proj}` and `{w1,w3,w2}`, and explicit `tie_word_embeddings == false` (root + `text_config`) in **both** profiles whenever a separate `lm_head` is present.
 7. **Derived capability coverage:** Recompute the required `must_understand` set from the physical leaves and reject if `required - declared != ∅`.
 8. **Complete consumption:** After model construction, verify every non-pad physical tensor is bound to a module and zero non-empty model parameters remain uninitialized.

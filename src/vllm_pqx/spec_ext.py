@@ -29,7 +29,11 @@ STRICT_INT_RATES = tuple(range(1, 9))
 STRICT_HALF_RATES = (1.5, 2.5, 3.5)
 STRICT_RATES = STRICT_INT_RATES + STRICT_HALF_RATES
 EXTENDED_HALF_RATES = (4.5, 5.5, 6.5)
-HALF_MASK = 0xAAAA
+CANONICAL_PERIOD16_MASKS = (
+    0x0000, 0x8000, 0x8080, 0x8420, 0x8888, 0x9248, 0xA4A4, 0xAA54,
+    0xAAAA, 0xD5AA, 0xDADA, 0xEDB6, 0xEEEE, 0xFBDE, 0xFEFE, 0xFFFE,
+)
+HALF_MASK = CANONICAL_PERIOD16_MASKS[8]
 PAD_TO = 128
 TILE = 16
 F16_MIN_NORMAL = 2.0 ** -14
@@ -37,7 +41,7 @@ F16_MAX = 65504.0
 M_MID = math.sqrt(F16_MAX * F16_MIN_NORMAL)
 RESERVED_MUST_UNDERSTAND_TOKENS = frozenset({
     "per_expert_mixed_k", "split_gate_up_k", "extended_half_rates", "period16_mask",
-    "custom_rotation", "native_fp8_fp4", "bf16_scales", "pad_tensors", "rtq1", "rtq2",
+    "arbitrary_period16_mask", "custom_rotation", "native_fp8_fp4", "bf16_scales", "pad_tensors", "rtq1", "rtq2",
 })
 DEFAULT_TRELLIS_ROTATION = dict(kind="hadamard", block_size=128, sides="in_out", scale_dtype="fp16")
 DEFAULT_NATIVE_ROTATION = dict(kind="none", block_size=0, sides="none", scale_dtype="none")
@@ -45,6 +49,7 @@ NATIVE_FORMATS = ("fp8_e4m3", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "nvfp4")
 FLOAT_DTYPES = ("F16", "BF16", "F32")
 SIDES = ("in_out", "in_only", "out_only", "none")
 MAX_SAFETENSORS_HEADER_BYTES = 100_000_000
+MAX_METADATA_BYTES = 256 * 1024 * 1024
 TORCH_TO_WIRE_DTYPE = {
     "torch.int8": "I8", "torch.uint8": "U8", "torch.int16": "I16", "torch.int32": "I32",
     "torch.int64": "I64", "torch.float16": "F16", "torch.bfloat16": "BF16",
@@ -96,6 +101,49 @@ def _json(data):
     obj = json.loads(data, object_pairs_hook=_unique, parse_constant=_reject_constant)
     require(isinstance(obj, dict), "invalid JSON object")
     return obj
+
+
+def read_metadata(path):
+    limit = MAX_METADATA_BYTES
+    message = f"{path.name} exceeds metadata limit of {limit} bytes"
+    with path.open("rb") as raw:
+        if path.suffix == ".json":
+            require(os.fstat(raw.fileno()).st_size <= limit, message)
+            data = raw.read(limit + 1)
+            require(len(data) <= limit, message)
+            return _json(data)
+        errors = (OSError, EOFError)
+        if path.suffix == ".gz":
+            import gzip
+            import zlib
+
+            reader = gzip.open
+            errors += (zlib.error,)
+        elif path.suffix == ".zst":
+            try:
+                from compression import zstd
+                reader = zstd.open
+            except ImportError:
+                try:
+                    import zstandard as zstd
+                except ImportError as exc:
+                    raise ImportError("Zstandard requires Python 3.14+ (compression.zstd) or pip install zstandard") from exc
+                decompressor = zstd.ZstdDecompressor()
+
+                def reader(source):
+                    return decompressor.stream_reader(source, read_across_frames=True)
+            errors += (getattr(zstd, "ZstdError", OSError),)
+        else:
+            raise ValueError(f"unsupported metadata file {path.name}")
+        buf = bytearray()
+        try:
+            with reader(raw) as stream:
+                while chunk := stream.read(min(65536, limit + 1 - len(buf))):
+                    buf.extend(chunk)
+                    require(len(buf) <= limit, message)
+        except errors as exc:
+            raise ValueError(f"invalid compressed metadata {path.name}") from exc
+    return _json(buf)
 
 
 def valid_shape(shape):
@@ -176,19 +224,26 @@ class ExtendedLeafPlan:
     needs_bf16_scale_factoring: bool
 
 
+def validate_period16_mask(name, mask, tokens):
+    require(type(mask) is int and 0 <= mask <= 0xFFFE, f"{name} period16_mask")
+    p = mask.bit_count()
+    if mask != CANONICAL_PERIOD16_MASKS[p]:
+        tokens.update(("period16_mask", "arbitrary_period16_mask"))
+    return p
+
+
 def validate_trellis_ext_leaf(name, bits_per_weight, ka, period16_mask, rotation,
                               trellis_suffix, tile_words, *, quant_format=QUANT_FORMAT_MUL1,
                               in_mixed_k_cohort=False, available_backends=frozenset()):
     require(quant_format in LEAF_TRELLIS_FORMATS and quant_format != QUANT_FORMAT_RTQ2,
             f"{name} unsupported quant_format")
     require(type(ka) is int and 1 <= ka <= 8, f"{name} ka")
-    require(type(period16_mask) is int and 0 <= period16_mask <= 0xFFFE
-            and (ka < 8 or period16_mask == 0), f"{name} period16_mask")
-    words = TILE * ka + period16_mask.bit_count()
+    tokens = rotation_tokens(name, rotation, DEFAULT_TRELLIS_ROTATION)
+    words = TILE * ka + validate_period16_mask(name, period16_mask, tokens)
+    require(ka < 8 or period16_mask == 0, f"{name} period16_mask")
     require(type(tile_words) is int and tile_words == words, f"{name} tile_words or period16_mask")
     k = bits_per_weight
     require(type(k) in (int, float) and k == words / TILE, f"{name} bits_per_weight")
-    tokens = rotation_tokens(name, rotation, DEFAULT_TRELLIS_ROTATION)
     if quant_format == QUANT_FORMAT_RTQ1:
         tokens.add("rtq1")
     if k in EXTENDED_HALF_RATES and period16_mask == HALF_MASK:
@@ -197,7 +252,7 @@ def validate_trellis_ext_leaf(name, bits_per_weight, ka, period16_mask, rotation
         tokens.add("period16_mask")
     suffix = "ext.trellis" if tokens or in_mixed_k_cohort else "trellis"
     require(trellis_suffix in (suffix, "." + suffix), f"{name} requires .{suffix}")
-    for capability in ("extended_half_rates", "period16_mask"):
+    for capability in ("extended_half_rates", "period16_mask", "arbitrary_period16_mask"):
         if capability in tokens and capability not in available_backends:
             raise NotImplementedError(f"{name} needs backend capability {capability}")
     sides = rotation["sides"]
