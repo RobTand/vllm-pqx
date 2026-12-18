@@ -4,8 +4,10 @@ import json
 import math
 import re
 import struct
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 
 from . import ring
 from .delegate import DelegateKey
@@ -15,7 +17,7 @@ from .spec_ext import (
     FLOAT_DTYPES, FORMAT_VERSION, HALF_MASK, LEAF_TRELLIS_FORMATS, MUL1_MULTIPLIER,
     NATIVE_FORMATS, PAD_TO, QUANT_FORMAT_EXL3, QUANT_FORMAT_MUL1, QUANT_FORMAT_RTQ1,
     QUANT_FORMAT_RTQ2, QUANT_METHOD, QUANT_METHODS, RESERVED_MUST_UNDERSTAND_TOKENS,
-    SIDECAR_NGRAM, STRICT_DTYPES, TILE, TORCH_TO_WIRE_DTYPE, is_pad_key,
+    SIDECAR_NGRAM, STRICT_DTYPES, TILE, TORCH_TO_WIRE_DTYPE, WIRE_WIDTH, extract_leaf_suffix, is_pad_key,
     native_rotation_tokens, read_header, read_metadata, require, rotation_tokens, split_tensor_key,
     valid_shape, validate_extended_tokens, validate_native_leaf, validate_pad_tensors,
     validate_period16_mask, validate_trellis_ext_leaf, validate_trellis_layout,
@@ -25,6 +27,61 @@ SUPPORTED_TOKENS = frozenset({"pad_tensors", "per_expert_mixed_k", "native_fp8_f
                               "custom_rotation", "bf16_scales", "rtq1", "extended_half_rates"})
 SIDECAR_ONLY_KEYS = frozenset({"tensor_storage", "leaf_defaults", "leaf_overrides"})
 SIDECAR_CONFIG_NAMES = ("quantization_config.json", "quantization_config.json.zst", "quantization_config.json.gz")
+
+
+_RESERVED_SUFFIXES = frozenset({
+    "weight", "bias", "trellis", "suh", "svh", "su", "sv", "mul1", "signs", "weight_packed",
+    "weight_scale", "weight_scale_inv", "input_scale", "input_global_scale", "weight_global_scale",
+    "head_bias", "head_offsets", "head_vocab_sizes", "layer_multipliers",
+})
+
+
+class AuxiliaryTensorSpec:
+    dtypes: tuple[str, ...] | str
+    shape: tuple[int, ...]
+
+    def __post_init__(self):
+        tags = (self.dtypes,) if isinstance(self.dtypes, str) else self.dtypes
+        require(isinstance(tags, tuple) and tags and all(isinstance(t, str) for t in tags), "auxiliary dtypes")
+        tags = tuple(TORCH_TO_WIRE_DTYPE.get(t, t) for t in tags)
+        require(all(t in WIRE_WIDTH for t in tags), "unknown auxiliary dtype")
+        require(isinstance(self.shape, tuple) and self.shape and all(type(n) is int and n > 0 for n in self.shape),
+                "invalid auxiliary shape")
+        object.__setattr__(self, "dtypes", tags)
+
+
+dataclass(AuxiliaryTensorSpec, frozen=True)
+
+
+class AuxiliaryGroupSpec:
+    owner: str
+    tensors: Mapping[str, AuxiliaryTensorSpec]
+
+    def __post_init__(self):
+        require(isinstance(self.owner, str) and self.owner.strip(), "empty auxiliary owner")
+        require(isinstance(self.tensors, Mapping) and self.tensors, "empty auxiliary group")
+        for key, tensor in self.tensors.items():
+            require(isinstance(key, str) and key.strip() and "." not in key and key not in _RESERVED_SUFFIXES
+                    and isinstance(tensor, AuxiliaryTensorSpec), f"{self.owner} invalid auxiliary tensor {key}")
+        object.__setattr__(self, "tensors", MappingProxyType(dict(self.tensors)))
+
+    def validate(self, leaf, parts):
+        require(leaf.quant_format in (None, "fp16", "bf16") and parts.keys() == self.tensors.keys(),
+                f"{self.owner} invalid auxiliary format or tensors")
+        for key, (dtype, shape) in parts.items():
+            expected = self.tensors[key]
+            require(dtype in expected.dtypes and tuple(shape) == expected.shape, f"{self.owner}.{key} dtype or shape")
+
+
+dataclass(AuxiliaryGroupSpec, frozen=True)
+_AUXILIARY_GROUPS = {}
+
+
+def register_auxiliary_group(spec, *, registry=None):
+    groups = _AUXILIARY_GROUPS if registry is None else registry
+    require(isinstance(spec, AuxiliaryGroupSpec), "expected AuxiliaryGroupSpec")
+    require(spec.owner not in groups, f"duplicate auxiliary owner {spec.owner}")
+    groups[spec.owner] = spec
 
 
 @dataclass
@@ -64,10 +121,23 @@ class CheckpointSpec:
     has_ngram_sidecar: bool
     raw_qcfg: dict
     tie_word_embeddings: bool = False
+    sidecar_spec: object | None = None
 
     def apply_rename_mapper(self, mapper):
-        mapped = mapper.apply_dict(self.leaves)
-        require(len(mapped) == len(self.leaves), "mapper dropped or merged leaves")
+        mapped = {}
+        for name, leaf in self.leaves.items():
+            suffixes = [extract_leaf_suffix(leaf.raw_name, key) for key in leaf.stored_tensors] or ["weight"]
+            renamed = mapper.apply_dict({f"{name}.{s}": s for s in suffixes})
+            require(len(renamed) == len(suffixes), f"{name} mapper dropped or merged keys")
+            parents = set()
+            for key, suffix in renamed.items():
+                require(key.endswith("." + suffix) and len(key) > len(suffix) + 1,
+                        f"{name} mapper changed suffix {suffix}")
+                parents.add(key.removesuffix("." + suffix))
+            require(len(parents) == 1, f"{name} mapper split leaf")
+            parent, = parents
+            require(parent not in mapped, f"mapper merged leaves at {parent}")
+            mapped[parent] = leaf
         for name, leaf in mapped.items():
             leaf.name = name
         self.leaves = mapped
@@ -375,7 +445,7 @@ def _plain(leaf, parts, meta):
         require(d in FLOAT_DTYPES and dims == shape[:1], f"{name}.{suffix}")
 
 
-def _leaf(name, meta, q, tensors, sidecar, sidecar_spec, required):
+def _leaf(name, meta, q, tensors, sidecar, sidecar_spec, required, auxiliary):
     _object(meta, name)
     if "stored_tensors" not in meta:
         require(q.get("compat_profile") == COMPAT_PQX, f"{name} missing stored_tensors")
@@ -405,7 +475,10 @@ def _leaf(name, meta, q, tensors, sidecar, sidecar_spec, required):
     hints = q.get("compute_hint", {}) | _object(meta.get("compute_hint", {}), f"{name} compute_hint")
     leaf = LeafSpec(name, fmt, meta.get("bits_per_weight"), raw_name=name, rotation=rot, compute_hint=hints,
                     has_bias="bias" in parts, stored_tensors=stored, has_mul1="mul1" in parts)
-    if tensors.keys() & sidecar.keys():
+    if auxiliary is not None:
+        require(not (tensors.keys() & sidecar.keys()), f"{name} auxiliary group overlaps sidecar")
+        auxiliary.validate(leaf, parts)
+    elif tensors.keys() & sidecar.keys():
         require(fmt in (None, "mul1_ring") and sidecar_spec and sidecar_spec.prefix == name and
                 tensors.keys() == sidecar.keys(), f"{name} PLE sidecar tensor_storage mismatch")
         _ring_metadata(meta, name, "ple", sidecar_spec.k)
@@ -476,7 +549,8 @@ def _tied(cfg, hf_config, leaves):
     return any(values)
 
 
-def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=SUPPORTED_TOKENS) -> CheckpointSpec:
+def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=SUPPORTED_TOKENS,
+                                 auxiliary_groups=None) -> CheckpointSpec:
     root = Path(model_dir)
     cfg = read_metadata(root / "config.json")
     q = _config(root, cfg, supported_tokens)
@@ -492,7 +566,12 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
     if storage.keys() != grouped.keys():
         raise ValueError(f"tensor_storage mismatch {storage.keys() ^ grouped.keys()}")
     required = {"pad_tensors"} if pads else set()
-    leaves = {n: _leaf(n, t, q, grouped[n], sidecar, sidecar_spec, required) for n, t in storage.items()}
+    auxiliary = _AUXILIARY_GROUPS.copy()
+    for group in auxiliary_groups or ():
+        register_auxiliary_group(group, registry=auxiliary)
+        require(group.owner in grouped, f"missing auxiliary owner {group.owner}")
+    leaves = {n: _leaf(n, t, q, grouped[n], sidecar, sidecar_spec, required, auxiliary.get(n))
+              for n, t in storage.items()}
     profile = q.get("compat_profile", COMPAT_STRICT)
     mixed = _cohorts(leaves, required)
     tokens = q.get("must_understand", [])
@@ -511,4 +590,4 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
     tied = _tied(cfg, hf_config, leaves)
     _check_mx_scales(leaves, physical, locations)
     return CheckpointSpec(profile, q.get("format_version"), current, tokens, q.get("bits"), leaves,
-                          pads, frozenset(physical), sidecar_spec is not None, q, tied)
+                          pads, frozenset(physical), sidecar_spec is not None, q, tied, sidecar_spec)

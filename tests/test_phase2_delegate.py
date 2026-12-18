@@ -376,6 +376,7 @@ def test_lazy_config_and_mapper():
         registry.get_config(BLOCK)
     assert fp8.maps == channel.maps == ["first", "second"]
     assert calls == ["Fp8Config", "CompressedTensorsConfig"]
+    assert registry.get_config(Key("mxfp4", "group", 32)).maps == ["first", "second"]
     assert channel.args["format"] == "float-quantized"
     group = channel.args["config_groups"]["native"]
     assert group["weights"]["strategy"] == "channel" and group["input_activations"] is None
@@ -932,7 +933,9 @@ def test_ring_dispatch(runtime, tmp_path, monkeypatch):
     load_param(layer, "trellis", torch.arange(3, dtype=torch.int16)[:, None].expand(3, 33))
     load_param(layer, "signs", torch.ones(1, 256).half())
     method.process_weights_after_loading(layer)
-    cfg.verify_complete_consumption()
+    model = torch.nn.Module()
+    model.embed_tokens = layer
+    cfg.verify_complete_consumption(model, require_writes=True)
     ops.register_custom_ops()
     op, _ = runtime.custom["pqx_ring_embedding"]
     calls = []

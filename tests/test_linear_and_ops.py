@@ -814,6 +814,8 @@ def test_extended_checkpoint(runtime, rates_ext, tmp_path, k, k2, hip):
         param = getattr(layer, key.removeprefix(NAME + "."))
         param.weight_loader(param, torch.frombuffer(bytearray(block), dtype=param.dtype).reshape(shape))
     method.process_weights_after_loading(layer)
+    cfg.verify_complete_consumption(require_writes=True)
+    assert cfg.written_keys[NAME + ".ext.trellis"] == (NAME + ".trellis", None)
     plan, = ext.plans
     assert plan.k2 == k2 and plan.rotate_out and method.plan[0].ext_handle.has_mma == (not hip)
     assert set(layer.state_dict()) == {"trellis", "suh", "svh", "mul1"}
@@ -1104,3 +1106,105 @@ def test_partial_qkv_head_attrs(runtime):
     layer.head_size = 64
     with pytest.raises(ValueError, match="incomplete QKV head attributes"):
         create(runtime, layer, [leaf(n=384, logical_shape=(128, 384))], widths=[128, 64, 64])
+
+
+def test_cropped_rate_output(rates_ext):
+    for out_n in (91, 111):
+        for fp32, wide in ((True, False), (False, False), (False, True), (True, True)):
+            u = torch.ones(128, dtype=torch.bfloat16 if wide else torch.half)
+            x = torch.arange(256).reshape(2, 128).to(u.dtype)
+            b = torch.zeros(8, 8, 72, dtype=torch.int16)
+            handle = ops.prepare_ext_rates(b, u, u, 4.5, 128, out_n, sides="none", wide=wide)
+            y = ops.pqx_ext_rates_fwd(x, u, u, out_n, "none", fp32, wide, handle.plan_id)
+            assert y.is_contiguous() and y.stride() == (out_n, 1) and y.shape == (2, out_n)
+            assert y.dtype == (torch.float32 if fp32 or wide else torch.half)
+            assert torch.equal(y, extended_expected(rates_ext, x, u, u, "none")[:, :out_n].to(y.dtype))
+
+
+def test_grouped_columns(runtime, tmp_path, ext):
+    from _checkpoint import configured, dense, write
+    from vllm_pqx.stacked_linear import StackedLinearSpec
+
+    names, groups = ("part_abc", "part_d"), ((0, 1, 2), (3,))
+    widths = (512, 512, 1024, 1024)
+    data = {}
+    for name, n, k in zip(names, (2048, 1024), (2, 3)):
+        data.update(dense("block." + name, k))
+        data[f"block.{name}.trellis"] = ("I16", [8, n // 16, 16 * k], bytes(n * 16 * k))
+        data[f"block.{name}.svh"] = ("F16", [n], bytes(2 * n))
+    write(tmp_path, data)
+
+    class StackingMapper(runtime.mapper):
+        def apply_dict(self, items):
+            return {key.replace(old, new): value for key, value in items.items()
+                    for old, (new, _) in self.orig_to_new_stacked.items() if old in key}
+
+    for size in (1, 2, 4):
+        for rank in range(size):
+            cfg = configured(runtime, tmp_path)
+            cfg.packed_modules_mapping["fused_abcd"] = names
+            layer = runtime.linear.MergedColumnParallelLinear()
+            layer.tp_rank, layer.tp_size, layer.output_sizes = rank, size, widths
+            if rank == 0:
+                layer.pqx_stacked_spec = StackedLinearSpec(names, ("column",) * 4, shard_groups=groups)
+            mapper = StackingMapper()
+            dot = "." if rank else ""
+            mapper.orig_to_new_stacked = {f"{dot}{name}{dot}": (f"{dot}fused_abcd{dot}", sid)
+                                          for name, sid in zip(names, (groups[0], 3))}
+            cfg.apply_vllm_mapper(mapper)
+            method = cfg.get_quant_method(layer, "block.fused_abcd")
+            assert "block.fused_abcd" in cfg._claimed_modules
+            method.create_weights(layer, 128, [n // size for n in widths], 128, sum(widths), torch.half)
+            assert method.shard_groups == groups and method.ns == (2048 // size, 1024 // size)
+            if (size, rank) == (4, 1):
+                assert method.slices[0][1] == ((128, 256), (640, 768), (1280, 1536))
+            for sid in (0, 1, True, (0, 1), (0, True, 2), (2, 1, 0)):
+                with pytest.raises(ValueError, match="unexpected"):
+                    load(layer, method.leaf_specs[0], sid)
+            for i, s in enumerate(method.leaf_specs):
+                key = s.name + ".trellis"
+                assert mapper.apply_dict({key: 1}) == {"block.fused_abcd.trellis": 1}
+                _, sid = mapper.orig_to_new_stacked[f"{dot}{names[i]}{dot}"]
+                load(layer, s, sid, implicit=True)
+                with pytest.raises(ValueError, match="duplicate"):
+                    load(layer, s, sid)
+                parts = [(0, 512), (512, 512), (1024, 1024)] if i == 0 else [(0, 1024)]
+                spans = [(a + rank * (n // size), a + (rank + 1) * (n // size)) for a, n in parts]
+                words = int(s.bits_per_weight * 16)
+                b = torch.arange(s.out_pad * words // 2, dtype=torch.int32).short().view(8, -1, words)
+                v = torch.arange(s.out_pad, dtype=torch.half)
+                want = torch.cat([b[:, a // 16:z // 16] for a, z in spans], 1)
+                assert torch.equal(getattr(layer, f"_pqx_trellis_{i}"), want)
+                assert torch.equal(getattr(layer, f"_pqx_svh_{i}"), torch.cat([v[a:z] for a, z in spans]))
+                assert torch.equal(getattr(layer, f"_pqx_suh_{i}"), torch.arange(128, dtype=torch.half))
+                assert getattr(layer, f"_pqx_mul1_{i}").item() == -2082680531
+            assert layer.loaded_shard_ids == dict.fromkeys(("trellis", "suh", "svh", "mul1"), set(range(4)))
+            method.process_weights_after_loading(layer)
+            cfg.verify_complete_consumption(layer, require_writes=True)
+            assert cfg.written_keys["block.part_abc.trellis"] == ("block.fused_abcd.trellis", groups[0])
+            y = method.apply(layer, torch.ones(2, 128, dtype=torch.half))
+            assert torch.equal(y, torch.cat([torch.full((2, n), i + 2, dtype=torch.half)
+                                             for i, n in enumerate(method.ns)], 1))
+
+
+def test_invalid_column_groups(runtime):
+    layer = runtime.linear.MergedColumnParallelLinear()
+    widths = (128, 128, 256, 256)
+    specs = [leaf(n=512), leaf(n=256)]
+    groups = ((0, 1, 2), (3,))
+    for options in (dict(partition_modes=("column",) * 2), dict(shard_groups=((0, 1), (2, 3))),
+                    dict(partition_modes=("row",) * 4), dict(shard_groups=((0,), (2, 3)))):
+        with pytest.raises(ValueError):
+            create(runtime, layer, specs, widths=widths, **options)
+    method = create(runtime, layer, specs, widths=widths, shard_id_map={"last": 1})
+    assert method.ns == (512, 256)
+    load(layer, specs[1], "last")
+    with pytest.raises(ValueError, match="duplicate"):
+        load(layer, specs[1], 3)
+    for sizes in ((128, 128, 256), (128, 128, 256, 128), (128, 256, 128, 256)):
+        layer.output_sizes = sizes
+        with pytest.raises(ValueError, match="output_sizes"):
+            create(runtime, layer, specs, widths=widths, shard_groups=groups)
+    layer.tp_size, layer.output_sizes = 4, (256, 256, 512, 512)
+    with pytest.raises(ValueError, match="block_size=128"):
+        create(runtime, layer, [leaf(n=1024), leaf(n=512)], widths=(64, 64, 128, 128))

@@ -672,9 +672,13 @@ def test_aux(runtime, tmp_path, monkeypatch):
     assert method.partition_modes == desc.partition_modes and method.shard_id_map["extra"] == 3
 
 
-def test_unbound_sidecar(runtime, tmp_path):
+def external_table(tmp_path):
     ple(tmp_path)
-    with pytest.raises(NotImplementedError, match="sidecar"):
+
+
+def test_unbound_sidecar(runtime, tmp_path):
+    external_table(tmp_path)
+    with pytest.raises(NotImplementedError, match="^... sidecar requires an explicit embedding binding$"):
         configured(runtime, tmp_path)
 
 
@@ -1085,3 +1089,262 @@ def test_rtq1_mask_is_not_implied_by_width(tmp_path, k):
     error = {2.25: "requires period16_mask", 2.5: "arbitrary_period16_mask", 4.5: "extended_half_rates"}
     with pytest.raises(ValueError, match=error[k]):
         spec.load_and_validate_checkpoint(tmp_path)
+
+
+def test_full_key_rename(runtime, tmp_path):
+    data = dense("head") | dense("model.backbone.part_abc", ext=True)
+    cfg = configured(runtime, write(tmp_path, data, extended=True, changes={"must_understand": ["rtq1"]},
+                                    edit=lambda s: s["model.backbone.part_abc"].update(quant_format="rtq1")))
+    mapper = runtime.mapper({"head.": "model.head.", "model.backbone.": "backbone.model.", "ignore.": None},
+                            weights_transforms=[lambda weights: ()])
+    cfg.apply_vllm_mapper(mapper)
+    assert cfg.checkpoint.leaves.keys() == {"model.head", "backbone.model.part_abc"}
+    assert not cfg.native._mappers[0].weights_transforms
+    cfg.apply_vllm_mapper(runtime.mapper({"backbone.": "outer."}, {".part_abc.": ".alias."}))
+    leaf = cfg.checkpoint.leaves["outer.model.alias"]
+    assert leaf.name == "outer.model.alias" and leaf.raw_name == "model.backbone.part_abc"
+    assert cfg.checkpoint.leaves["model.head"].raw_name == "head"
+    for name in cfg.checkpoint.leaves:
+        cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), name)
+    key = leaf.raw_name + ".ext.trellis"
+    assert list(cfg.get_checkpoint_weight_mapper().apply([(key, 1)])) == [(leaf.raw_name + ".trellis", 1)]
+
+
+def test_reject_partial_rename(runtime, tmp_path):
+    ck = spec.load_and_validate_checkpoint(write(tmp_path, dense("drop") | dense("keep")))
+    for rule in ({"drop.": None}, {"drop.": "keep."}, {"drop.suh": "a.suh"},
+                 {"drop.suh": "drop.sv"}, {"drop.suh": "drop.svh"}, {"drop.": ""}):
+        with pytest.raises(ValueError):
+            ck.apply_rename_mapper(runtime.mapper(rule))
+        assert all(k == v.name == v.raw_name for k, v in ck.leaves.items())
+
+
+def test_typed_auxiliary_group(runtime, tmp_path, monkeypatch):
+    monkeypatch.setattr(spec, "_AUXILIARY_GROUPS", {})
+    vector = spec.AuxiliaryTensorSpec("torch.bfloat16", (32,))
+    assert vector.dtypes == ("BF16",)
+    group = spec.AuxiliaryGroupSpec("unit", {"aux_a": vector, "aux_b": vector})
+    data = {f"unit.{k}": ("BF16", [32], bytes(64)) for k in group.tensors}
+    write(tmp_path, data)
+    with pytest.raises(ValueError, match="unexpected"):
+        spec.load_and_validate_checkpoint(tmp_path)
+    ck = spec.load_and_validate_checkpoint(tmp_path, auxiliary_groups=[group])
+    assert ck.leaves["unit"].stored_tensors.keys() == data.keys()
+    with pytest.raises(ValueError, match="duplicate"):
+        spec.load_and_validate_checkpoint(tmp_path, auxiliary_groups=[group, group])
+    cfg = runtime.config({})
+    cfg.add_auxiliary_group(group)
+    cfg.maybe_update_config(tmp_path)
+    with pytest.raises(ValueError, match="duplicate"):
+        cfg.add_auxiliary_group(group)
+    for suffix in ("weight", "mul1", "ext.trellis", "weight_scale", "", "a.b"):
+        with pytest.raises(ValueError):
+            spec.AuxiliaryGroupSpec("unit", {suffix: vector})
+    for tag, shape in (("bad", (1,)), ("I64", (True,)), ("F32", (0,))):
+        with pytest.raises(ValueError):
+            spec.AuxiliaryTensorSpec(tag, shape)
+    for bad in ({"unit.aux_a": data["unit.aux_a"]}, data | {"unit.aux_c": data["unit.aux_a"]},
+                data | {"unit.aux_a": ("F16", [32], bytes(64))},
+                data | {"unit.aux_a": ("BF16", [16], bytes(32))},
+                data | {"unit.mul1": dense("unit")["unit.mul1"]}, dense("other")):
+        with pytest.raises(ValueError, match="unit"):
+            spec.load_and_validate_checkpoint(write(tmp_path, bad), auxiliary_groups=[group])
+    with pytest.raises(ValueError, match="unit"):
+        cfg.maybe_update_config(write(tmp_path, data, edit=lambda s: s["unit"].update(quant_format="mul1")))
+    spec.register_auxiliary_group(group)
+    with pytest.raises(ValueError, match="duplicate"):
+        spec.register_auxiliary_group(group)
+    spec.load_and_validate_checkpoint(write(tmp_path, dense("other")))
+    configured(runtime, write(tmp_path, data))
+    with pytest.raises(ValueError, match="duplicate"):
+        cfg.maybe_update_config(tmp_path)
+
+
+def test_external_table_binding(runtime, tmp_path, monkeypatch):
+    import torch
+    from importlib import metadata
+    from vllm_pqx.config import SidecarBinding, register_sidecar_binding
+
+    external_table(tmp_path)
+    ck = spec.load_and_validate_checkpoint(tmp_path)
+    owner = ck.sidecar_spec.prefix
+    keys = frozenset(ck.leaves[owner].stored_tensors)
+    binding = SidecarBinding(owner, keys)
+    cfg = runtime.config({})
+    for bad in (SidecarBinding("other", keys), SidecarBinding(owner, keys | {"extra"})):
+        cfg.set_sidecar_binding(bad)
+        with pytest.raises(ValueError):
+            cfg.maybe_update_config(tmp_path)
+
+    def resolve(path, header):
+        assert Path(path) == tmp_path and header == ck.sidecar_spec
+        return binding
+
+    register_sidecar_binding("table", resolve)
+    cfg = configured(runtime, tmp_path)
+    cfg.apply_vllm_mapper(runtime.mapper({owner + ".": "table."}))
+    assert cfg.checkpoint.leaves["table"].raw_name == owner
+    cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
+    cfg.verify_complete_consumption()
+    model = torch.nn.Module()
+    with pytest.raises(ValueError, match="was not bound"):
+        cfg.verify_complete_consumption(model)
+    for name, bad in ((owner, keys), ("table", keys | {"extra"}), ("table", keys - {min(keys)})):
+        with pytest.raises(ValueError):
+            cfg.mark_sidecar_bound(name, bad)
+    cfg.mark_sidecar_bound("table", keys)
+    cfg.verify_complete_consumption(model)
+    model.table = torch.nn.Module()
+    model.table.head_bias = torch.nn.Parameter(torch.zeros(1, 32))
+    cfg.verify_complete_consumption(model)
+    del model.table
+    with pytest.raises(ValueError):
+        cfg.mark_sidecar_bound("table", keys)
+    cfg.maybe_update_config(tmp_path)
+    assert not cfg._sidecar_bound
+    entry = SimpleNamespace(name="other", load=lambda: resolve)
+    monkeypatch.setattr(metadata, "entry_points",
+                        lambda group: [entry] if group == "vllm_pqx.sidecar_bindings" else [])
+    with pytest.raises(ValueError, match="ambiguous"):
+        configured(runtime, tmp_path)
+    cfg.set_sidecar_binding(binding)
+    cfg.maybe_update_config(tmp_path)
+    cfg.mark_sidecar_bound(owner, keys)
+    cfg.exclude_leaves([NAME], reason="not used")
+    cfg.verify_complete_consumption(model, require_writes=True)
+
+
+def test_explicit_consumption(runtime, tmp_path):
+    import torch
+
+    plain = ("BF16", [2], bytes(4))
+    keys = ("raw_a.weight", "raw_b.weight")
+    data = dict.fromkeys((*keys, "buf_a.weight", "ignore.weight"), plain) | dense("head")
+    cfg = configured(runtime, write(tmp_path, data))
+    model = torch.nn.Module()
+    for names, reason in (([], "unused"), (["ignore"], " "), (["bad"], "unused"), (["ig*"], "unused")):
+        with pytest.raises(ValueError):
+            cfg.exclude_leaves(names, reason=reason)
+    cfg.exclude_leaves(["ignore"], reason="unused")
+    for raw, target in (("", "dest"), ("a", "  "), (None, "dest")):
+        with pytest.raises(ValueError):
+            cfg.record_write(raw, target)
+    with pytest.raises(ValueError):
+        cfg.exclude_leaves(["ignore"], reason="other")
+    cfg.apply_vllm_mapper(runtime.mapper({"ignore.": "unused."}))
+    cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), "head")
+    with pytest.raises(ValueError):
+        cfg.exclude_leaves(["head"], reason="unused")
+    for bad in ([], ["missing"], ["head.suh"]):
+        with pytest.raises(ValueError):
+            cfg.register_stacked_raw("stacked_raw", bad)
+    cfg.register_stacked_raw("stacked_raw", keys)
+    with pytest.raises(ValueError):
+        cfg.register_stacked_raw("other", keys[:1])
+    with pytest.raises(ValueError):
+        cfg.register_buffer_destinations(["missing"])
+    cfg.register_buffer_destinations(["buf_a"])
+    cfg.verify_complete_consumption()
+    with pytest.raises(ValueError, match="stacked_raw"):
+        cfg.verify_complete_consumption(model)
+    model.stacked_raw = torch.nn.Parameter(torch.zeros(3, 2))
+    model.buf_a = torch.nn.Module()
+    with pytest.raises(ValueError, match="buf_a"):
+        cfg.verify_complete_consumption(model)
+    model.buf_a.register_buffer("weight", torch.ones(2))
+    model.shared = model.stacked_raw
+    cfg.verify_complete_consumption(model)
+    model.stray = torch.nn.Parameter(torch.ones(1))
+    with pytest.raises(ValueError, match="stray"):
+        cfg.verify_complete_consumption(model)
+    del model.stray
+    for key in keys:
+        cfg.record_write(key, "stacked_raw")
+    cfg.record_write("buf_a.weight", "buf_a.weight")
+    with pytest.raises(ValueError, match="duplicate"):
+        cfg.record_write(keys[0], "other")
+    with pytest.raises(ValueError, match="head"):
+        cfg.verify_complete_consumption(model, require_writes=True)
+    for key in dense("head"):
+        cfg.record_write(key, key)
+    cfg.verify_complete_consumption(model, require_writes=True)
+    cfg.record_write("ignore.weight", "unused.weight")
+    with pytest.raises(ValueError, match="ignore"):
+        cfg.verify_complete_consumption(model)
+    cfg.maybe_update_config(tmp_path)
+    assert not cfg.written_keys
+    cfg.exclude_leaves(["head"], reason="unused")
+    cfg.verify_complete_consumption()
+    with pytest.raises(ValueError, match="head"):
+        cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), "head")
+        cfg.verify_complete_consumption()
+    cfg.maybe_update_config(tmp_path)
+    cfg.exclude_leaves(["head"], reason="unused")
+    cfg.record_write("unknown", "unknown")
+    with pytest.raises(ValueError, match="unknown"):
+        cfg.verify_complete_consumption(require_writes=True)
+
+
+def test_mapped_child_buffer(runtime, tmp_path):
+    import torch
+
+    key = "model.backbone.old.weight"
+    cfg = configured(runtime, write(tmp_path, {key: ("F16", [2], bytes(4))}))
+    cfg.apply_vllm_mapper(runtime.mapper({"model.backbone.": "backbone.model."}))
+    model = torch.nn.Module()
+    child = model.backbone = torch.nn.Module()
+    child.hf_to_vllm_mapper = runtime.mapper({"model.old.": "new."})
+    child.new = torch.nn.Module()
+    child.new.register_buffer("weight", torch.ones(2))
+    with pytest.raises(ValueError):
+        cfg.verify_complete_consumption(model)
+    cfg.register_buffer_destinations([key])
+    cfg.record_write(key, "backbone.new.weight")
+    cfg.verify_complete_consumption(model, require_writes=True)
+
+
+def test_sidecar_rejects_auxiliary_group(tmp_path):
+    external_table(tmp_path)
+    owner = spec.load_and_validate_checkpoint(tmp_path).sidecar_spec.prefix
+    aux = spec.AuxiliaryGroupSpec(owner, {"aux_a": spec.AuxiliaryTensorSpec("BF16", (2,))})
+    with pytest.raises(ValueError, match="overlaps sidecar"):
+        spec.load_and_validate_checkpoint(tmp_path, auxiliary_groups=[aux])
+
+
+@pytest.mark.parametrize("method", ["exclude", "stacked", "buffer", "verify"])
+def test_destination_methods_require_checkpoint(runtime, method):
+    cfg = runtime.config({})
+    calls = {
+        "exclude": lambda: cfg.exclude_leaves(["ignore"], reason="unused"),
+        "stacked": lambda: cfg.register_stacked_raw("stacked_raw", ["raw_a.weight"]),
+        "buffer": lambda: cfg.register_buffer_destinations(["buf_a"]),
+        "verify": cfg.verify_complete_consumption,
+    }
+    with pytest.raises(ValueError, match="local checkpoint"):
+        calls[method]()
+
+
+def test_stacked_raw_rejects_synthetic_padding(runtime, tmp_path):
+    cfg = configured(runtime, write(tmp_path, {"raw_a.weight": ("BF16", [2], bytes(4))}))
+    with pytest.raises(TypeError):
+        cfg.register_stacked_raw("stacked_raw", ["raw_a.weight"], synthetic_padding=True)
+
+
+@pytest.mark.parametrize("setup,register,target", [
+    ("claim", "stacked", ["raw_a.weight"]),
+    ("claim", "buffer", ["raw_a"]),
+    ("write", "stacked", ["raw_b.weight"]),
+    ("write", "buffer", ["raw_b.weight"]),
+])
+def test_destinations_reject_claimed_and_written(runtime, tmp_path, setup, register, target):
+    plain = ("BF16", [2], bytes(4))
+    cfg = configured(runtime, write(tmp_path, {"raw_a.weight": plain, "raw_b.weight": plain}))
+    if setup == "claim":
+        cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), "raw_a")
+    else:
+        cfg.record_write("raw_b.weight", "raw_b.weight")
+    with pytest.raises(ValueError, match=r"raw_[ab]\.weight"):
+        if register == "stacked":
+            cfg.register_stacked_raw("stacked_raw", target)
+        else:
+            cfg.register_buffer_destinations(target)

@@ -178,6 +178,8 @@ class PqxMoEMethod(FusedMoEMethodBase):
                 raise ValueError(f"{s.name} duplicate {kind} shard")
             dim = 0 if group == "w2" else 1
             t = ops.load_shard(param, loaded_weight, s, kind, norm, dim, ((self.first, self.first + self.inter),))
+            if self.config:
+                self.config._record_shard(s, kind, f"{self.prefix}.{group}_{kind}", shard_id)
             _keep(layer, f"{shard_id}_{norm}_{local}", t)
             self.loaded.add(key)
             return True if return_success else None

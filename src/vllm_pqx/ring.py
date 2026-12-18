@@ -195,7 +195,8 @@ class PleRingAdapter:
 class PqxRingEmbeddingMethod:
     requires_device_loading = False
 
-    def __init__(self, spec, *, ext=None):
+    def __init__(self, spec, *, ext=None, on_load=None):
+        self.on_load = on_load
         require(isinstance(spec, EmbedRingSpec), "expected EmbedRingSpec")
         self.spec, self.ext = spec, ext
 
@@ -224,6 +225,8 @@ class PqxRingEmbeddingMethod:
                     param[end - start:].zero_()
                 else:
                     param.copy_(tensor)
+                if self.on_load:
+                    self.on_load(name)
                 self._loaded.add(name)
 
             param = torch.nn.Parameter(torch.empty(shape, dtype=dtype), requires_grad=False)
@@ -277,5 +280,5 @@ def _embedding_type():
     return RingEmbedding
 
 
-def make_ring_embedding_method(spec, *, ext=None):
-    return _embedding_type()(spec, ext=ext)
+def make_ring_embedding_method(spec, *, ext=None, on_load=None):
+    return _embedding_type()(spec, ext=ext, on_load=on_load)

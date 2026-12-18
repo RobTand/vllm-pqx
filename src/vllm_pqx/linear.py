@@ -31,10 +31,10 @@ def _buffers(layer, i):
 
 class PqxLinearMethod(LinearMethodBase):
     def __init__(self, leaf_specs, *, prefix="", is_lm_head=False, config=None,
-                 partition_modes=None, shard_id_map=None):
+                 partition_modes=None, shard_id_map=None, shard_groups=None):
         self.leaf_specs, self.prefix = leaf_specs, prefix
         self.is_lm_head, self.config = is_lm_head, config
-        self.partition_modes = partition_modes
+        self.partition_modes, self.shard_groups = partition_modes, shard_groups
         self.shard_id_map = {"q": 0, "k": 1, "v": 2, None: 0} | (shard_id_map or {})
         self.rescale_mode = env_with_fallback("PQX_BF16_INPUT_RESCALE", "EXL3_BF16_INPUT_RESCALE", "auto")
         if self.rescale_mode not in ops.RESCALE_MODES:
@@ -66,16 +66,11 @@ class PqxLinearMethod(LinearMethodBase):
                 mode == "kv" or actual == n or (mode == "replicated" and actual == n * size)
                 for actual, n, mode in zip(sizes, full, modes)), f"{self.prefix} output_sizes mismatch")
 
-    def _partition(self, layer, spec, widths, modes):
+    def _partition(self, layer, spec, n, full_widths, modes):
         size, rank = getattr(layer, "tp_size", 1), getattr(layer, "tp_rank", 0)
-        tp_spans.require_tp(rank, size)
         replicas = getattr(layer, "num_kv_head_replicas", 1)
         dim = 0 if modes == ("row",) else 1
-        local = widths if dim else (self.d,)
-        full_widths = tuple(n * tp_spans.partition_count(mode, size, replicas) for n, mode in zip(local, modes))
         segments = tp_spans.partition_segments(full_widths, modes, rank, size, num_kv_head_replicas=replicas)
-        if len(widths) > 1:
-            self._check_outputs(layer, widths, full_widths, modes, size, replicas)
         total = sum(full_widths)
 
         def unaligned(first, width):
@@ -90,7 +85,7 @@ class PqxLinearMethod(LinearMethodBase):
                 unaligned(first, width)
             base += full
         ranges = tuple((first, ops.pad_128(first + width)) for first, width in tp_spans.coalesce_segments(segments))
-        full = (self.d, total) if dim else (total, widths[0])
+        full = (self.d, total) if dim else (total, n)
         if ((spec.in_pad, spec.out_pad) != tuple(map(ops.pad_128, full))
                 or (spec.logical_shape and tuple(spec.logical_shape) != full)):
             raise ValueError(f"{spec.name} shape does not match {full}")
@@ -108,31 +103,47 @@ class PqxLinearMethod(LinearMethodBase):
         require(widths and all(type(n) is int and n > 0 for n in (input_size_per_partition, *widths)),
                 f"{self.prefix} invalid partition width")
         count = len(widths)
-        fused = len(self.leaf_specs) == 1 and count > 1
+        leaves = len(self.leaf_specs)
+        size, rank = getattr(layer, "tp_size", 1), getattr(layer, "tp_rank", 0)
+        tp_spans.require_tp(rank, size)
+        replicas = getattr(layer, "num_kv_head_replicas", 1)
         modes = self.partition_modes
-        # ("column",) from config._components asks to derive fused segment modes from the layer type.
-        if modes is None or (fused and modes == ("column",)):
+        # Direct callers can specify a uniform mode for a single fused leaf.
+        shorthand = self.config is None and leaves == 1 and count > 1 and self.shard_groups is None
+        if modes is None or (shorthand and modes == ("column",)):
             if isinstance(layer, QKVParallelLinear) and count == 3:
                 modes = ("column", "kv", "kv")
             else:
                 mode = "row" if isinstance(layer, RowParallelLinear) else (
                     "replicated" if isinstance(layer, ReplicatedLinear) else "column")
                 modes = (mode,) * count
-        elif fused and modes == ("replicated",):
+        elif shorthand and modes == ("replicated",):
             modes *= count
-        if len(modes) != count or (not fused and len(self.leaf_specs) != count):
-            raise ValueError(f"{self.prefix} component count mismatch")
-        require(not fused or "row" not in modes, f"{self.prefix} row partition cannot split fused outputs")
-        self.partition_modes = tuple(modes)
-        self.d, self.ns = input_size_per_partition, (sum(widths),) if fused else widths
+        require(len(modes) == count and 0 < leaves <= count, f"{self.prefix} component count mismatch")
+        self.partition_modes, self.d = tuple(modes), input_size_per_partition
+        full = tuple((self.d if mode == "row" else n) * tp_spans.partition_count(mode, size, replicas)
+                     for n, mode in zip(widths, modes))
+        groups = self.shard_groups
+        if groups is not None or leaves < count:
+            require("row" not in modes, f"{self.prefix} row partition cannot split fused outputs")
+            self._check_outputs(layer, widths, full, modes, size, replicas)
+            if groups is not None:
+                groups = tp_spans.validate_shard_groups(groups, leaves, count)
+            else:
+                groups = (tuple(range(count)),) if leaves == 1 else tp_spans.infer_shard_groups(full, self.leaf_specs)
+        else:
+            groups = tuple((i,) for i in range(count))
+        self.shard_groups = groups
+        self.ns = tuple(sum(widths[j] for j in g) for g in groups)
         self.in_pad, self.params_dtype = ops.pad_128(self.d), params_dtype
         self.slices, self.expected = [], {}
         for i, (s, n) in enumerate(zip(self.leaf_specs, self.ns)):
             kinds = ops.wire_kinds(s, allow_extended_half=True)
             if ops.is_extended_half_rate(s):
                 ops.require_ext_rates_dims(self.in_pad, n)
-            self.slices.append(self._partition(layer, s, widths if fused else (n,),
-                                               self.partition_modes if fused else (modes[i],)))
+            group = groups[i]
+            self.slices.append(self._partition(layer, s, n, tuple(full[j] for j in group),
+                                               tuple(modes[j] for j in group)))
             for kind, norm in kinds.items():
                 self.expected[kind, i] = norm
         layer._pqx_loaded_shards = set()
@@ -143,19 +154,32 @@ class PqxLinearMethod(LinearMethodBase):
             layer.register_parameter(kind, param)
 
     def _make_weight_loader(self, layer, kind):
+        by_id = {g if len(g) > 1 else g[0]: i for i, g in enumerate(self.shard_groups)}
+        for alias, i in self.shard_id_map.items():
+            if type(alias) is tuple or (type(alias) is int and len(self.ns) < len(self.partition_modes)
+                                       and 0 <= alias < len(self.partition_modes)):
+                continue
+            if i < len(self.ns) and (len(self.shard_groups[i]) == 1 or alias is None and len(self.ns) == 1):
+                by_id[alias] = i
+
         def weight_loader(param, loaded_weight, loaded_shard_id=None):
             raw = loaded_shard_id if loaded_shard_id is not None else getattr(loaded_weight, "shard_id", None)
-            i = self.shard_id_map.get(raw, raw)
+            valid = raw is None or type(raw) in (int, str) or type(raw) is tuple and all(type(j) is int for j in raw)
+            i = by_id.get(raw) if valid else None
             if type(i) is not int or (kind, i) not in self.expected:
                 raise ValueError(f"{self.prefix} unexpected {kind} shard {raw}")
             norm = self.expected[kind, i]
             if (norm, i) in layer._pqx_loaded_shards:
                 raise ValueError(f"{self.prefix} duplicate {kind} shard {raw}")
             t = ops.load_shard(param, loaded_weight, self.leaf_specs[i], kind, norm, *self.slices[i])
+            if self.config:
+                self.config._record_shard(self.leaf_specs[i], kind, f"{self.prefix}.{kind}", raw)
             layer.register_buffer(f"_pqx_{norm}_{i}", t, persistent=False)
             layer._pqx_loaded_shards.add((norm, i))
             if hasattr(layer, "loaded_shard_ids"):
-                ids = getattr(layer, "shard_ids", (raw,)) if raw is None and len(self.ns) == 1 else (raw,)
+                ids = raw if type(raw) is tuple else (raw,)
+                if raw is None and len(self.ns) == 1:
+                    ids = getattr(layer, "shard_ids", ids)
                 layer.loaded_shard_ids.setdefault(norm, set()).update(ids)
         return weight_loader
 

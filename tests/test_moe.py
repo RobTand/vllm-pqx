@@ -709,3 +709,12 @@ def test_invalid_shapes(runtime):
     layer = runtime.experts(expert_map=[0, 0])
     with pytest.raises(ValueError, match="duplicate"):
         load(layer, make_method(layer))
+
+
+def test_expert_writes(runtime, tmp_path, kernels):
+    cfg = configured(runtime, write(tmp_path, expert_data()))
+    layer = runtime.experts()
+    method = cfg.get_quant_method(layer, PREFIX)
+    load(layer, method)
+    assert cfg.written_keys.keys() == expert_data().keys()
+    cfg.verify_complete_consumption(layer, require_writes=True)

@@ -34,7 +34,7 @@ See [third-party notices](THIRD_PARTY_NOTICES.md).
 - The plugin delegates native FP8 and FP4 linears to vLLM. Rotated layers
   apply the transforms on the specified sides. Packed native projections
   and MXFP8 E5M2 have no delegate. Token embeddings support `mul1_ring`.
-  The reader validates n-gram sidecars. Serving requires a separate PLE binding.
+  The reader validates n-gram sidecars. Serving requires an explicit binding.
 - Expert gate and up rates must match. Mixed rates across experts require
   `per_expert_mixed_k` and a CUDA mixed-rate plan. Current builds target
   one GPU architecture each. Multi-architecture, ROCm and Metal builds
@@ -68,5 +68,27 @@ Set `layer.pqx_stacked_spec` or use `register_stacked_linear` from
 `vllm_pqx.stacked_linear`. An adapter can instead export a
 `vllm_pqx.stacked_linears` entry point named for the layer class.
 Its value is a `StackedLinearSpec` or a zero-argument factory.
-Give each relative component one partition mode (`column`, `kv`,
-`replicated` or `row`). Use `shard_id_map` for custom loader IDs.
+Give each output partition a mode (`column`, `kv`, `replicated` or `row`).
+Use `shard_id_map` for custom loader IDs. For a column stack, use
+`shard_groups=((0, 1, 2), (3,))` when the first leaf holds three partitions.
+Pass the exact tuple for that leaf and the integer `3` for the second.
+The loader can infer groups from packed module widths only if the split is unique.
+
+## Loader contracts
+
+Use `AuxiliaryGroupSpec` in `vllm_pqx.spec` to declare exact suffixes, dtypes
+and shapes. `register_auxiliary_group` checks an owner when present.
+`config.add_auxiliary_group` and `auxiliary_groups` require the owner to exist.
+
+Use `register_sidecar_binding` in `vllm_pqx.config` or the
+`vllm_pqx.sidecar_bindings` entry point group. One resolver must return a
+`SidecarBinding` with the owner and all physical keys. Call
+`config.mark_sidecar_bound` after loading the table.
+
+Use `exclude_leaves` with exact names and a reason. Declare packed raw keys
+with `register_stacked_raw` and buffers with `register_buffer_destinations`.
+Call `record_write` for each physical key loaded outside the plugin. Then call
+`config.verify_complete_consumption(model, require_writes=True)` to check
+destinations and require one write per included key. `require_writes=True`
+enforces per-rank completeness for single-stage (`PP=1`), `EP=1` runs where
+every included key is written on that rank.
