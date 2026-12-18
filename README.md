@@ -34,7 +34,7 @@ See [third-party notices](THIRD_PARTY_NOTICES.md).
 - The plugin delegates native FP8 and FP4 linears to vLLM. Rotated layers
   apply the transforms on the specified sides. Packed native projections
   and MXFP8 E5M2 have no delegate. Token embeddings support `mul1_ring`.
-  The reader validates n-gram sidecars. Serving requires a separate PLE binding.
+  The reader validates n-gram sidecars. Serving requires an explicit binding.
 - Expert gate and up rates must match. Mixed rates across experts require
   `per_expert_mixed_k` and a CUDA mixed-rate plan. Current builds target
   one GPU architecture each. Multi-architecture, ROCm and Metal builds
@@ -79,3 +79,8 @@ The loader can infer groups from packed module widths only if the split is uniqu
 Use `AuxiliaryGroupSpec` in `vllm_pqx.spec` to declare exact suffixes, dtypes
 and shapes. `register_auxiliary_group` checks an owner when present.
 `config.add_auxiliary_group` and `auxiliary_groups` require the owner to exist.
+
+Use `register_sidecar_binding` in `vllm_pqx.config` or the
+`vllm_pqx.sidecar_bindings` entry point group. One resolver must return a
+`SidecarBinding` with the owner and all physical keys. Call
+`config.mark_sidecar_bound` after loading the table.

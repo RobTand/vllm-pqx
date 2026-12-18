@@ -672,9 +672,13 @@ def test_aux(runtime, tmp_path, monkeypatch):
     assert method.partition_modes == desc.partition_modes and method.shard_id_map["extra"] == 3
 
 
-def test_unbound_sidecar(runtime, tmp_path):
+def external_table(tmp_path):
     ple(tmp_path)
-    with pytest.raises(NotImplementedError, match="sidecar"):
+
+
+def test_unbound_sidecar(runtime, tmp_path):
+    external_table(tmp_path)
+    with pytest.raises(NotImplementedError, match="^... sidecar requires an explicit embedding binding$"):
         configured(runtime, tmp_path)
 
 
@@ -1154,3 +1158,51 @@ def test_typed_auxiliary_group(runtime, tmp_path, monkeypatch):
     configured(runtime, write(tmp_path, data))
     with pytest.raises(ValueError, match="duplicate"):
         cfg.maybe_update_config(tmp_path)
+
+
+def test_external_table_binding(runtime, tmp_path, monkeypatch):
+    import torch
+    from importlib import metadata
+    from vllm_pqx.config import SidecarBinding, register_sidecar_binding
+
+    external_table(tmp_path)
+    ck = spec.load_and_validate_checkpoint(tmp_path)
+    owner = ck.sidecar_spec.prefix
+    keys = frozenset(ck.leaves[owner].stored_tensors)
+    binding = SidecarBinding(owner, keys)
+    cfg = runtime.config({})
+    for bad in (SidecarBinding("other", keys), SidecarBinding(owner, keys | {"extra"})):
+        cfg.set_sidecar_binding(bad)
+        with pytest.raises(ValueError):
+            cfg.maybe_update_config(tmp_path)
+
+    def resolve(path, header):
+        assert Path(path) == tmp_path and header == ck.sidecar_spec
+        return binding
+
+    register_sidecar_binding("table", resolve)
+    cfg = configured(runtime, tmp_path)
+    cfg.apply_vllm_mapper(runtime.mapper({owner + ".": "table."}))
+    assert cfg.checkpoint.leaves["table"].raw_name == owner
+    cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
+    cfg.verify_complete_consumption()
+    model = torch.nn.Module()
+    with pytest.raises(ValueError, match="was not bound"):
+        cfg.verify_complete_consumption(model)
+    for name, bad in ((owner, keys), ("table", keys | {"extra"}), ("table", keys - {min(keys)})):
+        with pytest.raises(ValueError):
+            cfg.mark_sidecar_bound(name, bad)
+    cfg.mark_sidecar_bound("table", keys)
+    cfg.verify_complete_consumption(model)
+    with pytest.raises(ValueError):
+        cfg.mark_sidecar_bound("table", keys)
+    cfg.maybe_update_config(tmp_path)
+    assert not cfg._sidecar_bound
+    entry = SimpleNamespace(name="other", load=lambda: resolve)
+    monkeypatch.setattr(metadata, "entry_points",
+                        lambda group: [entry] if group == "vllm_pqx.sidecar_bindings" else [])
+    with pytest.raises(ValueError, match="ambiguous"):
+        configured(runtime, tmp_path)
+    cfg.set_sidecar_binding(binding)
+    cfg.maybe_update_config(tmp_path)
+    cfg.mark_sidecar_bound(owner, keys)

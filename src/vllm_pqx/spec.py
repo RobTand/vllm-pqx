@@ -121,6 +121,7 @@ class CheckpointSpec:
     has_ngram_sidecar: bool
     raw_qcfg: dict
     tie_word_embeddings: bool = False
+    sidecar_spec: object | None = None
 
     def apply_rename_mapper(self, mapper):
         mapped = {}
@@ -588,4 +589,4 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
     tied = _tied(cfg, hf_config, leaves)
     _check_mx_scales(leaves, physical, locations)
     return CheckpointSpec(profile, q.get("format_version"), current, tokens, q.get("bits"), leaves,
-                          pads, frozenset(physical), sidecar_spec is not None, q, tied)
+                          pads, frozenset(physical), sidecar_spec is not None, q, tied, sidecar_spec)

@@ -1,6 +1,7 @@
 """Resolve individual checkpoint leaves before vLLM stacks their weights."""
 
 import os
+from dataclasses import dataclass, replace
 
 import torch
 from vllm.model_executor.layers import linear
@@ -13,8 +14,55 @@ from .linear import PqxLinearMethod
 from .spec import load_and_validate_checkpoint, register_auxiliary_group, validate_raw_quant_config
 from .spec_ext import (COMPAT_QUANT_METHOD, LEAF_TRELLIS_FORMATS, NATIVE_FORMATS,
                        PAD_TENSOR_PREFIXES, QUANT_METHOD, TORCH_TO_WIRE_DTYPE,
-                       extract_leaf_suffix, is_pad_key)
+                       extract_leaf_suffix, is_pad_key, require)
 from .stacked_linear import lookup_stacked_linear
+
+
+def _nonempty(value):
+    return isinstance(value, str) and value.strip()
+
+
+class SidecarBinding:
+    owner: str
+    tensor_keys: frozenset[str]
+    name: str = ""
+
+    def __post_init__(self):
+        require(_nonempty(self.owner) and isinstance(self.tensor_keys, (set, frozenset)) and self.tensor_keys
+                and all(map(_nonempty, self.tensor_keys)), "invalid sidecar owner or keys")
+        object.__setattr__(self, "tensor_keys", frozenset(self.tensor_keys))
+
+
+dataclass(SidecarBinding, frozen=True)
+_SIDECAR_BINDINGS = {}
+
+
+def register_sidecar_binding(name, resolver):
+    require(_nonempty(name) and name not in _SIDECAR_BINDINGS and callable(resolver),
+            f"invalid or duplicate sidecar binding {name}")
+    _SIDECAR_BINDINGS[name] = resolver
+
+
+def _resolve_sidecar(model_dir, ck, explicit):
+    from importlib.metadata import entry_points
+
+    if explicit is None:
+        entries = entry_points(group="vllm_pqx.sidecar_bindings")
+        candidates = [*_SIDECAR_BINDINGS.values(), *(entry.load() for entry in entries)]
+    else:
+        candidates = [explicit]
+    matches = []
+    for candidate in candidates:
+        binding = candidate(model_dir, ck.sidecar_spec) if callable(candidate) else candidate
+        if binding is not None:
+            matches.append(binding)
+    require(len(matches) <= 1, "ambiguous sidecar bindings")
+    if matches:
+        binding, = matches
+        owner = ck.sidecar_spec.prefix
+        require(isinstance(binding, SidecarBinding) and binding.owner == owner
+                and binding.tensor_keys == ck.leaves[owner].stored_tensors.keys(), f"{owner} sidecar binding mismatch")
+        return binding
 
 
 def _components(layer, prefix, mapping, leaves):
@@ -56,6 +104,9 @@ class PqxConfig(QuantizationConfig):
         super().__init__()
         self.raw_qcfg = raw_qcfg
         self._auxiliary_groups = {}
+        self._sidecar_override = None
+        self._sidecar_binding = None
+        self._sidecar_bound = False
         self.checkpoint = None
         self._ext_key_map = {}
         self._claimed_leaves = set()
@@ -98,13 +149,25 @@ class PqxConfig(QuantizationConfig):
     def add_auxiliary_group(self, spec):
         register_auxiliary_group(spec, registry=self._auxiliary_groups)
 
+    def set_sidecar_binding(self, binding):
+        self._sidecar_override = binding
+
+    def mark_sidecar_bound(self, owner, tensor_keys):
+        binding = self._sidecar_binding
+        require(binding is not None and not self._sidecar_bound and binding.owner == owner
+                and binding.tensor_keys == frozenset(tensor_keys), f"{owner} missing, invalid or duplicate sidecar binding")
+        self._sidecar_bound = True
+
     def maybe_update_config(self, model_name, hf_config=None, revision=None):
         self.checkpoint = None
         if not os.path.isdir(model_name):
             raise ValueError("PQX requires a local checkpoint directory for physical shard validation")
         ck = load_and_validate_checkpoint(model_name, hf_config=hf_config,
                                           auxiliary_groups=self._auxiliary_groups.values())
-        if ck.has_ngram_sidecar:
+        self._sidecar_bound = False
+        self._sidecar_binding = (_resolve_sidecar(model_name, ck, self._sidecar_override)
+                                 if ck.has_ngram_sidecar else None)
+        if ck.has_ngram_sidecar and self._sidecar_binding is None:
             raise NotImplementedError("PLE sidecar requires an explicit embedding binding")
         self.native = NativeDelegationRegistry(ck.must_understand)
         self._ext_key_map = {}
@@ -130,7 +193,10 @@ class PqxConfig(QuantizationConfig):
             mapper = hf_to_vllm_mapper
             if hasattr(mapper, "get_rename_mapper"):
                 mapper = mapper.get_rename_mapper()
+            leaves = self.checkpoint.leaves
             self.checkpoint.apply_rename_mapper(mapper)
+            if binding := self._sidecar_binding:
+                self._sidecar_binding = replace(binding, owner=leaves[binding.owner].name)
             self.native.apply_vllm_mapper(mapper)
 
     def get_checkpoint_weight_mapper(self):
@@ -161,6 +227,8 @@ class PqxConfig(QuantizationConfig):
 
     def verify_complete_consumption(self, model=None):
         if not self._checked or model is not None:
+            binding = self._sidecar_binding
+            require(model is None or binding is None or self._sidecar_bound, "registered sidecar binding was not bound")
             by_id, params, child_mappers = {}, set(), []
             if model is not None:
                 for pname, param in model.named_parameters(remove_duplicate=False):
@@ -190,6 +258,7 @@ class PqxConfig(QuantizationConfig):
                 return any(_mapped_key(name, key) not in params for key in leaf.stored_tensors)
 
             missing = [n for n, s in self.checkpoint.leaves.items() if n not in self._claimed_leaves
+                       and (binding is None or n != binding.owner)
                        and (s.quant_format in LEAF_TRELLIS_FORMATS or s.quant_format in NATIVE_FORMATS or
                             s.is_ring_embedding or
                             (model is not None and unbound(n, s)))]
