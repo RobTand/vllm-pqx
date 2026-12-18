@@ -283,7 +283,7 @@ Every compliant PQX reader **MUST** perform a `must_understand` preflight **befo
 | `extended_half_rates` | No | Yes, `ExtRatesPlan` for `4.5/5.5/6.5` on CUDA + ROCm wave32 | Rejected | In/out features `1..32768`; MMA is CUDA-only. Plugin integration is planned. |
 | `period16_mask` | No | No | Rejected | Planned for the 15 nonzero canonical masks, including `K=7.5`. |
 | `arbitrary_period16_mask` | No | No | Rejected | Reserved for future support. |
-| `custom_rotation` | Partial, native FP8/FP4 via wrapper, no `reconstruct_slice` for trellis | Yes, `reconstruct_slice` and `ExtRatesPlan` with `in_only` at `4.5/5.5/6.5` | Supported | Native wrapper and trellis via `reconstruct_slice`. |
+| `custom_rotation` | Partial, native FP8/FP4 via wrapper, no `reconstruct_slice` for trellis | Yes, `reconstruct_slice` and `ExtRatesPlan` with `in_only` at `4.5/5.5/6.5` | Supported | Native wrapper and trellis via `reconstruct_slice`. (`in_only` degraded `1/114` vs `in_out` in 4B testing and is discouraged for trellis leaves, see §6.1.) |
 | `bf16_scales` | Partial, plugin factors in-range scales, no `reconstruct_slice` | Yes, `reconstruct_slice` enables wide-range fallback | Supported | The plugin factors scales. Wide-range fallback requires `reconstruct_slice`. |
 | `native_fp8_fp4` | N/A (delegated) | N/A (delegated) | Supported | `fp8_e4m3`, `mxfp8_e4m3`, `mxfp4`, `nvfp4`. The plugin rejects `mxfp8_e5m2` and stacked or merged native projections. |
 | `rtq2` | No | No | Rejected | Reserved for Phase 3. |
@@ -482,7 +482,7 @@ Field values:
 - `block_size`: `128` (standard trellis; `256` for `mul1_ring` `embed` groups); `0` when `kind == "none"`; reserved: `64`, `256`, `512`. Must be `> 0` when `kind != "none"`.
 - `sides` (wire token / symbolic shorthand):
   - `"in_out"` (`R_IN_OUT`) — both input and output rotations active (default for `mul1`).
-  - `"in_only"` (`R_IN_ONLY`) — input rotation active only (`H_out = I`; `rtq1` mode eliminating output Hadamard during decode).
+  - `"in_only"` (`R_IN_ONLY`) — input rotation active only (`H_out = I`). This `rtq1` mode removes the output Hadamard transform during decode. Empirically, `in_only` degraded `1/114` against `in_out` in 4B testing and is discouraged for trellis leaves.
   - `"out_only"` (`R_OUT_ONLY`) — output rotation active only (`H_in = I`).
   - `"none"` (`R_NONE`) — no rotation (`H_in = H_out = I`; requires `kind == "none"`, `block_size == 0`).
 - `scale_dtype`: `"fp16"` | `"bf16"` (requires `"bf16_scales"`) | `"none"` (no `suh`/`svh` tensors; valid for unrotated native leaves, forbidden for trellis leaves that carry `suh`/`svh`). Note that an unrotated `rtq1` leaf keeping diagonal `F16` scales uses `{"kind": "none", "block_size": 0, "sides": "none", "scale_dtype": "fp16"}`.
@@ -543,8 +543,38 @@ Advisory per-leaf (or top-level default) object inside `quantization_config.json
   - `K_gate != K_up` within any gated expert requires `"split_gate_up_k"` (when each projection cohort is otherwise uniform across experts, `.trellis` remains valid because stock `exllamav3 1.7.4` enforces `K_gate == K_up` via `TORCH_CHECK`).
 - **Offload & parallelism safety:**
   - Expert-parallel (EP) placement **SHOULD** balance memory by exact summed tensor bytes per expert, not expert count.
-  - Tensor-parallel (TP) splits across trellis leaves **MUST** preserve 128-element block alignment (`offset % 128 == 0` and `width % 128 == 0`).
+  - Tensor-parallel (TP) splits across rotated trellis axes **MUST** preserve 128-element block alignment (`offset % 128 == 0` and `width % 128 == 0`).
   - Runtimes supporting CPU MoE offload **MUST** inspect **all** local experts before enabling offload and refuse mixed-`K` groups unless per-expert byte strides are supported.
+
+### 8.1 Tensor-Parallel Byte-Span Planning
+
+`vllm_pqx.tp_spans` uses no tensor runtime. `read_safetensors_header(path)` reads only
+the header and returns `(header, header_len)`. For a leaf in that shard,
+`plan_leaf_spans` returns `ByteSpan(tensor_key, offset_bytes, length_bytes)` records
+in file order. Each absolute offset is `8 + header_len + data_offsets[0] + rel_off`,
+where `rel_off` is the byte offset within the tensor. `assemble_span_bytes` reads
+these spans from a path or binary stream and joins the bytes for each key in order.
+
+Use `row` to split inputs and `col` to split outputs. Supply a rank and TP size,
+an offset and width, or a list of segments. The default `replicated` reads all
+tensors. A full logical slice includes the stored padding. For a trellis matrix
+in `[in_pad, out_pad]` order, one `row` slice needs one span. A strict `col`
+sub-slice needs `in_pad // 16` spans. A full-width slice needs one. Native
+weights use `[out_f, in_f]` order, so a `col` slice is contiguous. Only the
+scales and bias on the split axis are sliced. Global scales and markers stay whole.
+
+For a partial slice, both offset and width **MUST** be multiples of the largest
+applicable unit. Use 128 for a rotated axis or block-scaled `fp8_e4m3`, 16 for
+an unrotated trellis axis, 32 for `mxfp8` and `mxfp4` inputs, and 16 for
+`nvfp4` inputs. Other native axes use one element.
+
+For fused QKV or gate/up leaves, `partition_segments` takes the full checkpoint
+widths. KV replicas share a slice. `coalesce_segments` joins adjacent slices,
+including fully replicated K and V. Before loading a trellis layer, every rank
+checks the same `block_size=128` rule on the base and local width of each split
+segment. Only the final range may include tail padding. The loader removes that
+padding from the output. For mixed-rate experts, plan each projection with its
+own tile width.
 
 ---
 

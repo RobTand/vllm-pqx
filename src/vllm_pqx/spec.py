@@ -18,7 +18,7 @@ from .spec_ext import (
     SIDECAR_NGRAM, STRICT_DTYPES, TILE, TORCH_TO_WIRE_DTYPE, is_pad_key,
     native_rotation_tokens, read_header, read_metadata, require, rotation_tokens, split_tensor_key,
     valid_shape, validate_extended_tokens, validate_native_leaf, validate_pad_tensors,
-    validate_period16_mask, validate_trellis_ext_leaf,
+    validate_period16_mask, validate_trellis_ext_leaf, validate_trellis_layout,
 )
 
 SUPPORTED_TOKENS = frozenset({"pad_tensors", "per_expert_mixed_k", "native_fp8_fp4",
@@ -309,33 +309,15 @@ def _trellis(leaf, meta, parts):
         require((a in parts) != (b in parts), f"{name} needs exactly one of {a}, {b}")
         return a if a in parts else b
 
-    tr = leaf.trellis_suffix = one("trellis", "ext.trellis")
-    su = leaf.su_suffix = one("suh", "su")
-    sv = leaf.sv_suffix = one("svh", "sv")
-    require(not rtq1 or (su, sv) == ("suh", "svh"), f"{name} rtq1 requires suh and svh")
-    extra = parts.keys() - {tr, su, sv, "mul1", "bias"}
-    require(not extra, f"{name} unexpected suffix {extra}")
+    leaf.trellis_suffix = one("trellis", "ext.trellis")
+    leaf.su_suffix = one("suh", "su")
+    leaf.sv_suffix = one("svh", "sv")
     multiplier = meta.get("mul1_multiplier")
     require(leaf.has_mul1 and type(multiplier) is int and multiplier == MUL1_MULTIPLIER, f"{name}.mul1")
-    dtype, shape = parts[tr]
-    require(dtype == "I16" and len(shape) == 3, f"{name}.{tr} shape or dtype")
-    rows, cols, words = shape
-    leaf.in_pad, leaf.out_pad = rows * TILE, cols * TILE
     logical = meta.get("logical_shape")
-    pads = (leaf.in_pad, leaf.out_pad)
-    require(all(p and p % PAD_TO == 0 for p in pads), f"{name}.{tr} alignment")
+    (leaf.in_pad, leaf.out_pad), words = validate_trellis_layout(leaf, parts, logical)
     if logical is not None:
-        require(valid_shape(logical) and len(logical) == 2 and
-                all(p - PAD_TO < n <= p for n, p in zip(logical, pads)), f"{name} logical_shape")
         leaf.logical_shape = tuple(logical)
-    scale_dtype = "BF16" if leaf.rotation["scale_dtype"] == "bf16" else "F16"
-    for suffix, length in zip((su, sv), pads):
-        expected = (scale_dtype, [length]) if suffix.endswith("h") else ("I16", [length // TILE])
-        require(parts[suffix] == expected, f"{name}.{suffix} shape or dtype")
-    if leaf.has_bias:
-        d, s = parts["bias"]
-        require(d in (("F16", "BF16") if rtq1 else ("F16",)) and
-                s in ([leaf.out_pad], [(logical or pads)[1]]), f"{name}.bias")
     k = leaf.bits_per_weight
     require(type(k) in (int, float) and 1 <= k <= 8, f"{name} bits_per_weight")
     width = meta.get("tile_words", words)

@@ -42,14 +42,14 @@ def test_imports():
 
 def test_cold_import():
     blocked = FORBIDDEN | {"torch", "vllm", "pqx_ext", "pqx_moe_ext", "exllamav3_ext", "optionb_moe_ext",
-                           "jsonschema", "zstandard"}
+                           "jsonschema", "zstandard", "numpy", "safetensors"}
     code = f"""
 import sys
 class Block:
     def find_spec(self, name, *args):
         assert name.split('.')[0] not in {blocked!r}, name
 sys.meta_path.insert(0, Block())
-from vllm_pqx import stacked_linear, _runtime, spec_ext, spec, hints, delegate, ring
+from vllm_pqx import stacked_linear, _runtime, spec_ext, tp_spans, spec, hints, delegate, ring
 assert not {blocked!r}.intersection(sys.modules)
 """
     subprocess.run([sys.executable, "-B", "-S", "-c", code], check=True,

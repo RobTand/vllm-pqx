@@ -150,31 +150,38 @@ def valid_shape(shape):
     return isinstance(shape, list) and all(type(s) is int and s >= 0 for s in shape)
 
 
-def read_header(file):
-    """Return descriptors in physical order without reading any tensor data."""
-    size = os.fstat(file.fileno()).st_size
+def _read_header(file, size):
     prefix = file.read(8)
     require(len(prefix) == 8, "short safetensors header")
     length, = struct.unpack("<Q", prefix)
     require(0 < length <= min(MAX_SAFETENSORS_HEADER_BYTES, size - 8), "invalid header length")
-    header = _json(file.read(length).decode("utf-8"))
+    return _json(file.read(length).decode("utf-8")), length
+
+
+def _tensor_bounds(key, desc):
+    require(isinstance(desc, dict), f"missing or invalid tensor {key}")
+    bounds = desc.get("data_offsets")
+    require(valid_shape(bounds) and len(bounds) == 2, f"{key} offsets")
+    dtype, shape = desc.get("dtype"), desc.get("shape")
+    require(valid_shape(shape) and isinstance(dtype, str) and dtype in WIRE_WIDTH,
+            f"{key} shape or dtype")
+    require(bounds[1] - bounds[0] == math.prod(shape) * WIRE_WIDTH[dtype],
+            f"{key} non-contiguous offsets or byte width")
+    return bounds
+
+
+def read_header(file):
+    """Return descriptors in physical order without reading any tensor data."""
+    size = os.fstat(file.fileno()).st_size
+    header, length = _read_header(file, size)
     metadata = header.pop("__metadata__", {})
     require(isinstance(metadata, dict) and all(isinstance(v, str) for v in metadata.values()), "invalid metadata")
-    spans = []
-    for key, desc in header.items():
-        require(isinstance(desc, dict), key)
-        bounds = desc.get("data_offsets")
-        require(valid_shape(bounds) and len(bounds) == 2, f"{key} offsets")
-        spans.append((*bounds, key))
+    spans = [(*_tensor_bounds(key, desc), key) for key, desc in header.items()]
     tensors, cursor = {}, 0
     for start, end, key in sorted(spans):
         desc = header[key]
-        dtype, shape = desc.get("dtype"), desc.get("shape")
-        require(valid_shape(shape) and isinstance(dtype, str) and dtype in WIRE_WIDTH,
-                f"{key} shape or dtype")
-        require(cursor == start and end - start == math.prod(shape) * WIRE_WIDTH[dtype],
-                f"{key} non-contiguous offsets or byte width")
-        tensors[key] = dict(dtype=dtype, shape=shape, n_bytes=end - start)
+        require(cursor == start, f"{key} non-contiguous offsets or byte width")
+        tensors[key] = dict(dtype=desc["dtype"], shape=desc["shape"], n_bytes=end - start)
         cursor = end
     require(cursor == size - 8 - length, "truncated shard or trailing bytes")
     return metadata, tensors, 8 + length
@@ -275,6 +282,35 @@ def validate_pad_tensors(ordered_keys, has_index, compat_profile, must_understan
             require(not pad_after_shard, f"pad between PLE shards at {key}")
             seen_shard = True
     return frozenset(pads)
+
+
+def validate_trellis_layout(leaf, parts, logical):
+    name, tr = leaf.name, leaf.trellis_suffix
+    su, sv = leaf.su_suffix, leaf.sv_suffix
+    rtq1 = leaf.quant_format == QUANT_FORMAT_RTQ1
+    require(tr in ("trellis", "ext.trellis") and su in ("suh", "su") and sv in ("svh", "sv"),
+            f"{name} invalid trellis suffixes")
+    require(not rtq1 or (su, sv) == ("suh", "svh"), f"{name} rtq1 requires suh and svh")
+    expected = {tr, su, sv, "mul1"} | ({"bias"} if leaf.has_bias else set())
+    require(parts.keys() == expected, f"{name} unexpected suffix {parts.keys() ^ expected}")
+    require(parts["mul1"] == ("I32", []), f"{name}.mul1 shape or dtype")
+    dtype, shape = parts[tr]
+    require(dtype == "I16" and len(shape) == 3 and all(shape), f"{name}.{tr} shape or dtype")
+    rows, cols, words = shape
+    pads = rows * TILE, cols * TILE
+    require(all(p % PAD_TO == 0 for p in pads), f"{name}.{tr} alignment")
+    if logical is not None:
+        require(valid_shape(logical) and len(logical) == 2 and
+                all(p - PAD_TO < n <= p for n, p in zip(logical, pads)), f"{name} logical_shape")
+    scale_dtype = "BF16" if leaf.rotation.get("scale_dtype") == "bf16" else "F16"
+    for suffix, length in zip((su, sv), pads):
+        expected = (scale_dtype, [length]) if suffix.endswith("h") else ("I16", [length // TILE])
+        require(parts[suffix] == expected, f"{name}.{suffix} shape or dtype")
+    if leaf.has_bias:
+        d, s = parts["bias"]
+        require(d in (("F16", "BF16") if rtq1 else ("F16",)) and
+                s in ([pads[1]], [(logical or pads)[1]]), f"{name}.bias")
+    return pads, words
 
 
 def validate_native_layout(fmt, strategy, group, block, scale, has_input):
