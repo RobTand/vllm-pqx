@@ -10,7 +10,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -60,6 +60,113 @@ jobs:
           fi
           python -m pip install --no-deps "${wheels[0]}"
 
+      - name: Audit tracked files and the wheel
+        env:
+          WHEELHOUSE: ${{ runner.temp }}/wheelhouse
+        run: |
+          python -I - <<'PY'
+          import ipaddress
+          import os
+          import re
+          import subprocess
+          import sys
+          import zipfile
+          from email import policy
+          from email.parser import BytesParser
+          from pathlib import Path
+
+          # Patterns are split so that this file does not match its own audit.
+          CHECKS = {
+              "host path": re.compile("|".join("/" + part + "/" for part in ("home", "mnt", "tmp", "root", "var")), re.I),
+              "email address": re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+              "restrictive license": re.compile("|".join((
+                  r"\b(?:a|l)?g" + r"pl(?:v?\d[\d.]*)?\b", "general public " + "licen[cs]e", r"\bcopy" + r"left\b")), re.I),
+              "secret": re.compile("|".join((
+                  r"(?<![A-Za-z0-9])g" + r"h[pousr]_[A-Za-z0-9]{20,}",
+                  r"(?<![A-Za-z0-9])github_" + r"pat_[A-Za-z0-9_]{22,}",
+                  r"(?<![A-Za-z0-9])AK" + r"IA[0-9A-Z]{16}(?![A-Za-z0-9])",
+                  "-----BEGIN " + "(?:RSA |EC |OPENSSH )?PRIVATE KEY-----"))),
+          }
+          IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+          MIT_CLAUSES = (
+              "Permission is hereby granted, free of charge",
+              "The above copyright notice and this permission notice shall be included",
+              'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND',
+          )
+          findings = set()
+
+
+          def private(candidate):
+              try:
+                  return ipaddress.ip_address(candidate).is_private
+              except ValueError:
+                  return False
+
+
+          def redact(label):
+              for pattern in CHECKS.values():
+                  label = pattern.sub("[redacted]", label)
+              return IPV4.sub(lambda m: "[redacted]" if private(m.group(0)) else m.group(0), label)
+
+
+          def scan(where, data):
+              safe_where = redact(where)
+              text = where + "\n" + data.decode("utf-8", "replace")
+              findings.update((check, safe_where) for check, pattern in CHECKS.items() if pattern.search(text))
+              if any(private(candidate) for candidate in IPV4.findall(text)):
+                  findings.add(("private IPv4 address", safe_where))
+
+
+          listing = subprocess.run(["git", "ls-files", "-z"], check=True, capture_output=True).stdout
+          tracked = [os.fsdecode(name) for name in listing.split(b"\0") if name]
+          for name in tracked:
+              scan(name, Path(name).read_bytes())
+
+          notice_specs = (
+              ("LICENSE", ("MIT License", "Copyright (c) 2026 vllm-pqx contributors", "Copyright (c) 2025 Turboderp"), 1),
+              ("THIRD_PARTY_NOTICES.md", ("Copyright (c) 2025 Turboderp", "Copyright (c) 2024 Adel Johar"), 2),
+          )
+          for name, markers, min_mit in notice_specs:
+              if name not in tracked:
+                  findings.add(("license text", name))
+                  continue
+              body = Path(name).read_text(encoding="utf-8")
+              if any(marker not in body for marker in markers) or any(body.count(clause) < min_mit for clause in MIT_CLAUSES):
+                  findings.add(("license text", name))
+
+          wheels = sorted(Path(os.environ["WHEELHOUSE"]).glob("*.whl"))
+          assert len(wheels) == 1, [wheel.name for wheel in wheels]
+          with zipfile.ZipFile(wheels[0]) as wheel:
+              members = wheel.namelist()
+              for name in members:
+                  scan(name, wheel.read(name))
+                  stray = {"tests", "docs", "__pycache__"} & set(name.split("/")[:-1])
+                  if stray or re.search(r"\.(?:py[co]|so|sh)$", name) or name.rsplit("/", 1)[-1] == "SHA256SUMS":
+                      findings.add(("stray wheel member", redact(name)))
+              infos = sorted({name.split("/")[0] for name in members if name.split("/")[0].endswith(".dist-info")})
+              assert len(infos) == 1 and infos[0].startswith("vllm_pqx-"), infos
+              info = infos[0]
+
+              def member(path):
+                  return wheel.read(f"{info}/{path}") if f"{info}/{path}" in members else b""
+
+              headers = BytesParser(policy=policy.compat32).parsebytes(member("METADATA"), headersonly=True)
+              lic_expr = [v.strip() for v in (headers.get_all("License-Expression") or [])]
+              lic_legacy = [v.strip() for v in (headers.get_all("License") or [])]
+              if lic_expr != ["MIT"] and (lic_expr or lic_legacy != ["MIT"]):
+                  findings.add(("license metadata", f"{info}/METADATA"))
+              if b"pqx = vllm_pqx:register" not in member("entry_points.txt").splitlines():
+                  findings.add(("entry point", f"{info}/entry_points.txt"))
+              for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+                  if member(f"licenses/{name}") != Path(name).read_bytes():
+                      findings.add(("license file", f"{info}/licenses/{name}"))
+
+          for check, where in sorted(findings):
+              print(f"::error title=audit::{check}: {where}")
+          print(f"audited {len(tracked)} tracked files and {len(members)} wheel members: {len(findings)} findings")
+          sys.exit(bool(findings))
+          PY
+
       - name: Check the installed plugin and schema
         run: |
           python -I - <<'PY'
@@ -78,85 +185,6 @@ jobs:
 
           Draft202012Validator.check_schema(json.loads(Path("docs/pqx_config.schema.json").read_bytes()))
           print("installed plugin entry point and schema: ok")
-          PY
-
-      - name: Audit tracked files and the wheel
-        env:
-          WHEELHOUSE: ${{ runner.temp }}/wheelhouse
-        run: |
-          python -I - <<'PY'
-          import ipaddress
-          import os
-          import re
-          import subprocess
-          import sys
-          import zipfile
-          from pathlib import Path
-
-          # Patterns are split so that this file does not match its own audit.
-          CHECKS = {
-              "host path": re.compile("|".join("/" + part + "/" for part in ("home", "mnt", "tmp", "root", "var")), re.I),
-              "email address": re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
-              "restrictive license": re.compile("|".join((
-                  r"\b(?:a|l)?g" + r"pl(?:v?\d[\d.]*)?\b", "general public " + "licen[cs]e", r"\bcopy" + r"left\b")), re.I),
-              "secret": re.compile("|".join((
-                  r"\bg" + r"h[pousr]_[A-Za-z0-9]{20,}", r"\bgithub_" + r"pat_[A-Za-z0-9_]{22,}",
-                  r"\bAK" + r"IA[0-9A-Z]{16}\b", "-----BEGIN " + "(?:RSA |EC |OPENSSH )?PRIVATE KEY-----"))),
-          }
-          IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-          findings = set()
-
-
-          def private(candidate):
-              try:
-                  return ipaddress.ip_address(candidate).is_private
-              except ValueError:
-                  return False
-
-
-          def scan(where, data):
-              text = where + "\n" + data.decode("utf-8", "replace")
-              findings.update((check, where) for check, pattern in CHECKS.items() if pattern.search(text))
-              if any(private(candidate) for candidate in IPV4.findall(text)):
-                  findings.add(("private IPv4 address", where))
-
-
-          listing = subprocess.run(["git", "ls-files", "-z"], check=True, capture_output=True).stdout
-          tracked = [os.fsdecode(name) for name in listing.split(b"\0") if name]
-          for name in tracked:
-              scan(name, Path(name).read_bytes())
-          for name, marker in (("LICENSE", "MIT License"), ("THIRD_PARTY_NOTICES.md", "Turboderp")):
-              if name not in tracked or marker not in Path(name).read_text(encoding="utf-8"):
-                  findings.add(("license text", name))
-
-          wheels = sorted(Path(os.environ["WHEELHOUSE"]).glob("*.whl"))
-          assert len(wheels) == 1, [wheel.name for wheel in wheels]
-          with zipfile.ZipFile(wheels[0]) as wheel:
-              members = wheel.namelist()
-              for name in members:
-                  scan(name, wheel.read(name))
-                  stray = {"tests", "docs", "__pycache__"} & set(name.split("/")[:-1])
-                  if stray or re.search(r"\.(?:py[co]|so|sh)$", name) or name.rsplit("/", 1)[-1] == "SHA256SUMS":
-                      findings.add(("stray wheel member", name))
-              infos = sorted({name.split("/")[0] for name in members if name.split("/")[0].endswith(".dist-info")})
-              assert len(infos) == 1 and infos[0].startswith("vllm_pqx-"), infos
-              info = infos[0]
-
-              def member(path):
-                  return wheel.read(f"{info}/{path}") if f"{info}/{path}" in members else b""
-
-              if not re.search(rb"^License(?:-Expression)?: MIT\r?$", member("METADATA"), re.M):
-                  findings.add(("license metadata", f"{info}/METADATA"))
-              if b"pqx = vllm_pqx:register" not in member("entry_points.txt").splitlines():
-                  findings.add(("entry point", f"{info}/entry_points.txt"))
-              for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
-                  if member(f"licenses/{name}") != Path(name).read_bytes():
-                      findings.add(("license file", f"{info}/licenses/{name}"))
-
-          for check, where in sorted(findings):
-              print(f"::error title=audit::{check}: {where}")
-          print(f"audited {len(tracked)} tracked files and {len(members)} wheel members: {len(findings)} findings")
-          sys.exit(bool(findings))
           PY
 
       # VLLM_PQX_VALIDATE_CKPT and VLLM_PQX_VALIDATE_HEADER are unset here, so the two
