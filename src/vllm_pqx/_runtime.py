@@ -4,6 +4,7 @@ import os
 import warnings
 
 _WARNED = set()
+MOE_BACKENDS = ("stock_coop", "rdna_moe", "optionb")
 
 
 def reset_warnings():
@@ -67,3 +68,30 @@ def get_mixed_moe_ext():
                 _deprecated("optionb_moe_ext", "pqx_ext")
                 return optionb_moe_ext
     raise ImportError("Install a mixed-rate MoE extension (pqx_ext, pqx_moe_ext or legacy optionb_moe_ext)")
+
+
+def recommend_moe_backend(is_mixed_k: bool, *, ext=None) -> str:
+    if type(is_mixed_k) is not bool:
+        raise TypeError("is_mixed_k must be a bool")
+    override = os.getenv("PQX_MOE_BACKEND", "auto")
+    if override not in ("auto", *MOE_BACKENDS):
+        raise ValueError(f"Invalid PQX_MOE_BACKEND={override}")
+    has_rdna = callable(getattr(ext, "rdna_moe", None))
+    if override != "auto":
+        if is_mixed_k and override in ("stock_coop", "rdna_moe"):
+            raise ValueError(f"PQX_MOE_BACKEND={override} does not support mixed-rate MoE")
+        if not is_mixed_k and override == "optionb":
+            raise NotImplementedError("PQX_MOE_BACKEND=optionb is only supported for mixed-rate MoE")
+        if override == "rdna_moe" and not has_rdna:
+            raise NotImplementedError("PQX_MOE_BACKEND=rdna_moe requires an extension exporting callable rdna_moe")
+        return override
+
+    recommend = getattr(ext, "recommend_moe_backend", None)
+    rec = recommend(is_mixed_k) if callable(recommend) else ("optionb" if is_mixed_k else "stock_coop")
+    if rec not in MOE_BACKENDS:
+        raise ValueError(f"Unknown MoE backend recommendation {rec!r}")
+    if is_mixed_k:
+        if rec != "optionb":
+            raise ValueError(f"{rec} does not support mixed-rate MoE")
+        return rec
+    return "rdna_moe" if rec == "rdna_moe" and has_rdna else "stock_coop"

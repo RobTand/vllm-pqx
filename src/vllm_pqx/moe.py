@@ -6,7 +6,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import FusedMoEM
 from vllm.model_executor.utils import set_weight_attrs
 
 from . import ops
-from ._runtime import env_with_fallback
+from ._runtime import env_with_fallback, recommend_moe_backend
 from .spec_ext import DEFAULT_TRELLIS_ROTATION, PAD_TO, QUANT_FORMAT_EXL3, QUANT_FORMAT_MUL1
 from .tp_spans import require_tp
 
@@ -190,6 +190,13 @@ class PqxMoEMethod(FusedMoEMethodBase):
             raise ValueError(f"{self.prefix} missing {len(missing)} expert shards including {min(missing)}")
         if self.config:
             self.config.verify_complete_consumption()
+        try:
+            ext = self.mixed_moe_ext if self.is_mixed else ops.get_ext()
+        except ImportError:
+            ext = None
+        self.moe_backend = recommend_moe_backend(self.is_mixed, ext=ext)
+        if self.moe_backend == "rdna_moe":
+            raise NotImplementedError("rdna_moe kernel dispatch is not yet implemented; set PQX_MOE_BACKEND=stock_coop")
         if self.is_mixed:
             _outside_capture()
         device = layer.w2_trellis.device

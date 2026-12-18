@@ -3,12 +3,14 @@ import os
 import struct
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 from torch import nn
 
 from vllm_pqx import spec
+from vllm_pqx._runtime import recommend_moe_backend
 
 from _checkpoint import configured, dense, write
 
@@ -277,14 +279,71 @@ def kernels(monkeypatch):
     return calls
 
 
+def test_backend_recommendations():
+    assert recommend_moe_backend(False) == "stock_coop"
+    assert recommend_moe_backend(True) == "optionb"
+    ext = SimpleNamespace(recommend_moe_backend=lambda mixed: "optionb" if mixed else "rdna_moe")
+    assert recommend_moe_backend(False, ext=ext) == "stock_coop"
+    ext.rdna_moe = object
+    assert recommend_moe_backend(False, ext=ext) == "rdna_moe"
+    assert recommend_moe_backend(True, ext=ext) == "optionb"
+    ext.recommend_moe_backend = lambda mixed: "optionb"
+    assert recommend_moe_backend(False, ext=ext) == "stock_coop"
+    for rec in ("stock_coop", "rdna_moe", "unknown"):
+        ext.recommend_moe_backend = lambda mixed: rec
+        with pytest.raises(ValueError, match=rec):
+            recommend_moe_backend(True, ext=ext)
+    with pytest.raises(ValueError, match="unknown"):
+        recommend_moe_backend(False, ext=ext)
+    with pytest.raises(TypeError, match="is_mixed_k"):
+        recommend_moe_backend(1, ext=ext)
+
+
+@pytest.mark.parametrize("backend,mixed", [("stock_coop", False), ("rdna_moe", False), ("optionb", True)])
+def test_backend_override(monkeypatch, backend, mixed):
+    monkeypatch.setenv("PQX_MOE_BACKEND", backend)
+    ext = SimpleNamespace(rdna_moe=object, recommend_moe_backend=lambda mixed: pytest.fail("override ignored"))
+    assert recommend_moe_backend(mixed, ext=ext) == backend
+    with pytest.raises(NotImplementedError if mixed else ValueError, match=backend):
+        recommend_moe_backend(not mixed, ext=ext)
+
+
+def test_backend_refusals(runtime, kernels, monkeypatch):
+    monkeypatch.setenv("PQX_MOE_BACKEND", "bad")
+    with pytest.raises(ValueError, match="PQX_MOE_BACKEND"):
+        recommend_moe_backend(False)
+    monkeypatch.setenv("PQX_MOE_BACKEND", "rdna_moe")
+    with pytest.raises(NotImplementedError, match="callable rdna_moe"):
+        recommend_moe_backend(False, ext=SimpleNamespace(rdna_moe=True))
+    sys.modules["pqx_ext"].rdna_moe = object
+    layer = runtime.experts()
+    with pytest.raises(NotImplementedError, match="set PQX_MOE_BACKEND=stock_coop"):
+        load(layer, make_method(layer))
+    assert not layer._pqx_ready and not kernels.coop
+
+
+@pytest.mark.parametrize("fmt", ["rtq1", "mul1"])
+def test_extended_expert_rate(runtime, fmt):
+    layer = runtime.experts()
+    method = make_method(layer, [(4.5, 3)] * 2)
+    for leaf in method.leaves.values():
+        if leaf.bits_per_weight == 4.5:
+            leaf.quant_format, leaf.trellis_suffix = fmt, "ext.trellis"
+    with pytest.raises(ValueError, match="gate_proj"):
+        create(layer, method)
+
+
 @pytest.mark.parametrize("names", [DEFAULT, LFM])
 @pytest.mark.parametrize("pair", [(3, 3), (2.5, 4)])
 def test_uniform(runtime, kernels, names, pair, monkeypatch):
     monkeypatch.setitem(sys.modules, "optionb_moe_ext", None)
+    recommend = sys.modules["pqx_ext"].recommend_moe_backend = Mock(return_value="rdna_moe")
     layer = runtime.experts()
     rates = [pair] * 2
     method = make_method(layer, rates, names)
     load(layer, method, rates)
+    recommend.assert_called_once_with(False)
+    assert method.moe_backend == "stock_coop"
     assert not method.is_mixed and method.bsz_max == 32
     assert all(not p.numel() and not p.requires_grad for p in layer.parameters())
     assert all(not key.startswith("_pqx") for key in layer.state_dict())
@@ -329,7 +388,10 @@ def test_mixed(runtime, kernels, tmp_path, monkeypatch):
             cfg.get_quant_method(layer, PREFIX)
         assert not cfg._claimed_leaves and not cfg._claimed_modules
     method = cfg.get_quant_method(layer, PREFIX)
+    recommend = method.mixed_moe_ext.recommend_moe_backend = Mock(return_value="optionb")
     load(layer, method, MIXED)
+    recommend.assert_called_once_with(True)
+    assert method.moe_backend == "optionb"
     assert method.is_mixed and method.decode_max_b == 8
     plan, = kernels.plans
     assert (plan["Hi"], plan["H"], plan["I"], plan["Ho"], plan["H_out"]) == (128,) * 5
