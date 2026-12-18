@@ -265,7 +265,7 @@ def _merge_leaf(defaults, override):
     return merged
 
 
-def _storage(q, grouped):
+def _storage(q, grouped, shards):
     if "leaf_defaults" in q:
         overrides = _object(q.get("leaf_overrides", {}), "leaf_overrides")
         for name, override in overrides.items():
@@ -279,13 +279,21 @@ def _storage(q, grouped):
                 if key.endswith(".trellis") and len(t["shape"]) == 3:
                     entry.update(quant_format=QUANT_FORMAT_EXL3, bits_per_weight=t["shape"][2] / TILE,
                                  mul1_multiplier=MUL1_MULTIPLIER)
-    storage = _object(q["tensor_storage"], "tensor_storage")
+    storage = dict(_object(q["tensor_storage"], "tensor_storage"))
     require(storage, "invalid tensor_storage")
     if "format_version" not in q:
         # Stock 1.7.4 omits these parent-owned tensors from tensor_storage.
+        def is_parent(key, tensor):
+            return (key in shards and key.endswith(("conv.conv.weight", ".expert_bias"))
+                    and tensor["dtype"] in FLOAT_DTYPES and bool(tensor["shape"]))
+
+        for name in storage.keys() & grouped.keys():
+            stored = _object(storage[name], name).get("stored_tensors")
+            if isinstance(stored, dict):
+                require(not any(is_parent(k, grouped[name][k]) for k in grouped[name].keys() - stored.keys()),
+                        f"{name} legacy leaf collision")
         for name in grouped.keys() - storage.keys():
-            if all(k.endswith(("conv.conv.weight", ".expert_bias")) and t["dtype"] in FLOAT_DTYPES
-                   and t["shape"] for k, t in grouped[name].items()):
+            if all(is_parent(k, t) for k, t in grouped[name].items()):
                 storage[name] = {"stored_tensors": grouped[name]}
     return storage
 
@@ -498,7 +506,7 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
         name, _ = split_tensor_key(key)
         grouped.setdefault(name, {})[key] = tensor
     require(grouped, "no non-pad physical leaves")
-    storage = _storage(q, grouped)
+    storage = _storage(q, grouped, shards)
     if storage.keys() != grouped.keys():
         raise ValueError(f"tensor_storage mismatch {storage.keys() ^ grouped.keys()}")
     required = {"pad_tensors"} if pads else set()

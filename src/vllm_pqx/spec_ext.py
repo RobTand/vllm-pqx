@@ -108,9 +108,10 @@ def read_metadata(path):
     message = f"{path.name} exceeds metadata limit of {limit} bytes"
     with path.open("rb") as raw:
         if path.suffix == ".json":
-            size = os.fstat(raw.fileno()).st_size
-            require(size <= limit, message)
-            return _json(raw.read(size))
+            require(os.fstat(raw.fileno()).st_size <= limit, message)
+            data = raw.read(limit + 1)
+            require(len(data) <= limit, message)
+            return _json(data)
         errors = (OSError, EOFError)
         if path.suffix == ".gz":
             import gzip
@@ -118,7 +119,7 @@ def read_metadata(path):
 
             reader = gzip.open
             errors += (zlib.error,)
-        else:
+        elif path.suffix == ".zst":
             try:
                 from compression import zstd
                 reader = zstd.open
@@ -129,6 +130,8 @@ def read_metadata(path):
                     raise ImportError("Zstandard requires Python 3.14+ (compression.zstd) or pip install zstandard") from exc
                 reader = zstd.ZstdDecompressor().stream_reader
             errors += (getattr(zstd, "ZstdError", OSError),)
+        else:
+            raise ValueError(f"unsupported metadata file {path.name}")
         buf = bytearray()
         try:
             with reader(raw) as stream:
