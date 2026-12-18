@@ -22,7 +22,7 @@ from .spec_ext import (
 )
 
 SUPPORTED_TOKENS = frozenset({"pad_tensors", "per_expert_mixed_k", "native_fp8_fp4",
-                              "custom_rotation", "bf16_scales", "rtq1"})
+                              "custom_rotation", "bf16_scales", "rtq1", "extended_half_rates"})
 SIDECAR_ONLY_KEYS = frozenset({"tensor_storage", "leaf_defaults", "leaf_overrides"})
 SIDECAR_CONFIG_NAMES = ("quantization_config.json", "quantization_config.json.zst", "quantization_config.json.gz")
 

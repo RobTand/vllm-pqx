@@ -190,7 +190,7 @@ def plan_leaf_spans(leaf, header, header_len, *, axis="replicated", offset=None,
         tail = not native and off + length == dim
         require(off % align == 0 and (length % align == 0 or tail),
                 f"{prefix} needs align={align} axis={axis} offset={off} width={length} dim={dim}")
-        padded_slices.append((off, pad_128(dim) - off if tail and length % align else length))
+        padded_slices.append((off, pad_128(dim) - off if tail else length))
     padded_slices = tuple(padded_slices)
 
     spans, cursor = [], 0
