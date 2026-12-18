@@ -285,7 +285,7 @@ def test_backend_recommendations():
     ext = SimpleNamespace(recommend_moe_backend=lambda mixed: "optionb" if mixed else "rdna_moe")
     assert recommend_moe_backend(False, ext=ext) == "stock_coop"
     ext.rdna_moe = object
-    assert recommend_moe_backend(False, ext=ext) == "rdna_moe"
+    assert recommend_moe_backend(False, ext=ext) == "stock_coop"
     assert recommend_moe_backend(True, ext=ext) == "optionb"
     ext.recommend_moe_backend = lambda mixed: "optionb"
     assert recommend_moe_backend(False, ext=ext) == "stock_coop"
@@ -316,10 +316,16 @@ def test_backend_refusals(runtime, kernels, monkeypatch):
     with pytest.raises(NotImplementedError, match="callable rdna_moe"):
         recommend_moe_backend(False, ext=SimpleNamespace(rdna_moe=True))
     sys.modules["pqx_ext"].rdna_moe = object
+    sys.modules["pqx_ext"].recommend_moe_backend = lambda mixed: "optionb" if mixed else "rdna_moe"
     layer = runtime.experts()
     with pytest.raises(NotImplementedError, match="set PQX_MOE_BACKEND=stock_coop"):
         load(layer, make_method(layer))
     assert not layer._pqx_ready and not kernels.coop
+    monkeypatch.delenv("PQX_MOE_BACKEND")
+    auto_layer = runtime.experts()
+    auto_method = make_method(auto_layer)
+    load(auto_layer, auto_method)
+    assert auto_layer._pqx_ready and auto_method.moe_backend == "stock_coop"
 
 
 @pytest.mark.parametrize("fmt", ["rtq1", "mul1"])

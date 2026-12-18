@@ -49,13 +49,14 @@ def get_ext():
 
 def get_ext_rates_ext():
     _seed_int8_gemv_env()
+    cause = None
     try:
         import pqx_ext
         if hasattr(pqx_ext, "ExtRatesPlan"):
             return pqx_ext
-    except ImportError:
-        pass
-    raise ImportError("Install pqx_ext >= 0.2.0 for extended half-rate (4.5/5.5/6.5) ExtRatesPlan support")
+    except ImportError as error:
+        cause = error
+    raise ImportError("Install pqx_ext >= 0.2.0 for extended half-rate (4.5/5.5/6.5) ExtRatesPlan support") from cause
 
 
 def get_mixed_moe_ext():
@@ -87,13 +88,12 @@ def recommend_moe_backend(is_mixed_k: bool, *, ext=None) -> str:
     override = os.getenv("PQX_MOE_BACKEND", "auto")
     if override not in ("auto", *MOE_BACKENDS):
         raise ValueError(f"Invalid PQX_MOE_BACKEND={override}")
-    has_rdna = callable(getattr(ext, "rdna_moe", None))
     if override != "auto":
         if is_mixed_k and override in ("stock_coop", "rdna_moe"):
             raise ValueError(f"PQX_MOE_BACKEND={override} does not support mixed-rate MoE")
         if not is_mixed_k and override == "optionb":
             raise NotImplementedError("PQX_MOE_BACKEND=optionb is only supported for mixed-rate MoE")
-        if override == "rdna_moe" and not has_rdna:
+        if override == "rdna_moe" and not callable(getattr(ext, "rdna_moe", None)):
             raise NotImplementedError("PQX_MOE_BACKEND=rdna_moe requires an extension exporting callable rdna_moe")
         return override
 
@@ -105,4 +105,4 @@ def recommend_moe_backend(is_mixed_k: bool, *, ext=None) -> str:
         if rec != "optionb":
             raise ValueError(f"{rec} does not support mixed-rate MoE")
         return rec
-    return "rdna_moe" if rec == "rdna_moe" and has_rdna else "stock_coop"
+    return "stock_coop"

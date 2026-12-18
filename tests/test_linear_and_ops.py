@@ -1,3 +1,4 @@
+import gc
 import math
 import os
 import sys
@@ -555,7 +556,7 @@ def test_op_registration(runtime):
     ops.register_custom_ops()
     ops.register_custom_ops()
     assert set(runtime.custom) == {"pqx_gemm_fwd", "pqx_fp16_prefill", "pqx_int8_prefill",
-                                   "pqx_ring_embedding", "pqx_reconstruct_fwd"}
+                                   "pqx_ring_embedding", "pqx_reconstruct_fwd", "pqx_ext_rates_fwd"}
     args = tuple(t.to("meta") for t in inputs(2))
     for name, (_, fake) in runtime.custom.items():
         if name == "pqx_ring_embedding":
@@ -566,6 +567,12 @@ def test_op_registration(runtime):
         if name == "pqx_reconstruct_fwd":
             y = fake(*args, "in_only")
             assert y.shape == (2, 128) and y.dtype == torch.float32
+            continue
+        if name == "pqx_ext_rates_fwd":
+            for fp32, wide in ((False, False), (True, False), (False, True), (True, True)):
+                y = fake(args[0], args[2], args[3], 100, "in_out", fp32, wide, 1)
+                want = torch.float32 if fp32 or wide else torch.float16
+                assert y.shape == (2, 100) and y.dtype == want and y.device.type == "meta"
             continue
         extra = (3.0,) if name.endswith("prefill") else ()
         y = fake(*args, *extra, True, 100)
@@ -611,8 +618,24 @@ def test_extension_selection(monkeypatch, plan):
     monkeypatch.delenv("EXL3_INT8_GEMV")
     monkeypatch.setitem(sys.modules, "pqx_ext", None)
     legacy.ExtRatesPlan = object
-    with pytest.raises(ImportError, match=r"pqx_ext >= 0\.2\.0"):
+    with pytest.raises(ImportError, match=r"pqx_ext >= 0\.2\.0") as exc:
         ops.get_ext_rates_ext()
+    assert isinstance(exc.value.__cause__, ImportError)
+    boom = ImportError("undefined symbol: pqx_boom")
+
+    class BrokenFinder:
+        @staticmethod
+        def find_spec(name, path=None, target=None):
+            if name == "pqx_ext":
+                raise boom
+            return None
+
+    monkeypatch.delitem(sys.modules, "pqx_ext")
+    monkeypatch.setattr(sys, "meta_path", [BrokenFinder(), *sys.meta_path])
+    with pytest.raises(ImportError, match=r"pqx_ext >= 0\.2\.0") as exc:
+        ops.get_ext_rates_ext()
+    assert exc.value.__cause__ is boom
+    monkeypatch.setitem(sys.modules, "pqx_ext", None)
     with pytest.warns(DeprecationWarning) as log:
         for _ in range(2):
             assert ops.get_ext() is ops.get_mixed_moe_ext() is legacy
@@ -691,8 +714,15 @@ def rates_ext(ext):
     # Reverse each 128-vector for an orthogonal transform. W_inner is a scaled cyclic shift.
     ext.diag = torch.tensor([1, -2, 0.5, -1], dtype=torch.half).repeat(32)
     inner = torch.diag(ext.diag).roll(1, dims=1)
-    ext.plans, ext.had_calls = [], []
+    ext.plans, ext.had_calls, ext.hgemm_calls = [], [], []
     ext.plan_info = dict(has_mma=1, is_hip=0, max_rows=16)
+
+    def hgemm(x, w, y):
+        assert x.dtype == w.dtype == torch.half and y.dtype == torch.float32
+        assert x.is_contiguous() and w.is_contiguous() and y.is_contiguous()
+        assert w.shape == (x.shape[1], y.shape[1]) and x.shape[0] == y.shape[0]
+        ext.hgemm_calls.append((tuple(x.shape), tuple(w.shape), y.dtype))
+        y.copy_(x.float() @ w.float())
 
     def had(x, out, pre, post, gain):
         assert x.dtype == out.dtype and x.dtype in (torch.float32, torch.half)
@@ -740,7 +770,7 @@ def rates_ext(ext):
             self.calls.append(("reconstruct",))
             out.copy_(inner)
 
-    ext.ExtRatesPlan, ext.had_r_128 = Plan, had
+    ext.ExtRatesPlan, ext.had_r_128, ext.hgemm_recon = Plan, had, hgemm
     return ext
 
 
@@ -785,7 +815,7 @@ def test_extended_checkpoint(runtime, rates_ext, tmp_path, k, k2, hip):
         param.weight_loader(param, torch.frombuffer(bytearray(block), dtype=param.dtype).reshape(shape))
     method.process_weights_after_loading(layer)
     plan, = ext.plans
-    assert plan.k2 == k2 and plan.rotate_out and method.plan[0].has_mma == (not hip)
+    assert plan.k2 == k2 and plan.rotate_out and method.plan[0].ext_handle.has_mma == (not hip)
     assert set(layer.state_dict()) == {"trellis", "suh", "svh", "mul1"}
     method.warmup(layer, [1, 8, 16], set())
     assert not ext.calls and not plan.calls
@@ -822,17 +852,23 @@ def test_extended_plan_info(runtime, rates_ext, source, hip, mma):
     load(layer, s)
     method.process_weights_after_loading(layer)
     p, = method.plan
-    assert p.max_rows == 4 and p.has_mma is mma
+    h = p.ext_handle
+    assert h.max_rows == 4 and h.has_mma is mma
     x = torch.ones(9, 128, dtype=torch.half)
     method.apply(layer, x[:4])
     method.apply(layer, x)
     expected = [("mma", m, torch.half) for m in (4, 4, 1)] if mma else [("reconstruct",)]
-    assert p.ext_plan.calls == [("gemv", 4, torch.half), *expected]
+    assert h.plan.calls == [("gemv", 4, torch.half), *expected]
     if not mma:
         with pytest.raises(ValueError, match="PQX x"):
-            ops.ext_rates_forward(torch._neg_view(x), p.ext_plan, p.ext_plan.u, p.ext_plan.v, 128,
-                                  sides="in_out", fp32=False, has_mma=False, max_rows=4, ext=ext)
-        assert p.ext_plan.calls == [("gemv", 4, torch.half), *expected]
+            ops.pqx_ext_rates_fwd(torch._neg_view(x), h.plan.u, h.plan.v, 128, "in_out", False, False, h.plan_id)
+        assert h.plan.calls == [("gemv", 4, torch.half), *expected]
+
+
+def test_extended_plan_info_preserves_plan_is_hip():
+    ext = SimpleNamespace(_ext_rates=SimpleNamespace(info=lambda: dict(is_hip=0, has_mma=1)))
+    plan = SimpleNamespace(info=lambda: dict(is_hip=1, max_rows=8))
+    assert ops.ext_rates_has_mma(ext, plan) is False
 
 
 @pytest.mark.parametrize("sides", ["in_out", "in_only", "out_only", "none"])
@@ -847,7 +883,6 @@ def test_extended_reconstruction(runtime, rates_ext, sides, dtype):
     p, = method.plan
     serve = sides in ("in_out", "in_only")
     assert p.path == ("ext_rates" if serve else "ext_rates_reconstruct")
-    assert p.ext_plan.rotate_out == (sides == "in_out")
     x = torch.arange(9 * 128).reshape(9, 128).remainder(7).to(dtype)
     if dtype == torch.bfloat16:
         x[0, 32] = 2.**17
@@ -855,15 +890,18 @@ def test_extended_reconstruction(runtime, rates_ext, sides, dtype):
         y = method.apply(layer, x[:m])
         assert y.is_contiguous() and y.dtype == dtype
         assert torch.equal(y, extended_expected(rates_ext, x[:m], u, v, sides)[:, :111])
-    out_type = torch.float32 if dtype == torch.bfloat16 else torch.half
-    first = ("gemv", 1, out_type) if serve else ("reconstruct",)
-    assert p.ext_plan.calls == [first, ("reconstruct",)]
+    rows = (9,) if serve else (1, 9)
+    assert rates_ext.hgemm_calls == [((m, 128), (128, 128), torch.float32) for m in rows]
     expected = []
     if serve:
         expected.append((torch.half, True, False))
     if sides in ("in_out", "out_only"):
-        expected.append((out_type, False, True))
+        expected.append((torch.float32, False, True))
     assert rates_ext.had_calls == expected * (1 if serve else 2)
+    out_type = torch.float32 if dtype == torch.bfloat16 else torch.half
+    first = ("gemv", 1, out_type) if serve else ("reconstruct",)
+    assert p.ext_handle.plan.rotate_out == (sides == "in_out")
+    assert p.ext_handle.plan.calls == [first, ("reconstruct",)]
 
 
 @pytest.mark.parametrize("case", ["factored", "large", "large_off", "tiny", "zero", "wide", "stacked_wide"])
@@ -900,8 +938,9 @@ def test_extended_bf16_scales(runtime, rates_ext, monkeypatch, case):
     if case == "zero":
         assert p.path == "zero" and not rates_ext.plans
     elif case.endswith("wide"):
-        assert p.path == "ext_rates_wide" and p.ext_plan.calls == [("reconstruct",)]
-        assert (p.ext_plan.u == 1).all() and p.ext_plan.v is None and not p.ext_plan.rotate_out
+        assert p.path == "ext_rates_wide" and p.ext_handle.plan.calls == [("reconstruct",)]
+        assert not rates_ext.hgemm_calls
+        assert (p.ext_handle.plan.u == 1).all() and p.ext_handle.plan.v is None and not p.ext_handle.plan.rotate_out
         assert rates_ext.had_calls == [(torch.float32, False, False)] * 2
         if stacked:
             assert torch.equal(layer._pqx_suh_abs, layer._pqx_suh_0.float())
@@ -909,8 +948,8 @@ def test_extended_bf16_scales(runtime, rates_ext, monkeypatch, case):
         else:
             assert layer._pqx_suh_abs is None
     else:
-        assert p.path == "ext_rates" and p.gain != 1 and p.ext_plan.calls == [("gemv", 2, torch.float32)]
-        assert p.ext_plan.u is layer._pqx_suh_0 and p.ext_plan.v is layer._pqx_svh_0
+        assert p.path == "ext_rates" and p.gain != 1 and p.ext_handle.plan.calls == [("gemv", 2, torch.float32)]
+        assert p.ext_handle.plan.u is layer._pqx_suh_0 and p.ext_handle.plan.v is layer._pqx_svh_0
         if case.startswith("large"):
             assert p.gain > torch.finfo(torch.float32).max
 
@@ -946,15 +985,55 @@ def test_extended_stacked_qkv(runtime, rates_ext, tmp_path, monkeypatch):
     assert all(p.calls == [("gemv", 1, torch.half)] for p in rates_ext.plans)
 
 
+def test_registered_ext_rates_dispatch_and_gc(runtime, rates_ext, monkeypatch):
+    ops.register_custom_ops()
+    run, _ = runtime.custom["pqx_ext_rates_fwd"]
+    layer, s = runtime.linear.ReplicatedLinear(), extended_leaf()
+    method = create(runtime, layer, [s])
+    u, v = (torch.ones(128, dtype=torch.half) * c for c in (2, 3))
+    load(layer, s, scales=(u, v))
+    method.process_weights_after_loading(layer)
+    plan_id = method.plan[0].ext_handle.plan_id
+    plan, = rates_ext.plans
+    seen = []
+    real_fwd = ops.pqx_ext_rates_fwd
+
+    def spy(*args):
+        seen.append(args[3:])
+        return real_fwd(*args)
+
+    monkeypatch.setattr(ops, "pqx_ext_rates_fwd", spy)
+    x = torch.ones(20, 128, dtype=torch.half)
+    assert torch.equal(method.apply(layer, x[:2]), extended_expected(rates_ext, x[:2], u, v))
+    assert seen == [(128, "in_out", False, False, plan_id)]
+    plan.calls.clear()
+    for m in (0, 4, 8, 9, 16, 20):
+        y = run(x[:m], u, v, 128, "in_out", False, False, plan_id)
+        assert y.shape == (m, 128) and y.dtype == torch.half
+    assert plan.calls == [("gemv", 4, torch.half), ("gemv", 8, torch.half), ("mma", 9, torch.half),
+                          ("mma", 16, torch.half), ("mma", 16, torch.half), ("mma", 4, torch.half)]
+    with pytest.raises(ValueError, match="Invalid rotation sides"):
+        run(x[:2], u, v, 128, "bogus", False, False, plan_id)
+    for bad_id in (0, -1, True, 999999):
+        with pytest.raises(ValueError, match="ExtRatesPlan handle"):
+            run(x[:2], u, v, 128, "in_out", False, False, bad_id)
+    del plan, method, layer
+    rates_ext.plans.clear()
+    gc.collect()
+    assert plan_id not in ops._EXT_RATES_PLANS
+    with pytest.raises(ValueError, match="ExtRatesPlan handle"):
+        run(x[:2], u, v, 128, "in_out", False, False, plan_id)
+
+
 def test_extended_requires_plan(runtime, ext, monkeypatch):
     layer, s = runtime.linear.ReplicatedLinear(), extended_leaf()
     method = create(runtime, layer, [s])
     load(layer, s)
     monkeypatch.setenv("PQX_INT8_GEMV", "2")
     monkeypatch.delenv("EXL3_INT8_GEMV", raising=False)
-    with pytest.raises(ImportError, match=r"pqx_ext >= 0\.2\.0"):
+    with pytest.raises(ImportError, match=r"pqx_ext >= 0\.2\.0") as exc:
         method.process_weights_after_loading(layer)
-    assert os.environ["EXL3_INT8_GEMV"] == "2" and not layer._pqx_ready
+    assert exc.value.__cause__ is None and os.environ["EXL3_INT8_GEMV"] == "2" and not layer._pqx_ready
 
 
 @pytest.mark.parametrize("field,value", [

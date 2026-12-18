@@ -1,6 +1,9 @@
 """PQX extension calls and graph-visible tensor schemas."""
 
+import itertools
 import math
+import threading
+import weakref
 from types import SimpleNamespace
 
 import torch
@@ -24,6 +27,22 @@ RESCALE_MODES = ("auto", "clamp", "off")
 WIRE_DTYPES = dict(trellis=torch.int16, suh=torch.half, svh=torch.half,
                    su=torch.int16, sv=torch.int16, mul1=torch.int32)
 _REGISTERED = False
+
+
+class _ExtRatesHandle:
+    __slots__ = ("plan_id", "plan", "ext", "has_mma", "max_rows", "__weakref__")
+
+    def __init__(self, plan_id, plan, ext, has_mma, max_rows):
+        self.plan_id = plan_id
+        self.plan = plan
+        self.ext = ext
+        self.has_mma = has_mma
+        self.max_rows = max_rows
+
+
+_EXT_RATES_LOCK = threading.Lock()
+_EXT_RATES_PLANS = weakref.WeakValueDictionary()
+_NEXT_EXT_RATES_ID = itertools.count(1)
 
 
 def unpack_bitfield_signs(tensor):
@@ -120,17 +139,14 @@ def _info(obj):
 
 
 def ext_rates_has_mma(ext, plan=None) -> bool:
-    info = _info(plan)
-    if "has_mma" not in info:
-        rates = getattr(ext, "_ext_rates", None)
-        info = _info(rates) if callable(getattr(rates, "info", None)) else _info(ext).get("ext_rates")
-    return isinstance(info, dict) and not info.get("is_hip", 0) and bool(info.get("has_mma", 0))
+    pkg = _info(ext).get("ext_rates")
+    info = (pkg if isinstance(pkg, dict) else {}) | _info(getattr(ext, "_ext_rates", None)) | _info(plan)
+    return not info.get("is_hip", 0) and bool(info.get("has_mma", 0))
 
 
 def require_ext_rates_dims(in_pad, out_n):
-    require(all(type(n) is int and 1 <= n <= EXT_RATES_MAX_DIM for n in (in_pad, out_n))
-            and in_pad % PAD_TO == 0,
-            f"ExtRatesPlan requires in_pad and out_n in 1..{EXT_RATES_MAX_DIM} and in_pad divisible by {PAD_TO}")
+    require(all(type(n) is int and 1 <= n <= EXT_RATES_MAX_DIM for n in (in_pad, out_n)),
+            f"ExtRatesPlan requires in_pad and out_n in 1..{EXT_RATES_MAX_DIM}")
 
 
 def prepare_ext_rates(trellis, suh, svh, k, in_pad, out_n, *, sides, wide=False):
@@ -157,11 +173,16 @@ def prepare_ext_rates(trellis, suh, svh, k, in_pad, out_n, *, sides, wide=False)
     max_rows = _info(plan).get("max_rows", EXT_RATES_PLAN_MAX_ROWS)
     require(type(max_rows) is int and 1 <= max_rows <= EXT_RATES_PLAN_MAX_ROWS,
             f"Invalid ExtRatesPlan max_rows={max_rows}")
-    return plan, ext, ext_rates_has_mma(ext, plan), max_rows
+    has_mma = ext_rates_has_mma(ext, plan)
+    with _EXT_RATES_LOCK:
+        plan_id = next(_NEXT_EXT_RATES_ID)
+        handle = _ExtRatesHandle(plan_id, plan, ext, has_mma, max_rows)
+        _EXT_RATES_PLANS[plan_id] = handle
+    return handle
 
 
-def ext_rates_forward(x, ext_plan, suh, svh, out_n, *, sides, fp32, has_mma, max_rows,
-                      wide=False, ext=None, allow_serve=True):
+def ext_rates_forward(x, ext_plan, suh, svh, out_n, *, sides, fp32, has_mma, max_rows, ext, wide=False):
+    require(sides in SIDES, f"Invalid rotation sides {sides}")
     m, in_pad = x.shape
     out_pad = pad_128(out_n)
     out_dtype = torch.float32 if fp32 or wide else torch.half
@@ -169,7 +190,7 @@ def ext_rates_forward(x, ext_plan, suh, svh, out_n, *, sides, fp32, has_mma, max
         return x.new_empty((0, out_n), dtype=out_dtype)
     rotate_in = sides in ("in_out", "in_only")
     rotate_out = sides in ("in_out", "out_only")
-    if allow_serve and not wide and rotate_in:
+    if not wide and rotate_in:
         if m <= min(EXT_RATES_GEMV_MAX_ROWS, max_rows):
             out = x.new_empty((m, out_n), dtype=out_dtype)
             ext_plan.gemv(x, out)
@@ -186,16 +207,11 @@ def ext_rates_forward(x, ext_plan, suh, svh, out_n, *, sides, fp32, has_mma, max
         _check(x, "x", suh, torch.half, (m, suh.numel()))
     # reconstruct writes W_inner without rotations or scales.
     w = x.new_empty((in_pad, out_pad), dtype=torch.half)
-    if w.data_ptr() % 16:
-        w = w.clone()
     ext_plan.reconstruct(w, 0, None, False)
-    had_ext = None
 
     def had(t, pre=None, post=None):
-        nonlocal had_ext
-        had_ext = had_ext or (ext if hasattr(ext, "had_r_128") else get_ext())
         result = torch.empty_like(t)
-        had_ext.had_r_128(t, result, pre, post, 1.0)
+        ext.had_r_128(t, result, pre, post, 1.0)
         return result
 
     if wide:
@@ -204,10 +220,23 @@ def ext_rates_forward(x, ext_plan, suh, svh, out_n, *, sides, fp32, has_mma, max
         y = (had(y) if rotate_out else y) * svh.float()
     else:
         xh = had(x, pre=suh) if rotate_in else x * suh
-        y = torch.mm(xh.float(), w.float()) if fp32 else torch.mm(xh, w)
-        y = had(y, post=svh) if rotate_out else y * (svh.float() if fp32 else svh)
+        y = x.new_empty((m, out_pad), dtype=torch.float32)
+        ext.hgemm_recon(xh, w, y)
+        y = had(y, post=svh) if rotate_out else y * svh.float()
     del w
-    return y[:, :out_n].contiguous() if out_n < out_pad else y
+    if out_n < out_pad:
+        y = y[:, :out_n]
+    return y.to(dtype=out_dtype, memory_format=torch.contiguous_format)
+
+
+def pqx_ext_rates_fwd(x: Tensor, suh: Tensor, svh: Tensor, out_n: int, sides: str,
+                      out_fp32: bool, wide: bool, plan_id: int) -> Tensor:
+    with _EXT_RATES_LOCK:
+        handle = _EXT_RATES_PLANS.get(plan_id) if type(plan_id) is int else None
+    if handle is None:
+        raise ValueError(f"Unknown or expired ExtRatesPlan handle {plan_id!r}")
+    return ext_rates_forward(x, handle.plan, suh, svh, out_n, sides=sides, fp32=out_fp32,
+                             has_mma=handle.has_mma, max_rows=handle.max_rows, ext=handle.ext, wide=wide)
 
 
 def pqx_gemm_fwd(x: Tensor, trellis: Tensor, suh: Tensor, svh: Tensor,
@@ -298,9 +327,12 @@ def register_custom_ops():
     def embedding(ids, trellis, signs, hidden, k, params_dtype):
         return ids.new_empty((*ids.shape, hidden), dtype=params_dtype)
 
+    def ext_rates(x, suh, svh, out_n, sides, out_fp32, wide, plan_id):
+        return _output(x, out_n, out_fp32 or wide)
+
     for fn, fake in ((pqx_reconstruct_fwd, reconstruct), (pqx_ring_embedding, embedding),
-                     (pqx_gemm_fwd, gemm), (pqx_fp16_prefill, prefill),
-                     (pqx_int8_prefill, prefill)):
+                     (pqx_ext_rates_fwd, ext_rates), (pqx_gemm_fwd, gemm),
+                     (pqx_fp16_prefill, prefill), (pqx_int8_prefill, prefill)):
         impl = _dispatch(fn) if fake is prefill else fn
         direct_register_custom_op(fn.__name__, impl, mutates_args=[], fake_impl=fake)
     _REGISTERED = True

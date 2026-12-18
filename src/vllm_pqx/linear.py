@@ -21,10 +21,7 @@ class _Projection(NamedTuple):
     path: str
     sides: str
     gain: float
-    ext_plan: object | None = None
-    ext_mod: object | None = None
-    has_mma: bool = False
-    max_rows: int = 0
+    ext_handle: object | None = None
 
 
 def _buffers(layer, i):
@@ -188,10 +185,10 @@ class PqxLinearMethod(LinearMethodBase):
                     u, v = factors.suh_f16, factors.svh_f16
                     setattr(layer, f"_pqx_suh_{i}", u)
                     setattr(layer, f"_pqx_svh_{i}", v)
-            ext_args = ()
+            ext_handle = None
             if path != "zero" and ops.is_extended_half_rate(s):
                 wide = path == "fp32_fallback"
-                ext_args = ops.prepare_ext_rates(b, u, v, s.bits_per_weight, self.in_pad, n, sides=sides, wide=wide)
+                ext_handle = ops.prepare_ext_rates(b, u, v, s.bits_per_weight, self.in_pad, n, sides=sides, wide=wide)
                 if wide:
                     path = "ext_rates_wide"
                 else:
@@ -208,7 +205,7 @@ class PqxLinearMethod(LinearMethodBase):
                                         has_int8_prefill=path == "fused" and
                                         getattr(ops.get_ext(), "HAS_INT8_PREFILL", False))
             self.plan.append(_Projection(float(s.bits_per_weight), n, hint.out_dtype == "fp32",
-                                         hint.prefill, path, sides, gain, *ext_args))
+                                         hint.prefill, path, sides, gain, ext_handle))
         layer.register_buffer("_pqx_suh_abs", peak, persistent=False)
         layer.register_buffer("_pqx_suh_max", None if peak is None else peak.amax().clamp(min=1.0), persistent=False)
         if layer.trellis.is_cuda:
@@ -259,9 +256,7 @@ class PqxLinearMethod(LinearMethodBase):
             args = (activation, b, u, v)
             fp32 = plan.fp32 or scale is not None
             if plan.path in ("ext_rates", "ext_rates_reconstruct", "ext_rates_wide"):
-                y = ops.ext_rates_forward(activation, plan.ext_plan, u, v, n, sides=plan.sides,
-                                          fp32=fp32, has_mma=plan.has_mma, max_rows=plan.max_rows, wide=wide,
-                                          ext=plan.ext_mod, allow_serve=plan.path == "ext_rates")
+                y = kernel.pqx_ext_rates_fwd(activation, u, v, n, plan.sides, fp32, wide, plan.ext_handle.plan_id)
             elif plan.path != "fused":
                 y = kernel.pqx_reconstruct_fwd(*args, plan.sides)[:, :n]
             elif not torch.compiler.is_compiling() and x.shape[0] <= ops.MAX_DECODE_ROWS:
