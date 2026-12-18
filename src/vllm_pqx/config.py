@@ -121,8 +121,11 @@ class PqxConfig(QuantizationConfig):
 
     def apply_vllm_mapper(self, hf_to_vllm_mapper):
         if self.checkpoint:
-            self.checkpoint.apply_rename_mapper(hf_to_vllm_mapper)
-            self.native.apply_vllm_mapper(hf_to_vllm_mapper)
+            mapper = hf_to_vllm_mapper
+            if hasattr(mapper, "get_rename_mapper"):
+                mapper = mapper.get_rename_mapper()
+            self.checkpoint.apply_rename_mapper(mapper)
+            self.native.apply_vllm_mapper(mapper)
 
     def get_checkpoint_weight_mapper(self):
         if self.checkpoint is None:

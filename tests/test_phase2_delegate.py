@@ -376,6 +376,7 @@ def test_lazy_config_and_mapper():
         registry.get_config(BLOCK)
     assert fp8.maps == channel.maps == ["first", "second"]
     assert calls == ["Fp8Config", "CompressedTensorsConfig"]
+    assert registry.get_config(Key("mxfp4", "group", 32)).maps == ["first", "second"]
     assert channel.args["format"] == "float-quantized"
     group = channel.args["config_groups"]["native"]
     assert group["weights"]["strategy"] == "channel" and group["input_activations"] is None

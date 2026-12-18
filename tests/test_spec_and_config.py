@@ -1085,3 +1085,31 @@ def test_rtq1_mask_is_not_implied_by_width(tmp_path, k):
     error = {2.25: "requires period16_mask", 2.5: "arbitrary_period16_mask", 4.5: "extended_half_rates"}
     with pytest.raises(ValueError, match=error[k]):
         spec.load_and_validate_checkpoint(tmp_path)
+
+
+def test_full_key_rename(runtime, tmp_path):
+    data = dense("head") | dense("model.backbone.part_abc", ext=True)
+    cfg = configured(runtime, write(tmp_path, data, extended=True, changes={"must_understand": ["rtq1"]},
+                                    edit=lambda s: s["model.backbone.part_abc"].update(quant_format="rtq1")))
+    mapper = runtime.mapper({"head.": "model.head.", "model.backbone.": "backbone.model.", "ignore.": None},
+                            weights_transforms=[lambda weights: ()])
+    cfg.apply_vllm_mapper(mapper)
+    assert cfg.checkpoint.leaves.keys() == {"model.head", "backbone.model.part_abc"}
+    assert not cfg.native._mappers[0].weights_transforms
+    cfg.apply_vllm_mapper(runtime.mapper({"backbone.": "outer."}, {".part_abc.": ".alias."}))
+    leaf = cfg.checkpoint.leaves["outer.model.alias"]
+    assert leaf.name == "outer.model.alias" and leaf.raw_name == "model.backbone.part_abc"
+    assert cfg.checkpoint.leaves["model.head"].raw_name == "head"
+    for name in cfg.checkpoint.leaves:
+        cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), name)
+    key = leaf.raw_name + ".ext.trellis"
+    assert list(cfg.get_checkpoint_weight_mapper().apply([(key, 1)])) == [(leaf.raw_name + ".trellis", 1)]
+
+
+def test_reject_partial_rename(runtime, tmp_path):
+    ck = spec.load_and_validate_checkpoint(write(tmp_path, dense("drop") | dense("keep")))
+    for rule in ({"drop.": None}, {"drop.": "keep."}, {"drop.suh": "a.suh"},
+                 {"drop.suh": "drop.sv"}, {"drop.suh": "drop.svh"}, {"drop.": ""}):
+        with pytest.raises(ValueError):
+            ck.apply_rename_mapper(runtime.mapper(rule))
+        assert all(k == v.name == v.raw_name for k, v in ck.leaves.items())

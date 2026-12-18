@@ -15,7 +15,7 @@ from .spec_ext import (
     FLOAT_DTYPES, FORMAT_VERSION, HALF_MASK, LEAF_TRELLIS_FORMATS, MUL1_MULTIPLIER,
     NATIVE_FORMATS, PAD_TO, QUANT_FORMAT_EXL3, QUANT_FORMAT_MUL1, QUANT_FORMAT_RTQ1,
     QUANT_FORMAT_RTQ2, QUANT_METHOD, QUANT_METHODS, RESERVED_MUST_UNDERSTAND_TOKENS,
-    SIDECAR_NGRAM, STRICT_DTYPES, TILE, TORCH_TO_WIRE_DTYPE, is_pad_key,
+    SIDECAR_NGRAM, STRICT_DTYPES, TILE, TORCH_TO_WIRE_DTYPE, extract_leaf_suffix, is_pad_key,
     native_rotation_tokens, read_header, read_metadata, require, rotation_tokens, split_tensor_key,
     valid_shape, validate_extended_tokens, validate_native_leaf, validate_pad_tensors,
     validate_period16_mask, validate_trellis_ext_leaf, validate_trellis_layout,
@@ -66,8 +66,20 @@ class CheckpointSpec:
     tie_word_embeddings: bool = False
 
     def apply_rename_mapper(self, mapper):
-        mapped = mapper.apply_dict(self.leaves)
-        require(len(mapped) == len(self.leaves), "mapper dropped or merged leaves")
+        mapped = {}
+        for name, leaf in self.leaves.items():
+            suffixes = [extract_leaf_suffix(leaf.raw_name, key) for key in leaf.stored_tensors] or ["weight"]
+            renamed = mapper.apply_dict({f"{name}.{s}": s for s in suffixes})
+            require(len(renamed) == len(suffixes), f"{name} mapper dropped or merged keys")
+            parents = set()
+            for key, suffix in renamed.items():
+                require(key.endswith("." + suffix) and len(key) > len(suffix) + 1,
+                        f"{name} mapper changed suffix {suffix}")
+                parents.add(key.removesuffix("." + suffix))
+            require(len(parents) == 1, f"{name} mapper split leaf")
+            parent, = parents
+            require(parent not in mapped, f"mapper merged leaves at {parent}")
+            mapped[parent] = leaf
         for name, leaf in mapped.items():
             leaf.name = name
         self.leaves = mapped

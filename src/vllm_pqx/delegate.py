@@ -65,7 +65,7 @@ class NativeDelegationRegistry:
         self.tokens = frozenset(must_understand)
         self._factory = config_factory or _stock_config
         self._configs = {}
-        self._mapper = None
+        self._mappers = []
 
     def get_config(self, key):
         require("native_fp8_fp4" in self.tokens, "undeclared native_fp8_fp4")
@@ -73,13 +73,13 @@ class NativeDelegationRegistry:
                                key.block_structure, key.weight_scale_name, key.has_input_global_scale)
         if key not in self._configs:
             config = self._factory(*_config_args(key))
-            if self._mapper is not None:
-                config.apply_vllm_mapper(self._mapper)
+            for mapper in self._mappers:
+                config.apply_vllm_mapper(mapper)
             self._configs[key] = config
         return self._configs[key]
 
     def apply_vllm_mapper(self, mapper):
-        self._mapper = mapper
+        self._mappers.append(mapper)
         for config in self._configs.values():
             config.apply_vllm_mapper(mapper)
 
