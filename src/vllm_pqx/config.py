@@ -14,12 +14,24 @@ from .linear import PqxLinearMethod
 from .spec import load_and_validate_checkpoint, register_auxiliary_group, validate_raw_quant_config
 from .spec_ext import (COMPAT_QUANT_METHOD, LEAF_TRELLIS_FORMATS, NATIVE_FORMATS,
                        PAD_TENSOR_PREFIXES, QUANT_METHOD, TORCH_TO_WIRE_DTYPE,
-                       extract_leaf_suffix, is_pad_key, require)
+                       extract_leaf_suffix, is_pad_key, require, split_tensor_key)
 from .stacked_linear import lookup_stacked_linear
 
 
 def _nonempty(value):
     return isinstance(value, str) and value.strip()
+
+
+def _names(values):
+    require(not isinstance(values, str), "expected a collection of names")
+    names = tuple(values)
+    require(names and all(_nonempty(n) and not set("*?[]").intersection(n) for n in names),
+            "expected exact names")
+    return names
+
+
+def _rename_mapper(mapper):
+    return mapper.get_rename_mapper() if hasattr(mapper, "get_rename_mapper") else mapper
 
 
 class SidecarBinding:
@@ -88,15 +100,15 @@ def _components(layer, prefix, mapping, leaves):
     return names, {}
 
 
-def _ring_method(layer, leaf, tied):
+def _ring_method(layer, leaf, config):
     def descriptor(suffix):
         t = leaf.stored_tensors[leaf.raw_name + "." + suffix]
         return t["shape"], TORCH_TO_WIRE_DTYPE.get(t["dtype"], t["dtype"])
 
     spec = ring.validate_embed_ring_spec(leaf.name, *descriptor("trellis"), *descriptor("signs"),
-                                         layer.embedding_dim, tied=tied)
+                                         layer.embedding_dim, tied=config._tied)
     ops.register_custom_ops()
-    return ring.make_ring_embedding_method(spec)
+    return ring.make_ring_embedding_method(spec, on_load=lambda k: config._record_shard(leaf, k, f"{leaf.name}.{k}"))
 
 
 class PqxConfig(QuantizationConfig):
@@ -105,6 +117,15 @@ class PqxConfig(QuantizationConfig):
         self.raw_qcfg = raw_qcfg
         self._auxiliary_groups = {}
         self._sidecar_override = None
+        self._reset_checkpoint()
+
+    def _reset_checkpoint(self):
+        self.written_keys = {}
+        self._raw_leaves = {}
+        self._excluded_leaves = {}
+        self._stacked_raw = {}
+        self._buffer_keys = set()
+        self._synthetic_padding = set()
         self._sidecar_binding = None
         self._sidecar_bound = False
         self.checkpoint = None
@@ -156,21 +177,23 @@ class PqxConfig(QuantizationConfig):
         binding = self._sidecar_binding
         require(binding is not None and not self._sidecar_bound and binding.owner == owner
                 and binding.tensor_keys == frozenset(tensor_keys), f"{owner} missing, invalid or duplicate sidecar binding")
+        require(not binding.tensor_keys.intersection(self.written_keys), "duplicate sidecar write")
+        for key in binding.tensor_keys:
+            self.record_write(key, owner)
         self._sidecar_bound = True
 
     def maybe_update_config(self, model_name, hf_config=None, revision=None):
-        self.checkpoint = None
+        self._reset_checkpoint()
         if not os.path.isdir(model_name):
             raise ValueError("PQX requires a local checkpoint directory for physical shard validation")
         ck = load_and_validate_checkpoint(model_name, hf_config=hf_config,
                                           auxiliary_groups=self._auxiliary_groups.values())
-        self._sidecar_bound = False
         self._sidecar_binding = (_resolve_sidecar(model_name, ck, self._sidecar_override)
                                  if ck.has_ngram_sidecar else None)
         if ck.has_ngram_sidecar and self._sidecar_binding is None:
             raise NotImplementedError("PLE sidecar requires an explicit embedding binding")
         self.native = NativeDelegationRegistry(ck.must_understand)
-        self._ext_key_map = {}
+        self._raw_leaves = ck.leaves
         for leaf in ck.leaves.values():
             if leaf.quant_format in LEAF_TRELLIS_FORMATS and leaf.trellis_suffix == "ext.trellis":
                 suffix = leaf.trellis_suffix
@@ -182,19 +205,14 @@ class PqxConfig(QuantizationConfig):
             self._ext_key_map[prefix + suffix] = prefix + suffix.removeprefix("ext.")
         self.checkpoint, self.raw_qcfg = ck, ck.raw_qcfg
         self._tied = ck.tie_word_embeddings
-        self._claimed_leaves.clear()
-        self._claimed_modules.clear()
-        self._warm_keys.clear()
-        self._warm_moe_keys.clear()
-        self._checked = False
 
     def apply_vllm_mapper(self, hf_to_vllm_mapper):
         if self.checkpoint:
-            mapper = hf_to_vllm_mapper
-            if hasattr(mapper, "get_rename_mapper"):
-                mapper = mapper.get_rename_mapper()
+            mapper = _rename_mapper(hf_to_vllm_mapper)
             leaves = self.checkpoint.leaves
             self.checkpoint.apply_rename_mapper(mapper)
+            self._excluded_leaves = {leaves[n].name: reason for n, reason in self._excluded_leaves.items()}
+            self._claimed_leaves = {leaves[n].name for n in self._claimed_leaves}
             if binding := self._sidecar_binding:
                 self._sidecar_binding = replace(binding, owner=leaves[binding.owner].name)
             self.native.apply_vllm_mapper(mapper)
@@ -225,54 +243,128 @@ class PqxConfig(QuantizationConfig):
             orig_to_new_prefix={prefix: None for prefix in PAD_TENSOR_PREFIXES},
         )
 
-    def verify_complete_consumption(self, model=None):
-        if not self._checked or model is not None:
+    def record_write(self, raw_key, destination, shard_id=None):
+        require(_nonempty(raw_key) and _nonempty(destination), "invalid write key or destination")
+        require(raw_key not in self.written_keys, f"duplicate write {raw_key}")
+        self.written_keys[raw_key] = destination, shard_id
+
+    def _record_shard(self, leaf, kind, destination, shard_id=None):
+        suffix = leaf.trellis_suffix if kind == "trellis" else kind
+        raw = f"{leaf.raw_name}.{suffix}"
+        if raw in leaf.stored_tensors:
+            self.record_write(raw, destination, shard_id)
+
+    def exclude_leaves(self, names, *, reason):
+        require(_nonempty(reason), "empty exclusion reason")
+        names = _names(names)
+        for name in names:
+            require(name in self.checkpoint.leaves and name not in self._claimed_leaves and
+                    self._excluded_leaves.get(name, reason) == reason and
+                    not (self._sidecar_binding and name == self._sidecar_binding.owner),
+                    f"unknown, claimed or conflicting exclusion {name}")
+            keys = self.checkpoint.leaves[name].stored_tensors.keys()
+            require(not (keys & self._stacked_raw.keys() or keys & self._buffer_keys or keys & self.written_keys.keys()),
+                    f"{name} already has a destination")
+        self._excluded_leaves.update(dict.fromkeys(names, reason))
+        self._checked = False
+
+    def _destinations(self, raw_keys, *, buffers):
+        keys = set()
+        for name in _names(raw_keys):
+            if buffers and name in self.checkpoint.leaves:
+                keys.update(self.checkpoint.leaves[name].stored_tensors)
+            else:
+                keys.add(name)
+        for key in keys:
+            require(key in self.checkpoint.physical_non_pad_keys, f"unknown key {key}")
+            leaf = self._raw_leaves[split_tensor_key(key)[0]]
             binding = self._sidecar_binding
-            require(model is None or binding is None or self._sidecar_bound, "registered sidecar binding was not bound")
-            by_id, params, child_mappers = {}, set(), []
-            if model is not None:
-                for pname, param in model.named_parameters(remove_duplicate=False):
-                    params.add(pname)
-                    if param.numel() > 0:
-                        by_id.setdefault(id(param), []).append(pname)
-                for sp, mod in model.named_modules():
-                    mapper = getattr(mod, "hf_to_vllm_mapper", None)
-                    if sp and mapper is not None:
-                        if hasattr(mapper, "get_rename_mapper"):
-                            mapper = mapper.get_rename_mapper()
-                        child_mappers.append((sp + ".", mapper))
-                child_mappers.sort(key=lambda pair: -len(pair[0]))
+            require(leaf.name not in self._excluded_leaves and key not in self._stacked_raw and
+                    key not in self._buffer_keys and not (binding and key in binding.tensor_keys),
+                    f"unknown or conflicting key {key}")
+            require(buffers or (leaf.quant_format in (None, "fp16", "bf16") and not leaf.is_ring_embedding),
+                    f"{key} requires an unquantized tensor")
+        return keys
 
-            def _mapped_key(name, raw):
-                leaf = self.checkpoint.leaves[name]
-                raw = self._ext_key_map.get(raw, raw)
-                direct = name + "." + extract_leaf_suffix(leaf.raw_name, raw)
-                if direct not in params:
-                    for prefix, mapper in child_mappers:
-                        if raw.startswith(prefix):
-                            mapped = mapper.apply_dict({raw[len(prefix):]: True})
-                            return prefix + next(iter(mapped)) if mapped else direct
-                return direct
+    def register_stacked_raw(self, destination, raw_keys, *, synthetic_padding=False):
+        _names((destination,))
+        require(type(synthetic_padding) is bool, "invalid synthetic_padding")
+        keys = self._destinations(raw_keys, buffers=False)
+        self._stacked_raw.update(dict.fromkeys(keys, destination))
+        if synthetic_padding:
+            self._synthetic_padding.add(destination)
 
-            def unbound(name, leaf):
-                return any(_mapped_key(name, key) not in params for key in leaf.stored_tensors)
+    def register_buffer_destinations(self, raw_keys):
+        self._buffer_keys.update(self._destinations(raw_keys, buffers=True))
 
-            missing = [n for n, s in self.checkpoint.leaves.items() if n not in self._claimed_leaves
-                       and (binding is None or n != binding.owner)
-                       and (s.quant_format in LEAF_TRELLIS_FORMATS or s.quant_format in NATIVE_FORMATS or
-                            s.is_ring_embedding or
-                            (model is not None and unbound(n, s)))]
-            if missing:
-                raise ValueError(f"unclaimed checkpoint leaves {missing}")
-            if model is not None:
-                expected = {_mapped_key(n, key)
-                            for n, leaf in self.checkpoint.leaves.items()
-                            for key in leaf.stored_tensors}
-                extra = [names[0] for names in by_id.values()
-                         if not any(p in expected or p.rpartition(".")[0] in self._claimed_modules for p in names)]
-                if extra:
-                    raise ValueError(f"uninitialized model parameters missing from checkpoint {sorted(extra)}")
+    def verify_complete_consumption(self, model=None, *, require_writes=False):
+        if self._checked and model is None and not require_writes and not self._excluded_leaves:
+            return
+        leaves, binding = self.checkpoint.leaves, self._sidecar_binding
+        excluded = {key for n in self._excluded_leaves for key in leaves[n].stored_tensors}
+        conflicts = (self._claimed_leaves & self._excluded_leaves.keys()) | (excluded & self.written_keys.keys())
+        require(not conflicts, f"excluded leaves claimed or written {sorted(conflicts)}")
+        if require_writes:
+            active = self.checkpoint.physical_non_pad_keys - excluded
+            mismatch = active ^ self.written_keys.keys()
+            require(not mismatch, f"missing or unexpected writes {sorted(mismatch)}")
+        if not self._checked or model is not None or require_writes:
+            declared = self._stacked_raw.keys() | self._buffer_keys
+            missing = [n for n, leaf in leaves.items()
+                       if n not in self._claimed_leaves and n not in self._excluded_leaves
+                       and not (binding and n == binding.owner)
+                       and (leaf.quant_format in LEAF_TRELLIS_FORMATS or leaf.quant_format in NATIVE_FORMATS
+                            or leaf.is_ring_embedding)
+                       and not (leaf.stored_tensors and leaf.stored_tensors.keys() <= declared)]
+            require(not missing, f"unclaimed checkpoint leaves {missing}")
             self._checked = True
+        if model is not None:
+            require(not binding or self._sidecar_bound, "registered sidecar binding was not bound")
+            self._verify_model(model)
+
+    def _verify_model(self, model):
+        by_id, params, child_mappers = {}, set(), []
+        buffers = {name for name, _ in model.named_buffers(remove_duplicate=False)}
+        for name, param in model.named_parameters(remove_duplicate=False):
+            params.add(name)
+            if param.numel() > 0:
+                by_id.setdefault(id(param), []).append(name)
+        for prefix, module in model.named_modules():
+            mapper = getattr(module, "hf_to_vllm_mapper", None)
+            if prefix and mapper is not None:
+                child_mappers.append((prefix + ".", _rename_mapper(mapper)))
+        child_mappers.sort(key=lambda pair: -len(pair[0]))
+
+        def mapped_key(leaf, key, targets):
+            if key in self._stacked_raw:
+                return self._stacked_raw[key]
+            raw = self._ext_key_map.get(key, key)
+            direct = leaf.name + "." + extract_leaf_suffix(leaf.raw_name, raw)
+            if direct not in targets:
+                for prefix, mapper in child_mappers:
+                    if direct.startswith(prefix):
+                        mapped = mapper.apply_dict({direct[len(prefix):]: True})
+                        if mapped and (target := prefix + next(iter(mapped))) in targets:
+                            return target
+            return direct
+
+        expected, missing = set(), []
+        for name, leaf in self.checkpoint.leaves.items():
+            if name in self._excluded_leaves:
+                continue
+            claimed = name in self._claimed_leaves or (self._sidecar_binding and name == self._sidecar_binding.owner)
+            for key in leaf.stored_tensors:
+                buffer = key in self._buffer_keys
+                targets = buffers if buffer else params
+                target = mapped_key(leaf, key, targets)
+                if not buffer:
+                    expected.add(target)
+                if target not in targets and (buffer or key in self._stacked_raw or not claimed):
+                    missing.append(target)
+        require(not missing, f"unclaimed checkpoint leaves or missing destinations {missing}")
+        extra = [names[0] for names in by_id.values()
+                 if not any(p in expected or p.rpartition(".")[0] in self._claimed_modules for p in names)]
+        require(not extra, f"uninitialized model parameters missing from checkpoint {sorted(extra)}")
 
     def get_quant_method(self, layer, prefix):
         if self.checkpoint is None:
@@ -288,7 +380,7 @@ class PqxConfig(QuantizationConfig):
                 raise ValueError(f"{prefix} missing checkpoint embedding leaf")
             if leaf.quant_format in LEAF_TRELLIS_FORMATS or leaf.quant_format in NATIVE_FORMATS:
                 raise NotImplementedError(f"{prefix} unsupported quantized input embedding")
-            method = _ring_method(layer, leaf, self._tied) if leaf.is_ring_embedding else None
+            method = _ring_method(layer, leaf, self) if leaf.is_ring_embedding else None
             self._claimed_leaves.add(prefix)
             if method is not None:
                 self._claimed_modules.add(prefix)

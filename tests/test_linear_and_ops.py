@@ -814,6 +814,8 @@ def test_extended_checkpoint(runtime, rates_ext, tmp_path, k, k2, hip):
         param = getattr(layer, key.removeprefix(NAME + "."))
         param.weight_loader(param, torch.frombuffer(bytearray(block), dtype=param.dtype).reshape(shape))
     method.process_weights_after_loading(layer)
+    cfg.verify_complete_consumption(require_writes=True)
+    assert cfg.written_keys[NAME + ".ext.trellis"] == (NAME + ".trellis", None)
     plan, = ext.plans
     assert plan.k2 == k2 and plan.rotate_out and method.plan[0].ext_handle.has_mma == (not hip)
     assert set(layer.state_dict()) == {"trellis", "suh", "svh", "mul1"}
@@ -1186,6 +1188,8 @@ def test_grouped_columns(runtime, tmp_path, ext):
                 assert getattr(layer, f"_pqx_mul1_{i}").item() == -2082680531
             assert layer.loaded_shard_ids == dict.fromkeys(("trellis", "suh", "svh", "mul1"), set(range(4)))
             method.process_weights_after_loading(layer)
+            cfg.verify_complete_consumption(layer, require_writes=True)
+            assert cfg.written_keys["block.part_abc.trellis"] == ("block.fused_abcd.trellis", groups[0])
             y = method.apply(layer, torch.ones(2, 128, dtype=torch.half))
             assert torch.equal(y, torch.cat([torch.full((2, n), i + 2, dtype=torch.half)
                                              for i, n in enumerate(method.ns)], 1))

@@ -172,6 +172,8 @@ class PqxLinearMethod(LinearMethodBase):
             if (norm, i) in layer._pqx_loaded_shards:
                 raise ValueError(f"{self.prefix} duplicate {kind} shard {raw}")
             t = ops.load_shard(param, loaded_weight, self.leaf_specs[i], kind, norm, *self.slices[i])
+            if self.config:
+                self.config._record_shard(self.leaf_specs[i], kind, f"{self.prefix}.{kind}", raw)
             layer.register_buffer(f"_pqx_{norm}_{i}", t, persistent=False)
             layer._pqx_loaded_shards.add((norm, i))
             if hasattr(layer, "loaded_shard_ids"):

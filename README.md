@@ -84,3 +84,9 @@ Use `register_sidecar_binding` in `vllm_pqx.config` or the
 `vllm_pqx.sidecar_bindings` entry point group. One resolver must return a
 `SidecarBinding` with the owner and all physical keys. Call
 `config.mark_sidecar_bound` after loading the table.
+
+Use `exclude_leaves` with exact names and a reason. Declare packed raw keys
+with `register_stacked_raw` and buffers with `register_buffer_destinations`.
+Call `record_write` for each physical key loaded outside the plugin. Then call
+`config.verify_complete_consumption(model, require_writes=True)` to check
+destinations and require one write per included key.

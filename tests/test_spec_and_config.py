@@ -1194,6 +1194,10 @@ def test_external_table_binding(runtime, tmp_path, monkeypatch):
             cfg.mark_sidecar_bound(name, bad)
     cfg.mark_sidecar_bound("table", keys)
     cfg.verify_complete_consumption(model)
+    model.table = torch.nn.Module()
+    model.table.head_bias = torch.nn.Parameter(torch.zeros(1, 32))
+    cfg.verify_complete_consumption(model)
+    del model.table
     with pytest.raises(ValueError):
         cfg.mark_sidecar_bound("table", keys)
     cfg.maybe_update_config(tmp_path)
@@ -1206,3 +1210,94 @@ def test_external_table_binding(runtime, tmp_path, monkeypatch):
     cfg.set_sidecar_binding(binding)
     cfg.maybe_update_config(tmp_path)
     cfg.mark_sidecar_bound(owner, keys)
+    cfg.exclude_leaves([NAME], reason="not used")
+    cfg.verify_complete_consumption(model, require_writes=True)
+
+
+def test_explicit_consumption(runtime, tmp_path):
+    import torch
+
+    plain = ("BF16", [2], bytes(4))
+    keys = ("raw_a.weight", "raw_b.weight")
+    data = dict.fromkeys((*keys, "buf_a.weight", "ignore.weight"), plain) | dense("head")
+    cfg = configured(runtime, write(tmp_path, data))
+    model = torch.nn.Module()
+    for names, reason in (([], "unused"), (["ignore"], " "), (["bad"], "unused"), (["ig*"], "unused")):
+        with pytest.raises(ValueError):
+            cfg.exclude_leaves(names, reason=reason)
+    cfg.exclude_leaves(["ignore"], reason="unused")
+    for raw, target in (("", "dest"), ("a", "  "), (None, "dest")):
+        with pytest.raises(ValueError):
+            cfg.record_write(raw, target)
+    with pytest.raises(ValueError):
+        cfg.exclude_leaves(["ignore"], reason="other")
+    cfg.apply_vllm_mapper(runtime.mapper({"ignore.": "unused."}))
+    cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), "head")
+    with pytest.raises(ValueError):
+        cfg.exclude_leaves(["head"], reason="unused")
+    for bad in ([], ["missing"], ["head.suh"]):
+        with pytest.raises(ValueError):
+            cfg.register_stacked_raw("stacked_raw", bad)
+    cfg.register_stacked_raw("stacked_raw", keys, synthetic_padding=True)
+    with pytest.raises(ValueError):
+        cfg.register_stacked_raw("other", keys[:1])
+    with pytest.raises(ValueError):
+        cfg.register_buffer_destinations(["missing"])
+    cfg.register_buffer_destinations(["buf_a"])
+    cfg.verify_complete_consumption()
+    with pytest.raises(ValueError, match="stacked_raw"):
+        cfg.verify_complete_consumption(model)
+    model.stacked_raw = torch.nn.Parameter(torch.zeros(3, 2))
+    model.buf_a = torch.nn.Module()
+    with pytest.raises(ValueError, match="buf_a"):
+        cfg.verify_complete_consumption(model)
+    model.buf_a.register_buffer("weight", torch.ones(2))
+    model.shared = model.stacked_raw
+    cfg.verify_complete_consumption(model)
+    model.stray = torch.nn.Parameter(torch.ones(1))
+    with pytest.raises(ValueError, match="stray"):
+        cfg.verify_complete_consumption(model)
+    del model.stray
+    for key in keys:
+        cfg.record_write(key, "stacked_raw")
+    cfg.record_write("buf_a.weight", "buf_a.weight")
+    with pytest.raises(ValueError, match="duplicate"):
+        cfg.record_write(keys[0], "other")
+    with pytest.raises(ValueError, match="head"):
+        cfg.verify_complete_consumption(model, require_writes=True)
+    for key in dense("head"):
+        cfg.record_write(key, key)
+    cfg.verify_complete_consumption(model, require_writes=True)
+    cfg.record_write("ignore.weight", "unused.weight")
+    with pytest.raises(ValueError, match="ignore"):
+        cfg.verify_complete_consumption(model)
+    cfg.maybe_update_config(tmp_path)
+    assert not cfg.written_keys
+    cfg.exclude_leaves(["head"], reason="unused")
+    cfg.verify_complete_consumption()
+    with pytest.raises(ValueError, match="head"):
+        cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), "head")
+        cfg.verify_complete_consumption()
+    cfg.maybe_update_config(tmp_path)
+    cfg.exclude_leaves(["head"], reason="unused")
+    cfg.record_write("unknown", "unknown")
+    with pytest.raises(ValueError, match="unknown"):
+        cfg.verify_complete_consumption(require_writes=True)
+
+
+def test_mapped_child_buffer(runtime, tmp_path):
+    import torch
+
+    key = "model.backbone.old.weight"
+    cfg = configured(runtime, write(tmp_path, {key: ("F16", [2], bytes(4))}))
+    cfg.apply_vllm_mapper(runtime.mapper({"model.backbone.": "backbone.model."}))
+    model = torch.nn.Module()
+    child = model.backbone = torch.nn.Module()
+    child.hf_to_vllm_mapper = runtime.mapper({"model.old.": "new."})
+    child.new = torch.nn.Module()
+    child.new.register_buffer("weight", torch.ones(2))
+    with pytest.raises(ValueError):
+        cfg.verify_complete_consumption(model)
+    cfg.register_buffer_destinations([key])
+    cfg.record_write(key, "backbone.new.weight")
+    cfg.verify_complete_consumption(model, require_writes=True)

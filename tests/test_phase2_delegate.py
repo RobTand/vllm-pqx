@@ -933,7 +933,9 @@ def test_ring_dispatch(runtime, tmp_path, monkeypatch):
     load_param(layer, "trellis", torch.arange(3, dtype=torch.int16)[:, None].expand(3, 33))
     load_param(layer, "signs", torch.ones(1, 256).half())
     method.process_weights_after_loading(layer)
-    cfg.verify_complete_consumption()
+    model = torch.nn.Module()
+    model.embed_tokens = layer
+    cfg.verify_complete_consumption(model, require_writes=True)
     ops.register_custom_ops()
     op, _ = runtime.custom["pqx_ring_embedding"]
     calls = []
