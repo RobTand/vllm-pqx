@@ -68,5 +68,8 @@ Set `layer.pqx_stacked_spec` or use `register_stacked_linear` from
 `vllm_pqx.stacked_linear`. An adapter can instead export a
 `vllm_pqx.stacked_linears` entry point named for the layer class.
 Its value is a `StackedLinearSpec` or a zero-argument factory.
-Give each relative component one partition mode (`column`, `kv`,
-`replicated` or `row`). Use `shard_id_map` for custom loader IDs.
+Give each output partition a mode (`column`, `kv`, `replicated` or `row`).
+Use `shard_id_map` for custom loader IDs. For a column stack, use
+`shard_groups=((0, 1, 2), (3,))` when the first leaf holds three partitions.
+Pass the exact tuple for that leaf and the integer `3` for the second.
+The loader can infer groups from packed module widths only if the split is unique.

@@ -360,3 +360,39 @@ def test_rotation_bias_and_short_header(tmp_path):
         plan_leaf_spans(nleaf, nheader, nlength)
     with pytest.raises(ValueError, match="short safetensors header"):
         _read_header(io.BytesIO(struct.pack("<Q", 20) + b"{}"), 28)
+
+
+def test_shard_groups(tmp_path):
+    from vllm_pqx import ops, tp_spans
+    from vllm_pqx.stacked_linear import StackedLinearSpec
+
+    names = ("part_abc", "part_d")
+    groups = ((0, 1, 2), (3,))
+    desc = StackedLinearSpec(names, ("column",) * 4, shard_groups=groups)
+    assert desc.shard_groups == groups
+    for bad in (((0, 1), (3,)), ((0, 1), (1, 2)), ((2, 1), (0,)), ((0, True), (2,)),
+                ((0,), (1, 1)), ((), (0, 1, 2)), ((0, 1, 2),), ((0,), (1,))):
+        with pytest.raises(ValueError):
+            StackedLinearSpec(names, ("column",) * 3, shard_groups=bad)
+    pair = [LeafSpec(name, out_pad=128) for name in names]
+    with pytest.raises(ValueError, match="ambiguous"):
+        tp_spans.infer_shard_groups((16, 16, 96), pair)
+    with pytest.raises(ValueError):
+        tp_spans.infer_shard_groups((16, 16, 256), pair)
+    assert tp_spans.infer_shard_groups((16, 16, 128), pair) == ((0, 1), (2,))
+    pair[0].logical_shape = (128, 32)
+    assert tp_spans.infer_shard_groups((16, 16, 96), pair) == ((0, 1), (2,))
+    assert tp_spans.partition_segments((2048, 2048, 4096), ("column",) * 3, 1, 4) == (
+        (512, 512), (2560, 512), (5120, 1024))
+
+    for widths in ((512, 512, 1024), (1024,)):
+        args, path, tensors = trellis(tmp_path, d=128, n=sum(widths), stored=True)
+        leaf = args[0]
+        for size in (1, 2, 4):
+            for rank in range(size):
+                segments = partition_segments(widths, ("column",) * len(widths), rank, size)
+                ranges = tuple((start, start + n) for start, n in segments)
+                expected = {k: ops.load_shard(tensors[k], tensors[k], leaf, k, v, 1, ranges)
+                            for k, v in ops.wire_kinds(leaf).items()}
+                expected["bias"] = torch.cat([tensors["bias"][a:b] for a, b in ranges])
+                check(args, path, expected, axis="col", segments=segments)

@@ -14,29 +14,30 @@ from .spec import load_and_validate_checkpoint, validate_raw_quant_config
 from .spec_ext import (COMPAT_QUANT_METHOD, LEAF_TRELLIS_FORMATS, NATIVE_FORMATS,
                        PAD_TENSOR_PREFIXES, QUANT_METHOD, TORCH_TO_WIRE_DTYPE,
                        extract_leaf_suffix, is_pad_key)
-from .stacked_linear import StackedLinearSpec, lookup_stacked_linear
+from .stacked_linear import lookup_stacked_linear
 
 
 def _components(layer, prefix, mapping, leaves):
     parent, dot, name = prefix.rpartition(".")
     spec = lookup_stacked_linear(layer)
-    if spec is None:
-        if isinstance(layer, linear.QKVParallelLinear):
-            spec = StackedLinearSpec(("q_proj", "k_proj", "v_proj"), ("column", "kv", "kv"), "qkv")
-        elif isinstance(layer, linear.MergedColumnParallelLinear):
-            defaults = {"gate_up_proj": ("gate_proj", "up_proj"), "w13": ("w1", "w3")}
-            names = tuple(mapping.get(name) or defaults.get(name, (name,)))
-            spec = StackedLinearSpec(names, ("column",) * len(names), "merged")
-        else:
-            return [prefix], None
-        if prefix in leaves and spec.components != (name,):
-            if any(parent + dot + part in leaves for part in spec.components):
-                kind = "QKV" if spec.kind == "qkv" else "merged"
-                raise ValueError(f"{prefix} ambiguous fused and split {kind} leaves")
-            if leaves[prefix].quant_format in NATIVE_FORMATS:
-                raise NotImplementedError(f"{prefix} unsupported fused native projection")
-            return [prefix], StackedLinearSpec((name,), ("column",), spec.kind)
-    return [parent + dot + part for part in spec.components], spec
+    if spec is not None:
+        return [parent + dot + part for part in spec.components], dict(
+            partition_modes=spec.partition_modes, shard_id_map=spec.shard_id_map, shard_groups=spec.shard_groups)
+    if isinstance(layer, linear.QKVParallelLinear):
+        kind, parts = "QKV", ("q_proj", "k_proj", "v_proj")
+    elif isinstance(layer, linear.MergedColumnParallelLinear):
+        defaults = {"gate_up_proj": ("gate_proj", "up_proj"), "w13": ("w1", "w3")}
+        kind, parts = "merged", mapping.get(name) or defaults.get(name, (name,))
+    else:
+        return [prefix], None
+    names = [parent + dot + part for part in parts]
+    if prefix in leaves and names != [prefix]:
+        if any(n in leaves for n in names):
+            raise ValueError(f"{prefix} ambiguous fused and split {kind} leaves")
+        if leaves[prefix].quant_format in NATIVE_FORMATS:
+            raise NotImplementedError(f"{prefix} unsupported fused native projection")
+        names = [prefix]
+    return names, {}
 
 
 def _ring_method(layer, leaf, tied):
@@ -249,13 +250,11 @@ class PqxConfig(QuantizationConfig):
         elif trellis:
             if len(trellis) != len(names):
                 raise ValueError(f"{prefix} mixed trellis and unquantized components")
-            method = PqxLinearMethod(trellis, is_lm_head=head, prefix=prefix, config=self,
-                                     partition_modes=stacked.partition_modes if stacked else None,
-                                     shard_id_map=stacked.shard_id_map if stacked else None)
+            method = PqxLinearMethod(trellis, is_lm_head=head, prefix=prefix, config=self, **(stacked or {}))
         else:
             method = None if head else linear.UnquantizedLinearMethod()
         self._claimed_leaves.update(names)
-        if stacked or native:
+        if stacked is not None or native:
             self._claimed_modules.add(prefix)
         return method
 

@@ -29,6 +29,41 @@ def pad_128(n):
     return (n + PAD_TO - 1) // PAD_TO * PAD_TO
 
 
+def validate_shard_groups(groups, num_leaves, num_partitions):
+    require(isinstance(groups, Sequence) and len(groups) == num_leaves > 0 and
+            all(isinstance(g, Sequence) and g and all(type(j) is int for j in g) for g in groups),
+            "expected one nonempty integer shard group per leaf")
+    groups = tuple(map(tuple, groups))
+    require(tuple(j for g in groups for j in g) == tuple(range(num_partitions)),
+            "shard_groups must cover all partitions in order")
+    return groups
+
+
+def infer_shard_groups(full_widths, leaf_specs):
+    require(full_widths and leaf_specs and all(type(n) is int and n > 0 for n in full_widths),
+            "invalid shard widths or leaves")
+    # Each reachable end has a unique predecessor, or None for multiple paths.
+    paths = [{0: 0}]
+    for leaf in leaf_specs:
+        ends = {}
+        for start, previous in paths[-1].items():
+            total = 0
+            for end in range(start + 1, len(full_widths) + 1):
+                total += full_widths[end - 1]
+                if (total == leaf.logical_shape[1] if leaf.logical_shape else pad_128(total) == leaf.out_pad):
+                    ends[end] = start if previous is not None and end not in ends else None
+        paths.append(ends)
+    end = len(full_widths)
+    require(end in paths[-1], "no shard_groups match the checkpoint widths")
+    require(paths[-1][end] is not None, "ambiguous widths, specify shard_groups")
+    groups = []
+    for ends in reversed(paths[1:]):
+        start = ends[end]
+        groups.append(tuple(range(start, end)))
+        end = start
+    return tuple(reversed(groups))
+
+
 def require_tp(rank, size):
     require(type(size) is int and size >= 1 and type(rank) is int and 0 <= rank < size,
             f"invalid tp_rank={rank} tp_size={size}")

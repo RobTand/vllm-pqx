@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from typing import Literal, get_args
 
+from .tp_spans import validate_shard_groups
+
 PartitionMode = Literal["column", "kv", "replicated", "row"]
 
 
@@ -12,9 +14,13 @@ class StackedLinearSpec:
     partition_modes: tuple[PartitionMode, ...]
     kind: str = "custom"
     shard_id_map: dict[object, int] | None = None
+    shard_groups: tuple[tuple[int, ...], ...] | None = None
 
     def __post_init__(self):
-        if not self.components or len(self.components) != len(self.partition_modes):
+        if self.shard_groups is not None:
+            groups = validate_shard_groups(self.shard_groups, len(self.components), len(self.partition_modes))
+            object.__setattr__(self, "shard_groups", groups)
+        elif not self.components or len(self.components) != len(self.partition_modes):
             raise ValueError("components and partition_modes must have the same nonzero length")
         if any(mode not in get_args(PartitionMode) for mode in self.partition_modes):
             raise ValueError("invalid partition_modes")
