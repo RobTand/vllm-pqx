@@ -21,6 +21,10 @@ class _Projection(NamedTuple):
     path: str
     sides: str
     gain: float
+    ext_plan: object | None = None
+    ext_mod: object | None = None
+    has_mma: bool = False
+    max_rows: int = 0
 
 
 def _buffers(layer, i):
@@ -127,7 +131,9 @@ class PqxLinearMethod(LinearMethodBase):
         self.in_pad, self.params_dtype = ops.pad_128(self.d), params_dtype
         self.slices, self.expected = [], {}
         for i, (s, n) in enumerate(zip(self.leaf_specs, self.ns)):
-            kinds = ops.wire_kinds(s)
+            kinds = ops.wire_kinds(s, allow_extended_half=True)
+            if ops.is_extended_half_rate(s):
+                ops.require_ext_rates_dims(self.in_pad, n)
             self.slices.append(self._partition(layer, s, widths if fused else (n,),
                                                self.partition_modes if fused else (modes[i],)))
             for kind, norm in kinds.items():
@@ -182,9 +188,18 @@ class PqxLinearMethod(LinearMethodBase):
                     u, v = factors.suh_f16, factors.svh_f16
                     setattr(layer, f"_pqx_suh_{i}", u)
                     setattr(layer, f"_pqx_svh_{i}", v)
-            if path in ("fused", "reconstruct"):
+            ext_args = ()
+            if path != "zero" and ops.is_extended_half_rate(s):
+                wide = path == "fp32_fallback"
+                ext_args = ops.prepare_ext_rates(b, u, v, s.bits_per_weight, self.in_pad, n, sides=sides, wide=wide)
+                if wide:
+                    path = "ext_rates_wide"
+                else:
+                    path = "ext_rates" if sides in ("in_out", "in_only") else "ext_rates_reconstruct"
+            elif path in ("fused", "reconstruct"):
                 probe = b.new_empty((0, self.in_pad), dtype=torch.half)
                 ops._operands(probe, b, u, v, n, s.bits_per_weight)
+            if path in ("fused", "reconstruct", "ext_rates", "ext_rates_reconstruct"):
                 values = u.float().abs()
                 peak = values if peak is None else torch.maximum(peak, values)
             force_fp32 = safe or self.is_lm_head or gain != 1 or s.name.endswith((".down_proj", ".o_proj"))
@@ -193,7 +208,7 @@ class PqxLinearMethod(LinearMethodBase):
                                         has_int8_prefill=path == "fused" and
                                         getattr(ops.get_ext(), "HAS_INT8_PREFILL", False))
             self.plan.append(_Projection(float(s.bits_per_weight), n, hint.out_dtype == "fp32",
-                                         hint.prefill, path, sides, gain))
+                                         hint.prefill, path, sides, gain, *ext_args))
         layer.register_buffer("_pqx_suh_abs", peak, persistent=False)
         layer.register_buffer("_pqx_suh_max", None if peak is None else peak.amax().clamp(min=1.0), persistent=False)
         if layer.trellis.is_cuda:
@@ -238,10 +253,16 @@ class PqxLinearMethod(LinearMethodBase):
             if plan.path == "zero":
                 outputs.append(original.new_zeros((x.shape[0], n)))
                 continue
-            wide = plan.path == "fp32_fallback"
-            args = (original if wide else x, *_buffers(layer, i))
+            wide = plan.path in ("fp32_fallback", "ext_rates_wide")
+            activation = original if wide else x
+            b, u, v = _buffers(layer, i)
+            args = (activation, b, u, v)
             fp32 = plan.fp32 or scale is not None
-            if plan.path != "fused":
+            if plan.path in ("ext_rates", "ext_rates_reconstruct", "ext_rates_wide"):
+                y = ops.ext_rates_forward(activation, plan.ext_plan, u, v, n, sides=plan.sides,
+                                          fp32=fp32, has_mma=plan.has_mma, max_rows=plan.max_rows, wide=wide,
+                                          ext=plan.ext_mod, allow_serve=plan.path == "ext_rates")
+            elif plan.path != "fused":
                 y = kernel.pqx_reconstruct_fwd(*args, plan.sides)[:, :n]
             elif not torch.compiler.is_compiling() and x.shape[0] <= ops.MAX_DECODE_ROWS:
                 y = kernel.pqx_gemm_fwd(*args, fp32, n)

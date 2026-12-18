@@ -26,8 +26,11 @@ See [third-party notices](THIRD_PARTY_NOTICES.md).
 
 - Dense layers support `mul1`, its `exl3` alias, and `rtq1` at strict rates.
   Keep tensor-parallel splits aligned to 128 elements. Trellis rotations
-  other than `in_out` and the wide-range BF16 scale fallback require
-  `reconstruct_slice` in the active extension, including `pqx_ext`.
+  other than `in_out` and the wide-range BF16 scale fallback at strict rates
+  require `reconstruct_slice` in the active extension.
+- Dense `rtq1` also supports `extended_half_rates` (4.5, 5.5 and 6.5) with
+  `ExtRatesPlan` in `pqx_ext >= 0.2.0`. Each input and output dimension
+  must be in `1..32768`. See the [source status](docs/PQX_SPEC_v1.0.md#runtime-support).
 - The plugin delegates native FP8 and FP4 linears to vLLM. Rotated layers
   apply the transforms on the specified sides. Packed native projections
   and MXFP8 E5M2 have no delegate. Token embeddings support `mul1_ring`.
@@ -37,7 +40,7 @@ See [third-party notices](THIRD_PARTY_NOTICES.md).
   one GPU architecture each. Multi-architecture, ROCm and Metal builds
   for mixed-rate MoE are unavailable. The plugin reports
   `get_min_capability() == 80`. MPS does not support `.double()`.
-- The reader rejects `rtq2`, `period16_mask`, `extended_half_rates` and
+- The reader rejects `rtq2`, `period16_mask`, `arbitrary_period16_mask` and
   `split_gate_up_k` capability requests. Call
   `config.verify_complete_consumption(model)` after loading to check model
   parameters against the checkpoint.

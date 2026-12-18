@@ -6,14 +6,18 @@ from types import SimpleNamespace
 import torch
 from torch import Tensor
 
-from ._runtime import get_ext, get_mixed_moe_ext
+from ._runtime import get_ext, get_ext_rates_ext, get_mixed_moe_ext
 from .ring import EmbedRingSpec, PqxRingEmbeddingMethod
-from .spec_ext import (DEFAULT_TRELLIS_ROTATION, LEAF_TRELLIS_FORMATS, MUL1_MULTIPLIER, PAD_TO,
-                       QUANT_FORMAT_RTQ1, QUANT_FORMAT_RTQ2, STRICT_RATES, TILE,
-                       reconstruct_rotated_forward, rotation_tokens)
+from .spec_ext import (DEFAULT_TRELLIS_ROTATION, EXTENDED_HALF_RATES, HALF_MASK, LEAF_TRELLIS_FORMATS,
+                       MUL1_MULTIPLIER, PAD_TO, QUANT_FORMAT_RTQ1, QUANT_FORMAT_RTQ2, SIDES, STRICT_RATES,
+                       TILE, reconstruct_rotated_forward, require, rotation_tokens)
 from .tp_spans import pad_128
 
 MAX_RECONSTRUCT_SLICE_N = 32768
+EXT_RATES_GEMV_MAX_ROWS = 8
+EXT_RATES_PLAN_MAX_ROWS = 16
+EXT_RATES_MAX_DIM = 32768
+EXT_RATES_SERVING_K2 = (9, 11, 13)
 MAX_DECODE_ROWS = 144
 CAPTURE_SIZES = (1, 2, 3, 4, 8, 16, 32, 48, 64, 80, 96, 112, 128)
 RESCALE_MODES = ("auto", "clamp", "off")
@@ -28,12 +32,30 @@ def unpack_bitfield_signs(tensor):
     return 1.0 - expanded.to(torch.float16) * 2.0
 
 
-def wire_kinds(s):
+def is_extended_half_rate(s):
+    return type(s.bits_per_weight) in (int, float) and s.bits_per_weight in EXTENDED_HALF_RATES
+
+
+def wire_kinds(s, *, allow_extended_half=False):
     tokens = rotation_tokens(s.name, s.rotation, DEFAULT_TRELLIS_ROTATION)
-    if (s.quant_format not in LEAF_TRELLIS_FORMATS or s.quant_format == QUANT_FORMAT_RTQ2
-            or s.trellis_suffix not in ("trellis", "ext.trellis") or s.bits_per_weight not in STRICT_RATES
-            or (tokens and s.quant_format != QUANT_FORMAT_RTQ1)
-            or (s.quant_format == QUANT_FORMAT_RTQ1 and s.trellis_suffix != "ext.trellis")):
+    extended = is_extended_half_rate(s)
+    plan = getattr(s, "plan", None)
+    if plan is not None:
+        masks = (HALF_MASK,) if extended else (0, HALF_MASK)
+        required = getattr(plan, "required_tokens", ())
+        require(getattr(plan, "period16_mask", None if extended else 0) in masks
+                and not {"period16_mask", "arbitrary_period16_mask"}.intersection(required),
+                f"{s.name} unsupported period16_mask")
+    elif extended:
+        require(getattr(s, "period16_mask", HALF_MASK) == HALF_MASK, f"{s.name} unsupported period16_mask")
+    if extended:
+        require(allow_extended_half and s.quant_format == QUANT_FORMAT_RTQ1
+                and (s.trellis_suffix, s.su_suffix, s.sv_suffix) == ("ext.trellis", "suh", "svh"),
+                f"{s.name} extended half rates require dense rtq1 with ext.trellis, suh and svh")
+    elif (s.quant_format not in LEAF_TRELLIS_FORMATS or s.quant_format == QUANT_FORMAT_RTQ2
+          or s.trellis_suffix not in ("trellis", "ext.trellis") or s.bits_per_weight not in STRICT_RATES
+          or (tokens and s.quant_format != QUANT_FORMAT_RTQ1)
+          or (s.quant_format == QUANT_FORMAT_RTQ1 and s.trellis_suffix != "ext.trellis")):
         raise ValueError(f"{s.name} unsupported format, rotation or rate")
     return {"trellis": "trellis", s.su_suffix: "suh", s.sv_suffix: "svh", "mul1": "mul1"}
 
@@ -89,6 +111,103 @@ def _operands(x, trellis, suh, svh, out_n, k=None):
 
 def _output(x, n, fp32):
     return x.new_empty((x.shape[0], n), dtype=torch.float32 if fp32 else torch.float16)
+
+
+def _info(obj):
+    query = getattr(obj, "info", None)
+    info = query() if callable(query) else None
+    return info if isinstance(info, dict) else {}
+
+
+def ext_rates_has_mma(ext, plan=None) -> bool:
+    info = _info(plan)
+    if "has_mma" not in info:
+        rates = getattr(ext, "_ext_rates", None)
+        info = _info(rates) if callable(getattr(rates, "info", None)) else _info(ext).get("ext_rates")
+    return isinstance(info, dict) and not info.get("is_hip", 0) and bool(info.get("has_mma", 0))
+
+
+def require_ext_rates_dims(in_pad, out_n):
+    require(all(type(n) is int and 1 <= n <= EXT_RATES_MAX_DIM for n in (in_pad, out_n))
+            and in_pad % PAD_TO == 0,
+            f"ExtRatesPlan requires in_pad and out_n in 1..{EXT_RATES_MAX_DIM} and in_pad divisible by {PAD_TO}")
+
+
+def prepare_ext_rates(trellis, suh, svh, k, in_pad, out_n, *, sides, wide=False):
+    require_ext_rates_dims(in_pad, out_n)
+    require(sides in SIDES, f"Invalid rotation sides {sides}")
+    require(type(k) in (int, float) and k in EXTENDED_HALF_RATES, f"ExtRatesPlan does not support K={k}")
+    require(isinstance(trellis, Tensor), "ExtRatesPlan requires a trellis tensor")
+    k2 = round(2 * float(k))
+    out_pad = pad_128(out_n)
+    dtype = torch.bfloat16 if wide else torch.half
+    _check(trellis, "trellis", trellis, torch.int16, (in_pad // TILE, out_pad // TILE, 8 * k2))
+    _check(suh, "suh", trellis, dtype, (in_pad,))
+    _check(svh, "svh", trellis, dtype, (out_pad,))
+    ext = get_ext_rates_ext()
+    serving = getattr(ext, "is_serving_k2", None)
+    require(k2 in EXT_RATES_SERVING_K2 and (not callable(serving) or serving(k2)),
+            f"ExtRatesPlan cannot serve k2={k2}")
+    # Reconstruction uses only the packed weights. Keep wide scales outside the FP16 plan.
+    if wide:
+        suh, svh = torch.ones(in_pad, dtype=torch.half, device=trellis.device), None
+    plan = ext.ExtRatesPlan(trellis=trellis, suh=suh, svh=svh, k2=k2, in_features=in_pad, out_features=out_n,
+                            has_out_had=not wide and sides == "in_out", max_rows=EXT_RATES_PLAN_MAX_ROWS,
+                            out_scale=1.0, out_scale2=1.0)
+    max_rows = _info(plan).get("max_rows", EXT_RATES_PLAN_MAX_ROWS)
+    require(type(max_rows) is int and 1 <= max_rows <= EXT_RATES_PLAN_MAX_ROWS,
+            f"Invalid ExtRatesPlan max_rows={max_rows}")
+    return plan, ext, ext_rates_has_mma(ext, plan), max_rows
+
+
+def ext_rates_forward(x, ext_plan, suh, svh, out_n, *, sides, fp32, has_mma, max_rows,
+                      wide=False, ext=None, allow_serve=True):
+    m, in_pad = x.shape
+    out_pad = pad_128(out_n)
+    out_dtype = torch.float32 if fp32 or wide else torch.half
+    if not m:
+        return x.new_empty((0, out_n), dtype=out_dtype)
+    rotate_in = sides in ("in_out", "in_only")
+    rotate_out = sides in ("in_out", "out_only")
+    if allow_serve and not wide and rotate_in:
+        if m <= min(EXT_RATES_GEMV_MAX_ROWS, max_rows):
+            out = x.new_empty((m, out_n), dtype=out_dtype)
+            ext_plan.gemv(x, out)
+            return out
+        if has_mma:
+            out = x.new_empty((m, out_n), dtype=out_dtype)
+            for start in range(0, m, max_rows):
+                end = min(m, start + max_rows)
+                ext_plan.mma(x[start:end], out[start:end])
+            return out
+
+    # The raw input reaches had_r_128 directly on this path.
+    if rotate_in and not wide:
+        _check(x, "x", suh, torch.half, (m, suh.numel()))
+    # reconstruct writes W_inner without rotations or scales.
+    w = x.new_empty((in_pad, out_pad), dtype=torch.half)
+    if w.data_ptr() % 16:
+        w = w.clone()
+    ext_plan.reconstruct(w, 0, None, False)
+    had_ext = None
+
+    def had(t, pre=None, post=None):
+        nonlocal had_ext
+        had_ext = had_ext or (ext if hasattr(ext, "had_r_128") else get_ext())
+        result = torch.empty_like(t)
+        had_ext.had_r_128(t, result, pre, post, 1.0)
+        return result
+
+    if wide:
+        xh = x.float() * suh.float()
+        y = torch.mm(had(xh) if rotate_in else xh, w.float())
+        y = (had(y) if rotate_out else y) * svh.float()
+    else:
+        xh = had(x, pre=suh) if rotate_in else x * suh
+        y = torch.mm(xh.float(), w.float()) if fp32 else torch.mm(xh, w)
+        y = had(y, post=svh) if rotate_out else y * (svh.float() if fp32 else svh)
+    del w
+    return y[:, :out_n].contiguous() if out_n < out_pad else y
 
 
 def pqx_gemm_fwd(x: Tensor, trellis: Tensor, suh: Tensor, svh: Tensor,

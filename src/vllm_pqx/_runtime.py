@@ -47,6 +47,17 @@ def get_ext():
     return exllamav3_ext
 
 
+def get_ext_rates_ext():
+    _seed_int8_gemv_env()
+    try:
+        import pqx_ext
+        if hasattr(pqx_ext, "ExtRatesPlan"):
+            return pqx_ext
+    except ImportError:
+        pass
+    raise ImportError("Install pqx_ext >= 0.2.0 for extended half-rate (4.5/5.5/6.5) ExtRatesPlan support")
+
+
 def get_mixed_moe_ext():
     _seed_int8_gemv_env()
     try:

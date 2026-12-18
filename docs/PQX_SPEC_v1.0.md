@@ -279,12 +279,12 @@ Every compliant PQX reader **MUST** perform a `must_understand` preflight **befo
 | `pad_tensors` | N/A (loader) | N/A (loader) | Supported | The loader skips pads. |
 | `per_expert_mixed_k` | CUDA only (`OptionBMoePlan`) | CUDA + ROCm wave32 (`OptionBMoePlan`) | Supported | Decode and single-sort prefill. |
 | `split_gate_up_k` | No | No | Rejected | Planned. |
-| `rtq1` | Partial, strict-rate `in_out` only, no `reconstruct_slice` | Partial, adds `reconstruct_slice` and `ExtRatesPlan` for `4.5/5.5/6.5`, no `period16_mask` | Supported for strict rates | Other rotation sides and the wide-range `bf16` fallback require `reconstruct_slice`. Plugin integration of `ExtRatesPlan` is planned. |
-| `extended_half_rates` | No | Yes, `ExtRatesPlan` for `4.5/5.5/6.5` on CUDA + ROCm wave32 | Rejected | In/out features `1..32768`; MMA is CUDA-only. Plugin integration is planned. |
+| `rtq1` | Partial, strict-rate `in_out` only, no `reconstruct_slice` | Partial, adds `reconstruct_slice` and `ExtRatesPlan`, no `period16_mask` | Dense linear at strict rates and `4.5/5.5/6.5` | At strict rates, rotations other than `in_out` and the wide-range `bf16` fallback require `reconstruct_slice`. |
+| `extended_half_rates` | No | `ExtRatesPlan` on CUDA and ROCm wave32 | Dense linear only, `4.5/5.5/6.5` with `pqx_ext >= 0.2.0` | Input and output features must be in `1..32768`. For `in_out` and `in_only`, use `gemv` up to 8 rows within the plan limit, then chunked `mma` on CUDA with `has_mma == 1`. Use `reconstruct` and matrix multiplication for prefill without MMA, and for all `out_only`, `none` and wide-range `bf16` calls. |
 | `period16_mask` | No | No | Rejected | Planned for the 15 nonzero canonical masks, including `K=7.5`. |
 | `arbitrary_period16_mask` | No | No | Rejected | Reserved for future support. |
-| `custom_rotation` | Partial, native FP8/FP4 via wrapper, no `reconstruct_slice` for trellis | Yes, `reconstruct_slice` and `ExtRatesPlan` with `in_only` at `4.5/5.5/6.5` | Supported | Native wrapper and trellis via `reconstruct_slice`. (`in_only` is discouraged for trellis leaves; see §6.1.) |
-| `bf16_scales` | Partial, plugin factors in-range scales, no `reconstruct_slice` | Yes, `reconstruct_slice` enables wide-range fallback | Supported | The plugin factors scales. Wide-range fallback requires `reconstruct_slice`. |
+| `custom_rotation` | Partial, native FP8/FP4 via wrapper, no `reconstruct_slice` for trellis | Yes, `reconstruct_slice` and `ExtRatesPlan` | Supported | The plugin uses a native wrapper, `reconstruct_slice` at strict rates or `ExtRatesPlan` at extended half rates. See §6.1 for `in_only`. |
+| `bf16_scales` | Partial, plugin factors in-range scales, no `reconstruct_slice` | Yes, both reconstruction methods support wide ranges | Supported | The plugin factors scales. Wide ranges use `reconstruct_slice` at strict rates or `ExtRatesPlan.reconstruct` at extended half rates. |
 | `native_fp8_fp4` | N/A (delegated) | N/A (delegated) | Supported | `fp8_e4m3`, `mxfp8_e4m3`, `mxfp4`, `nvfp4`. The plugin rejects `mxfp8_e5m2` and stacked or merged native projections. |
 | `rtq2` | No | No | Rejected | Reserved for Phase 3. |
 
@@ -426,6 +426,8 @@ Writers **MUST** use `mask(p)` unless they declare both `period16_mask` and `arb
 | Extended half `{4.5, 5.5, 6.5}` | `floor(K)` | `0xAAAA` | `72, 88, 104` | `.ext.trellis` | `"rtq1"`, `"extended_half_rates"` |
 | Other canonical fractions (including `7.5`) | `1..7` | `mask(p)` | `16*ka + p` | `.ext.trellis` | `"rtq1"`, `"period16_mask"` |
 | Non-canonical spread | `1..7` | `m != mask(popcount(m))` | `16*ka + popcount(m)` | `.ext.trellis` | `"rtq1"`, `"period16_mask"`, `"arbitrary_period16_mask"` |
+
+For dense `rtq1`, the plugin uses `ExtRatesPlan` only for `k2 = 2 * K` in `{9, 11, 13}`, `period16_mask == 0xAAAA` and input and output dimensions in `1..32768`. It rejects `K = 7.5` and other extended masks.
 
 ### 5.3 PLE / N-gram Sidecar `__metadata__`
 
