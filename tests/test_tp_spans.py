@@ -150,6 +150,14 @@ def test_fused(tmp_path, widths, modes, rank, size, replicas, want):
                for a, b in zip(spans, spans[1:]))
 
 
+@pytest.mark.parametrize("padded_bias", [False, True])
+def test_unrotated_aligned_tail(tmp_path, padded_bias):
+    args, path, tensors = trellis(tmp_path, n=384, logical=(256, 336), rotated=False, padded_bias=padded_bias)
+    expected = dict(tensors, trellis=tensors["trellis"][:, 16:24], svh=tensors["svh"][256:384],
+                    bias=tensors["bias"][256:384 if padded_bias else 336])
+    check(args, path, expected, axis="col", offset=256, width=80)
+
+
 def test_unrotated_tiles(tmp_path):
     args, path, tensors = trellis(tmp_path, fmt="rtq1", rotated=False)
     expected = dict(tensors, svh=tensors["svh"][16:32], bias=tensors["bias"][16:32])

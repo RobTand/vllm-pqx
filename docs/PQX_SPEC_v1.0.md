@@ -482,7 +482,7 @@ Field values:
 - `block_size`: `128` (standard trellis; `256` for `mul1_ring` `embed` groups); `0` when `kind == "none"`; reserved: `64`, `256`, `512`. Must be `> 0` when `kind != "none"`.
 - `sides` (wire token / symbolic shorthand):
   - `"in_out"` (`R_IN_OUT`) — both input and output rotations active (default for `mul1`).
-  - `"in_only"` (`R_IN_ONLY`) — input rotation active only (`H_out = I`). This `rtq1` mode removes the output Hadamard transform during decode. Empirically, `in_only` showed severe degradation (`1/114` vs. `in_out` in 4B testing; metric and prompt set are outside this wire spec) and is discouraged for trellis leaves.
+  - `"in_only"` (`R_IN_ONLY`) — input rotation active only (`H_out = I`). This `rtq1` mode removes the output Hadamard transform during decode. In 4B tests, `in_only` showed degradation (`1/114` vs. `in_out`). The metric and prompt set are outside this wire spec. We discourage `in_only` for trellis leaves.
   - `"out_only"` (`R_OUT_ONLY`) — output rotation active only (`H_in = I`).
   - `"none"` (`R_NONE`) — no rotation (`H_in = H_out = I`; requires `kind == "none"`, `block_size == 0`).
 - `scale_dtype`: `"fp16"` | `"bf16"` (requires `"bf16_scales"`) | `"none"` (no `suh`/`svh` tensors; valid for unrotated native leaves, forbidden for trellis leaves that carry `suh`/`svh`). Note that an unrotated `rtq1` leaf keeping diagonal `F16` scales uses `{"kind": "none", "block_size": 0, "sides": "none", "scale_dtype": "fp16"}`.
@@ -563,11 +563,11 @@ sub-slice needs `in_pad // 16` spans. A full-width slice needs one. Native
 weights use `[out_f, in_f]` order, so a `col` slice is contiguous. Only the
 scales and bias on the split axis are sliced. Global scales and markers stay whole.
 
-For a partial slice, both offset and width **MUST** be multiples of the largest
-applicable unit, except a final trellis slice whose offset is aligned and that
-ends at the logical dimension `dim` (when its width is not a multiple of that
-unit, `plan_leaf_spans` extends it to the stored 128-padded boundary, while a
-`bias` stored at `[dim]` still ends at `dim`). Use 128 for a rotated axis or
+For a partial slice, the offset **MUST** be a multiple of the largest applicable
+unit. The width **MUST** also be a multiple of that unit unless the trellis
+slice ends at the logical dimension `dim`. For every such final slice, even
+one with an aligned width, `plan_leaf_spans` reads to the stored 128-padded
+boundary. A `bias` stored at `[dim]` still ends at `dim`. Use 128 for a rotated axis or
 block-scaled `fp8_e4m3`, 16 for an unrotated trellis axis, 32 for `mxfp8` and
 `mxfp4` inputs, and 16 for `nvfp4` inputs. Other native axes use one element.
 
