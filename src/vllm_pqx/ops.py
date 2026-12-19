@@ -79,17 +79,26 @@ def wire_kinds(s, *, allow_extended_half=False):
     return {"trellis": "trellis", s.su_suffix: "suh", s.sv_suffix: "svh", "mul1": "mul1"}
 
 
+def validate_mul1(t, name):
+    if t.dtype != torch.int32 or t.is_neg() or any(step < 0 for step in t.stride()):
+        raise ValueError(f"{name}.mul1 invalid dtype or negative view")
+    if t.ndim or t.view(torch.uint32).item() != MUL1_MULTIPLIER:
+        raise ValueError(f"{name}.mul1 invalid marker")
+
+
 def load_shard(param, t, s, kind, norm, dim, ranges):
     def select(axis, unit):
+        if len(ranges) == 1 and ranges[0] == (0, t.size(axis) * unit):
+            return t
         chunks = [t.narrow(axis, a // unit, (b - a) // unit) for a, b in ranges]
         return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=axis)
 
     bf16 = kind in ("suh", "svh") and s.rotation["scale_dtype"] == "bf16"
-    if t.dtype != (torch.bfloat16 if bf16 else WIRE_DTYPES[kind]) or t.is_neg() or any(step < 0 for step in t.stride()):
-        raise ValueError(f"{s.name}.{kind} invalid dtype or negative view")
     if kind == "mul1":
-        if t.ndim or t.view(torch.uint32).item() != MUL1_MULTIPLIER:
-            raise ValueError(f"{s.name}.mul1 invalid marker")
+        validate_mul1(t, s.name)
+    elif (t.dtype != (torch.bfloat16 if bf16 else WIRE_DTYPES[kind]) or t.is_neg()
+          or any(step < 0 for step in t.stride())):
+        raise ValueError(f"{s.name}.{kind} invalid dtype or negative view")
     elif kind == "trellis":
         if t.shape != (s.in_pad // TILE, s.out_pad // TILE, int(TILE * s.bits_per_weight)):
             raise ValueError(f"{s.name}.trellis invalid shape")
@@ -103,7 +112,10 @@ def load_shard(param, t, s, kind, norm, dim, ranges):
             t = select(0, unit)
         if unit == TILE:
             t = unpack_bitfield_signs(t)
-    t = t.to(device=param.device).contiguous()
+    if t.device != param.device:
+        t = t.to(device=param.device)
+    if not t.is_contiguous():
+        t = t.contiguous()
     return t.clone() if t.data_ptr() % 16 else t
 
 

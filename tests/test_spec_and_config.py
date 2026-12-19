@@ -345,7 +345,7 @@ def test_bad_header(tmp_path, case):
     if case == "size":
         path.write_bytes(struct.pack("<Q", 100_000_001))
     elif case == "duplicate":
-        data = b'{"a":{},"a":{}}'
+        data = b'{"a":{},"b":{},"b":{},"a":{}}'
         path.write_bytes(struct.pack("<Q", len(data)) + data)
     elif case == "trailing":
         path.write_bytes(path.read_bytes() + b"!")
@@ -353,8 +353,58 @@ def test_bad_header(tmp_path, case):
         path.write_bytes(b"bad")
     else:
         shard(path, dense(), lambda h: h[NAME + ".svh"].update(shape=[-1 if case == "negative" else 1]))
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="^duplicate key b$" if case == "duplicate" else None):
         spec.load_and_validate_checkpoint(tmp_path)
+
+
+def test_short_header_reads(tmp_path):
+    path = tmp_path / MODEL
+    size = shard(path, dense())
+    with io.FileIO(path) as file:
+        short = SimpleNamespace(fileno=file.fileno, read=lambda n: file.read(min(n, 3)))
+        metadata, tensors, end = spec_ext.read_header(short)
+        assert not metadata and tensors == descriptors(dense())[NAME]["stored_tensors"]
+        assert end == file.tell() == path.stat().st_size - size
+
+
+@pytest.mark.parametrize("positioned", [True, False])
+def test_unbuffered_markers(tmp_path, monkeypatch, positioned):
+    path = tmp_path / MODEL
+    keys = [f"layer.{i}.mul1" for i in range(320)]
+    size = shard(path, dict.fromkeys(keys, ("I32", [], bytes.fromhex("2dd1dc83"))))
+    start = path.stat().st_size - size
+    offsets = []
+
+    class ShortFile(io.FileIO):
+        def read(self, n):
+            return super().read(min(n, 2))
+
+    def unbuffered(path, mode, buffering=-1):
+        assert buffering == 0
+        return ShortFile(path, mode)
+
+    if positioned and hasattr(os, "pread"):
+        pread = os.pread
+
+        def short_pread(fd, n, offset):
+            offsets.append(offset)
+            return pread(fd, min(n, 2), offset)
+
+        monkeypatch.setattr(os, "pread", short_pread)
+    else:
+        monkeypatch.delattr(os, "pread", raising=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", unbuffered)
+        tensors, end = spec._read_shard(path)
+        assert list(tensors) == keys and end == start
+        if hasattr(os, "pread"):
+            assert sorted(offsets) == list(range(start, start + size, 2))
+        with io.FileIO(path, "r+") as file:
+            for i in (300, 120):
+                file.seek(start + 4 * i + 3)
+                file.write(b"\0")
+                with pytest.raises(ValueError, match=rf"^layer\.{i}\.mul1 invalid marker$"):
+                    spec._read_shard(path)
 
 
 @pytest.mark.parametrize("case", ["duplicate", "absent", "map", "total", "sidecar"])
@@ -1212,6 +1262,24 @@ def test_external_table_binding(runtime, tmp_path, monkeypatch):
     cfg.mark_sidecar_bound(owner, keys)
     cfg.exclude_leaves([NAME], reason="not used")
     cfg.verify_complete_consumption(model, require_writes=True)
+
+
+def test_excluded_raw_keys(runtime, tmp_path):
+    cfg = configured(runtime, write(tmp_path))
+    with pytest.raises(ValueError, match="missing"):
+        cfg.exclude_leaves([NAME, "missing"], reason="unused")
+    assert not cfg._excluded_keys and not cfg._excluded_leaves
+    cfg.exclude_leaves([NAME], reason="unused")
+    cfg.apply_vllm_mapper(runtime.mapper({"model.": "mapped."}))
+    assert cfg._excluded_keys == dense().keys()
+    cfg.verify_complete_consumption(require_writes=True)
+    key = NAME + ".mul1"
+    cfg.record_write(key, "mapped.mul1")
+    with pytest.raises(ValueError, match="excluded") as error:
+        cfg.verify_complete_consumption()
+    assert key in str(error.value)
+    cfg.maybe_update_config(tmp_path)
+    assert not cfg._excluded_keys and not cfg._excluded_written
 
 
 def test_explicit_consumption(runtime, tmp_path):

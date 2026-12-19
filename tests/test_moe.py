@@ -711,6 +711,28 @@ def test_invalid_shapes(runtime):
         load(layer, make_method(layer))
 
 
+def test_expert_markers(runtime, tmp_path, monkeypatch):
+    from vllm_pqx import ops
+
+    cfg = configured(runtime, write(tmp_path, expert_data()))
+    layer = runtime.experts()
+    method = cfg.get_quant_method(layer, PREFIX)
+    create(layer, method)
+    marker = torch.tensor(-2082680531, dtype=torch.int32)
+    for bad in (marker.long(), marker + 1, marker.reshape(1), torch._neg_view(marker)):
+        with pytest.raises(ValueError, match=r"\.mul1 invalid"):
+            send(layer, 0, "w1", "mul1", bad)
+    assert not cfg.written_keys and not method.loaded
+    monkeypatch.setattr(ops, "load_shard", lambda *args: pytest.fail("unexpected marker copy"))
+    for expert in range(2):
+        for role, proj in zip(("w1", "w3", "w2"), DEFAULT):
+            assert send(layer, expert, role, "mul1", marker)
+            assert (role, "mul1", expert) in method.loaded
+            group = "w2" if role == "w2" else "w13"
+            assert cfg.written_keys[f"{PREFIX}.{expert}.{proj}.mul1"] == (f"{PREFIX}.{group}_mul1", role)
+    assert not any("_mul1_" in name for name, _ in layer.named_buffers(remove_duplicate=False))
+
+
 def test_expert_writes(runtime, tmp_path, kernels):
     cfg = configured(runtime, write(tmp_path, expert_data()))
     layer = runtime.experts()
