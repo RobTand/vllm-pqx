@@ -1669,9 +1669,10 @@ SUMMARY = dict(quant_method="pqx", bits=3, format_version="1.0", codebook="mul1"
                must_understand=[])
 BAD_SIDECARS = ([], "a.safetensors", ["../a.safetensors"], ["/abs/a.safetensors"], ["e//a.safetensors"],
                 ["./a.safetensors"], ["e/../a.safetensors"], ["e\\a.safetensors"], ["a.bin"], ["e/"],
-                ["a.safetensors", "a.safetensors"], [1], ["a\x00.safetensors"])
+                ["a.safetensors", "a.safetensors"], [1], ["a\x00.safetensors"],
+                ["e\n/../a.safetensors"], ["a.safetensors\n"], ["a\rb.safetensors"], ["a\x7f.safetensors"])
 BAD_COMPONENTS = ([], "vision", ["vision", "vision"], ["vis*"], ["vision[0]"], ["vision."], [".vision"], ["a..b"],
-                  [" vision"], ["vi sion"], [1])
+                  [" vision"], ["vi sion"], [1], ["vision\n"], ["vi\x00sion"], ["vi\x7fsion"])
 
 
 def tables(root, paths=ENGRAM, *, strict=False, changes=None, main=None):
@@ -1891,3 +1892,49 @@ def test_exclude_components(runtime, tmp_path):
     cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
     cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), "visionary.d")
     cfg.verify_complete_consumption()
+
+
+def test_sidecar_compat_and_rename_accounting(runtime, tmp_path, monkeypatch):
+    from importlib import metadata
+    from vllm_pqx.config import SidecarBinding, _resolve_sidecar
+
+    keys = frozenset(ple(tmp_path))
+    ck = spec.load_and_validate_checkpoint(tmp_path)
+    monkeypatch.setattr(metadata, "entry_points", lambda group: [])
+    # Single-table duck-typed checkpoint with only sidecar_spec (no sidecar_specs attribute).
+    duck = SimpleNamespace(has_ngram_sidecar=True, sidecar_spec=ck.sidecar_spec, leaves=ck.leaves)
+    assert _resolve_sidecar(str(tmp_path), duck, None) is None
+    binding = SidecarBinding("ple", keys, name="compat")
+    assert _resolve_sidecar(str(tmp_path), duck, binding) == binding
+    # Writable _sidecar_binding compatibility and pre-rename bound sidecar write accounting.
+    from vllm_pqx.delegate import NativeDelegationRegistry
+    cfg = runtime.config({})
+    cfg.checkpoint, cfg.native = ck, NativeDelegationRegistry(ck.must_understand)
+    cfg._sidecar_binding = binding
+    assert cfg._sidecar_binding == binding and dict(cfg.sidecar_bindings) == {"ple": binding}
+    cfg.mark_sidecar_bound("ple", keys)
+    assert cfg._sidecar_bound and all(cfg.written_keys[k] == ("ple", None) for k in keys)
+    cfg.apply_vllm_mapper(runtime.mapper({"ple.": "mapped_ple."}))
+    assert cfg._sidecar_binding.owner == "mapped_ple" and cfg._sidecar_bound
+    assert all(cfg.written_keys[k] == ("mapped_ple", None) for k in keys)
+    cfg._sidecar_binding = None
+    assert cfg._sidecar_binding is None and not cfg.sidecar_bindings and not cfg._sidecar_bound
+    # Multi-table checkpoint refused by single-table wrapper.
+    multi_root = tmp_path / "multi"
+    tables(multi_root)
+    multi = spec.load_and_validate_checkpoint(multi_root)
+    with pytest.raises(ValueError, match="at most one sidecar"):
+        _resolve_sidecar(str(multi_root), multi, None)
+    # excluded_leaves read-only property and weight mapper drops excluded raw keys.
+    extra = dense("vision.encoder.proj")
+    ex_root = tmp_path / "ex"
+    ex_root.mkdir()
+    write(ex_root, dense() | extra, extended=True, changes=dict(excluded_components=["vision"]))
+    ex_cfg = configured(runtime, ex_root)
+    assert dict(ex_cfg.excluded_leaves) == {"vision.encoder.proj": "excluded_component:vision"}
+    with pytest.raises(TypeError):
+        ex_cfg.excluded_leaves["x"] = "y"
+    ex_cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
+    stream = [(k, 1) for k in dense()] + [(k, 2) for k in extra]
+    mapped = list(ex_cfg.get_checkpoint_weight_mapper().apply(stream))
+    assert [k for k, _ in mapped] == list(dense())

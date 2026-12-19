@@ -58,24 +58,33 @@ def register_sidecar_binding(name, resolver):
     _SIDECAR_BINDINGS[name] = resolver
 
 
+def _sidecar_specs_of(ck):
+    specs = getattr(ck, "sidecar_specs", None)
+    if specs:
+        return tuple(specs)
+    table = getattr(ck, "sidecar_spec", None)
+    return (table,) if table is not None else ()
+
+
 def _resolve_sidecars(model_dir, ck, explicit):
     """Return the one binding of each n-gram table by owner. A resolver is called once per table and returns None
     for a table it does not bind. explicit is a binding, a resolver or a collection of them."""
     from importlib.metadata import entry_points
 
-    if not ck.sidecar_specs:
+    specs = _sidecar_specs_of(ck)
+    if not specs:
         return {}
     if explicit is None:
         entries = entry_points(group="vllm_pqx.sidecar_bindings")
         candidates = [*_SIDECAR_BINDINGS.values(), *(entry.load() for entry in entries)]
     else:
         candidates = list(explicit) if isinstance(explicit, (list, tuple, set, frozenset)) else [explicit]
-    owners = {table.prefix for table in ck.sidecar_specs}
+    owners = {table.prefix for table in specs}
     for candidate in candidates:
         require(callable(candidate) or getattr(candidate, "owner", None) in owners,
                 f"sidecar binding owner {getattr(candidate, 'owner', None)!r} names no table")
     bindings = {}
-    for table in ck.sidecar_specs:
+    for table in specs:
         owner = table.prefix
         found = [c(model_dir, table) if callable(c) else c if c.owner == owner else None for c in candidates]
         matches = [binding for binding in found if binding is not None]
@@ -87,6 +96,18 @@ def _resolve_sidecars(model_dir, ck, explicit):
                 and binding.tensor_keys == ck.leaves[owner].stored_tensors.keys(), f"{owner} sidecar binding mismatch")
         bindings[owner] = binding
     return bindings
+
+
+def _resolve_sidecar(model_dir, ck, explicit):
+    """Single-table compatibility wrapper over _resolve_sidecars. Returns the binding or None."""
+    specs = _sidecar_specs_of(ck)
+    require(len(specs) <= 1, "expected at most one sidecar table")
+    if not specs:
+        return None
+    try:
+        return _resolve_sidecars(model_dir, ck, explicit)[specs[0].prefix]
+    except NotImplementedError:
+        return None
 
 
 def _components(layer, prefix, mapping, leaves):
@@ -186,6 +207,11 @@ class PqxConfig(QuantizationConfig):
         register_auxiliary_group(spec, registry=self._auxiliary_groups)
 
     @property
+    def excluded_leaves(self):
+        """Read-only mapping of currently excluded leaf names to their exclusion reasons."""
+        return MappingProxyType(self._excluded_leaves)
+
+    @property
     def sidecar_bindings(self):
         """The binding of each n-gram table, by current owner name."""
         return MappingProxyType(self._sidecar_bindings)
@@ -194,6 +220,12 @@ class PqxConfig(QuantizationConfig):
     def _sidecar_binding(self):
         """The binding of the only n-gram table, or None with none or several."""
         return next(iter(self._sidecar_bindings.values())) if len(self._sidecar_bindings) == 1 else None
+
+    @_sidecar_binding.setter
+    def _sidecar_binding(self, binding):
+        require(binding is None or isinstance(binding, SidecarBinding), "invalid sidecar binding")
+        self._sidecar_bindings = {} if binding is None else {binding.owner: binding}
+        self._bound_sidecars &= self._sidecar_bindings.keys()
 
     @property
     def _sidecar_bound(self):
@@ -243,6 +275,11 @@ class PqxConfig(QuantizationConfig):
             self.checkpoint.apply_rename_mapper(mapper)
             self._excluded_leaves = {leaves[n].name: reason for n, reason in self._excluded_leaves.items()}
             self._claimed_leaves = {leaves[n].name for n in self._claimed_leaves}
+            for owner in self._bound_sidecars:
+                mapped = leaves[owner].name
+                for key in self._sidecar_bindings[owner].tensor_keys:
+                    if key in self.written_keys:
+                        self.written_keys[key] = mapped, self.written_keys[key][1]
             self._sidecar_bindings = {leaves[o].name: replace(b, owner=leaves[o].name)
                                       for o, b in self._sidecar_bindings.items()}
             self._bound_sidecars = {leaves[o].name for o in self._bound_sidecars}
@@ -260,7 +297,7 @@ class PqxConfig(QuantizationConfig):
         def _remap_ext_weights(weights):
             self.verify_complete_consumption()
             for key, tensor in weights:
-                if is_pad_key(key):
+                if is_pad_key(key) or key in self._excluded_keys:
                     continue
                 if key in exact:
                     yield exact[key], tensor

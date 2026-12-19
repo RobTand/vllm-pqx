@@ -106,7 +106,9 @@ Use `exclude_leaves` with exact names and a reason. Use `exclude_components`
 to exclude each leaf at or below dotted component names. It refuses a name
 that matches no leaf, unless `allow_missing=True`. A `pqx-1.0` configuration
 can declare `excluded_components`, for example `vision` or `mtp`. The plugin
-then excludes the leaves of these components that the checkpoint holds.
+then excludes the leaves of these components that the checkpoint holds, exposes
+the mapping via `config.excluded_leaves`, and drops excluded raw keys in
+`get_checkpoint_weight_mapper()`.
 Declare packed raw keys with `register_stacked_raw` and buffers with
 `register_buffer_destinations`.
 Call `record_write` for each physical key loaded outside the plugin. Then call

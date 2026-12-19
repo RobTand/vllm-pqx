@@ -35,10 +35,12 @@ _MUL1_PREAD_WORKERS = 16
 _MUL1_PREAD_MIN_MARKERS = 256
 _SHARD_READ_WORKERS = 8
 # docs/pqx_config.schema.json repeats both patterns. A sidecar path is a relative POSIX path of a .safetensors
-# file with no empty, "." or ".." segment, backslash or NUL. A component is a dotted name with no empty segment,
-# whitespace or glob character.
-SIDECAR_PATH_PATTERN = r"^(?!(?:.*/)?\.{1,2}/)(?:[^/\\\x00]+/)*[^/\\\x00]*\.safetensors$"
-COMPONENT_PATTERN = r"^[^\s.*?\[\]]+(?:\.[^\s.*?\[\]]+)*$"
+# file with no empty, "." or ".." segment, backslash or ASCII control character. A component is a dotted name
+# with no empty segment, whitespace, ASCII control character or glob character.
+SIDECAR_PATH_PATTERN = (
+    r"^(?!(?:[^/\\\x00-\x1f\x7f]+/)*\.{1,2}/)(?:[^/\\\x00-\x1f\x7f]+/)*[^/\\\x00-\x1f\x7f]*\.safetensors$(?!\n)"
+)
+COMPONENT_PATTERN = r"^[^\s\x00-\x1f\x7f.*?\[\]]+(?:\.[^\s\x00-\x1f\x7f.*?\[\]]+)*$(?!\n)"
 
 _RESERVED_SUFFIXES = frozenset({
     "weight", "bias", "trellis", "suh", "svh", "su", "sv", "mul1", "signs", "weight_packed",
@@ -381,6 +383,7 @@ def _sidecar_paths(root, q, indexed):
     it exists."""
     declared = q.get("ngram_sidecars")
     if declared is None:
+        # Legacy root filename allows symlinks (e.g. snapshot/derived views); declared paths enforce containment below.
         default = root / SIDECAR_NGRAM
         require(indexed or not default.exists(), "ngram sidecar requires index")
         return [SIDECAR_NGRAM] if default.is_file() else []

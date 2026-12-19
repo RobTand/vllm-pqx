@@ -772,7 +772,7 @@
           "uniqueItems": true,
           "items": {
             "type": "string",
-            "pattern": "^(?!(?:.*/)?\\.{1,2}/)(?:[^/\\\\\\x00]+/)*[^/\\\\\\x00]*\\.safetensors$"
+            "pattern": "^(?!(?:[^/\\\\\\x00-\\x1f\\x7f]+/)*\\.{1,2}/)(?:[^/\\\\\\x00-\\x1f\\x7f]+/)*[^/\\\\\\x00-\\x1f\\x7f]*\\.safetensors$(?!\\n)"
           }
         },
         "excluded_components": {
@@ -782,7 +782,7 @@
           "uniqueItems": true,
           "items": {
             "type": "string",
-            "pattern": "^[^\\s.*?\\[\\]]+(?:\\.[^\\s.*?\\[\\]]+)*$"
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f.*?\\[\\]]+(?:\\.[^\\s\\x00-\\x1f\\x7f.*?\\[\\]]+)*$(?!\\n)"
           }
         }
       },
