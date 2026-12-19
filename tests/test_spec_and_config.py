@@ -13,7 +13,8 @@ import pytest
 
 from vllm_pqx import spec, spec_ext
 
-from _checkpoint import INDEX, MODEL, NAME, PAD, QCFG, change, configured, dense, descriptors, ple, shard, write
+from _checkpoint import (INDEX, MODEL, NAME, PAD, QCFG, change, configured, dense, descriptors, ple, ple_table, shard,
+                         write)
 
 
 @pytest.mark.parametrize("legacy", [True, False])
@@ -1556,7 +1557,7 @@ def test_parallel_shards(tmp_path, monkeypatch):
     data, sizes = multi_shard(tmp_path)
     calls, read = [], spec._read_shard
     monkeypatch.setattr(spec, "_read_shard", lambda path, **kw: calls.append((path.name, kw)) or read(path, **kw))
-    tensors, _, pads, _, locations = spec._physical(tmp_path, {})
+    tensors, _, pads, locations = spec._physical(tmp_path, {})
     # Each shard is read once, on a pool thread, with serial marker reads.
     assert sorted(calls) == [(name, {"parallel_markers": False}) for name in data]
     assert not pads and list(tensors) == [k for t in data.values() for k in t]
@@ -1661,3 +1662,232 @@ def test_expert_index_linear_memory(runtime, tmp_path):
         elif isinstance(cur, (list, tuple, set, frozenset)):
             stack.extend(cur)
     assert retained <= sum(map(len, leaves))
+
+
+ENGRAM = {"engram/L1.safetensors": "layers.1.engram.embed", "engram/L14.safetensors": "layers.14.engram.embed"}
+SUMMARY = dict(quant_method="pqx", bits=3, format_version="1.0", codebook="mul1", compat_profile="pqx-1.0",
+               must_understand=[])
+BAD_SIDECARS = ([], "a.safetensors", ["../a.safetensors"], ["/abs/a.safetensors"], ["e//a.safetensors"],
+                ["./a.safetensors"], ["e/../a.safetensors"], ["e\\a.safetensors"], ["a.bin"], ["e/"],
+                ["a.safetensors", "a.safetensors"], [1], ["a\x00.safetensors"])
+BAD_COMPONENTS = ([], "vision", ["vision", "vision"], ["vis*"], ["vision[0]"], ["vision."], [".vision"], ["a..b"],
+                  [" vision"], ["vi sion"], [1])
+
+
+def tables(root, paths=ENGRAM, *, strict=False, changes=None, main=None):
+    """Write an indexed checkpoint whose ngram_sidecars lists paths, a dict of relative path to table prefix, with
+    a PLE table at each path. Return the tensors of each table by prefix."""
+    data = {rel: ple_table(prefix) for rel, prefix in paths.items()}
+
+    def include(storage):
+        for prefix, (tensors, _) in zip(paths.values(), data.values()):
+            storage.update(descriptors(tensors))
+            if not strict:
+                storage[prefix]["quant_format"] = "mul1_ring"
+
+    root.mkdir(exist_ok=True)
+    write(root, dense() | (main or {}), index=True, extended=not strict, edit=include,
+          changes=dict(ngram_sidecars=list(paths)) | (changes or {}))
+    for rel, (tensors, meta) in data.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        shard(root / rel, tensors, lambda header, meta=meta: header.update(__metadata__=meta))
+    return {paths[rel]: tensors for rel, (tensors, _) in data.items()}
+
+
+def test_multi_sidecar_checkpoint(tmp_path):
+    data = tables(tmp_path)
+    ck = spec.load_and_validate_checkpoint(tmp_path)
+    assert ck.has_ngram_sidecar and ck.sidecar_spec is None
+    assert [table.prefix for table in ck.sidecar_specs] == list(ENGRAM.values())
+    assert ck.sidecar_files == {prefix: rel for rel, prefix in ENGRAM.items()}
+    assert all(ck.leaves[t.prefix].is_ple_sidecar and ck.leaves[t.prefix].plan is t for t in ck.sidecar_specs)
+    assert ck.physical_non_pad_keys == dense().keys() | {key for t in data.values() for key in t}
+    top = {"a.safetensors": "a.embed", "b.safetensors": "b.embed"}
+    tables(tmp_path / "top", top)
+    ck = spec.load_and_validate_checkpoint(tmp_path / "top")
+    assert ck.sidecar_spec is None and ck.sidecar_files == {prefix: rel for rel, prefix in top.items()}
+
+
+@pytest.mark.parametrize("case,match", [
+    ("strict", "require pqx-1.0"), ("prefix", "duplicate sidecar prefix"), ("key", "duplicate sidecar key"),
+    ("folder", "stray safetensors in engram"), ("default", "stray safetensors shard"),
+    ("missing", "missing or outside sidecar"), ("outside", "missing or outside sidecar"),
+    ("unindexed", "ngram_sidecars require index"), ("weight_map", "sidecar in weight_map"),
+    ("excluded", "excluded_components cover sidecars")])
+def test_multi_sidecar_refusals(tmp_path, case, match):
+    root = tmp_path / "root"
+    paths = {"engram/L1.safetensors": "x.embed", "engram/L14.safetensors": "x.embed"} if case == "prefix" else ENGRAM
+    main = {"layers.1.engram.embed.head_bias": ("F16", [1, 32], bytes(64))} if case == "key" else None
+    changes = dict(excluded_components=["layers.1"]) if case == "excluded" else None
+    tables(root, paths, strict=case == "strict", changes=changes, main=main)
+    if case == "folder":
+        shard(root / "engram/L2.safetensors", dense())
+    if case == "default":
+        ple_data, meta = ple_table()
+        shard(root / spec.SIDECAR_NGRAM, ple_data, lambda header: header.update(__metadata__=meta))
+    if case == "missing":
+        (root / "engram/L14.safetensors").unlink()
+    if case == "outside":
+        (root / "engram").rename(tmp_path / "outside")
+        (root / "engram").symlink_to(tmp_path / "outside")
+    if case == "unindexed":
+        (root / INDEX).unlink()
+    if case == "weight_map":
+        change(root / INDEX, lambda obj: obj["weight_map"].update({NAME + ".mul1": "engram/L1.safetensors"}))
+    with pytest.raises(ValueError, match=match):
+        spec.load_and_validate_checkpoint(root)
+
+
+def test_sidecar_and_component_wire():
+    jsonschema = pytest.importorskip("jsonschema")
+    schema = json.loads((Path(__file__).resolve().parents[1] / "docs/pqx_config.schema.json").read_text())
+    jsonschema.Draft202012Validator.check_schema(schema)
+    validator = jsonschema.Draft202012Validator(schema)
+    fields = schema["$defs"]["quantizationConfigBase"]["properties"]
+    assert fields["ngram_sidecars"]["items"]["pattern"] == spec.SIDECAR_PATH_PATTERN
+    assert fields["excluded_components"]["items"]["pattern"] == spec.COMPONENT_PATTERN
+    good = dict(SUMMARY, ngram_sidecars=["engram/L1.safetensors", "a.safetensors", ".e/..a.safetensors"],
+                excluded_components=["vision", "mtp.layers"])
+    validator.validate(good)
+    assert spec.validate_raw_quant_config(good) == good
+    strict = dict(SUMMARY, compat_profile="exllamav3-1.7-strict")
+    for bad in (dict(strict, ngram_sidecars=["a.safetensors"]), dict(strict, excluded_components=["vision"]),
+                *(dict(SUMMARY, ngram_sidecars=p) for p in BAD_SIDECARS),
+                *(dict(SUMMARY, excluded_components=c) for c in BAD_COMPONENTS)):
+        assert not validator.is_valid(bad), bad
+        with pytest.raises(ValueError, match="ngram_sidecars|excluded_components|component names"):
+            spec.validate_raw_quant_config(bad)
+    # The schema cannot state that no component lies below another; the reader refuses it.
+    nested = dict(SUMMARY, excluded_components=["vision", "vision.encoder"])
+    validator.validate(nested)
+    with pytest.raises(ValueError, match="nested component names"):
+        spec.validate_raw_quant_config(nested)
+
+
+def test_multi_sidecar_bindings(runtime, tmp_path, monkeypatch):
+    import torch
+    from importlib import metadata
+    from vllm_pqx.config import SidecarBinding
+
+    keys = {prefix: frozenset(t) for prefix, t in tables(tmp_path).items()}
+    first, second = keys
+
+    def resolver(owner):
+        return lambda path, table: SidecarBinding(owner, keys[owner]) if table.prefix == owner else None
+
+    entries = []
+    monkeypatch.setattr(metadata, "entry_points",
+                        lambda group: entries if group == "vllm_pqx.sidecar_bindings" else [])
+    for owners, error, match in (([first], NotImplementedError, "requires an explicit embedding binding"),
+                                 ([first, first, second], ValueError, "ambiguous sidecar bindings for " + first)):
+        entries[:] = [SimpleNamespace(load=lambda owner=owner: resolver(owner)) for owner in owners]
+        with pytest.raises(error, match=match):
+            configured(runtime, tmp_path)
+    entries[:] = [SimpleNamespace(load=lambda owner=owner: resolver(owner)) for owner in keys]
+    cfg = configured(runtime, tmp_path)
+    assert dict(cfg.sidecar_bindings) == {owner: SidecarBinding(owner, k) for owner, k in keys.items()}
+    assert cfg._sidecar_binding is None and not cfg._sidecar_bound
+    for refuse in (lambda: cfg.exclude_leaves([first], reason="unused"),
+                   lambda: cfg.exclude_components(["layers"], reason="unused"),
+                   lambda: cfg.register_buffer_destinations([second])):
+        with pytest.raises(ValueError):
+            refuse()
+    cfg.apply_vllm_mapper(runtime.mapper({"layers.": "model.layers."}))
+    mapped = {"model." + owner: k for owner, k in keys.items()}
+    assert {owner: b.owner for owner, b in cfg.sidecar_bindings.items()} == {owner: owner for owner in mapped}
+    cfg.exclude_leaves([NAME], reason="unused")
+    model = torch.nn.Module()
+    cfg.mark_sidecar_bound("model." + first, mapped["model." + first])
+    with pytest.raises(ValueError, match="was not bound") as error:
+        cfg.verify_complete_consumption(model)
+    assert "model." + second in str(error.value) and not cfg._sidecar_bound
+    for owner in ("model." + first, first):
+        with pytest.raises(ValueError, match="missing, invalid or duplicate"):
+            cfg.mark_sidecar_bound(owner, keys[first])
+    cfg.mark_sidecar_bound("model." + second, mapped["model." + second])
+    assert cfg._sidecar_bound
+    cfg.verify_complete_consumption(model, require_writes=True)
+    cfg.set_sidecar_binding([SidecarBinding(owner, k) for owner, k in keys.items()])
+    cfg.maybe_update_config(tmp_path)
+    assert cfg.sidecar_bindings.keys() == keys.keys() and not cfg._bound_sidecars
+    cfg.set_sidecar_binding((SidecarBinding(first, keys[first]), SidecarBinding("other", keys[second])))
+    with pytest.raises(ValueError, match="names no table"):
+        cfg.maybe_update_config(tmp_path)
+    cfg.set_sidecar_binding(SidecarBinding(first, keys[first]))
+    with pytest.raises(NotImplementedError, match="requires an explicit embedding binding"):
+        cfg.maybe_update_config(tmp_path)
+
+
+def test_single_sidecar_compat(runtime, tmp_path):
+    import dataclasses
+    from vllm_pqx.config import SidecarBinding
+
+    keys = frozenset(ple(tmp_path))
+    ck = spec.load_and_validate_checkpoint(tmp_path)
+    assert ck.sidecar_spec.prefix == "ple" and ck.sidecar_specs == (ck.sidecar_spec,)
+    assert ck.sidecar_files == {"ple": spec.SIDECAR_NGRAM} and ck.excluded_components == ()
+    assert dataclasses.replace(ck, sidecar_specs=()).sidecar_specs == (ck.sidecar_spec,)
+    binding = SidecarBinding("ple", keys)
+    cfg = runtime.config({})
+    cfg.set_sidecar_binding(binding)
+    cfg.maybe_update_config(tmp_path)
+    assert cfg._sidecar_binding == binding and dict(cfg.sidecar_bindings) == {"ple": binding}
+    assert not cfg._sidecar_bound
+    cfg.mark_sidecar_bound("ple", keys)
+    assert cfg._sidecar_bound
+    # A declared list of the default table reads as the default.
+    for name in ("config.json", QCFG):
+        change(tmp_path / name, lambda obj: obj.get("quantization_config", obj).update(
+            ngram_sidecars=[spec.SIDECAR_NGRAM]))
+    declared = spec.load_and_validate_checkpoint(tmp_path)
+    assert declared.sidecar_specs == ck.sidecar_specs and declared.sidecar_files == ck.sidecar_files
+    tables(tmp_path / "multi")
+    multi = spec.load_and_validate_checkpoint(tmp_path / "multi")
+    with pytest.raises(ValueError, match="not the only sidecar"):
+        dataclasses.replace(multi, sidecar_spec=multi.sidecar_specs[0])
+
+
+@pytest.mark.parametrize("stripped", [True, False])
+def test_excluded_components(runtime, tmp_path, stripped):
+    extra = dense("vision.encoder.proj") | {"mtp.norm.weight": ("BF16", [2], bytes(4))}
+    root = write(tmp_path, dense() | ({} if stripped else extra), extended=True,
+                 changes=dict(excluded_components=["vision", "mtp"]))
+    cfg = configured(runtime, root)
+    excluded = {} if stripped else {"vision.encoder.proj": "excluded_component:vision",
+                                    "mtp.norm": "excluded_component:mtp"}
+    assert cfg.checkpoint.excluded_components == ("vision", "mtp") and cfg._excluded_leaves == excluded
+    cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
+    cfg.verify_complete_consumption()
+    if stripped:
+        return
+    cfg.apply_vllm_mapper(runtime.mapper({"vision.": "visual."}))
+    assert cfg._excluded_leaves == {"visual.encoder.proj": "excluded_component:vision",
+                                    "mtp.norm": "excluded_component:mtp"}
+    cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), "visual.encoder.proj")
+    with pytest.raises(ValueError, match="excluded leaves claimed or written"):
+        cfg.verify_complete_consumption()
+    cfg = configured(runtime, root)
+    cfg.record_write("mtp.norm.weight", "mtp.norm.weight")
+    with pytest.raises(ValueError, match="excluded leaves claimed or written"):
+        cfg.verify_complete_consumption()
+    write(tmp_path, dense() | extra, changes=dict(excluded_components=["vision"]))
+    with pytest.raises(ValueError, match="require pqx-1.0"):
+        spec.load_and_validate_checkpoint(tmp_path)
+
+
+def test_exclude_components(runtime, tmp_path):
+    cfg = configured(runtime, write(tmp_path, dense() | dense("vision.a") | dense("vision.b.c") | dense("visionary.d")))
+    for bad in (*BAD_COMPONENTS, ["vision", "vision.a"]):
+        with pytest.raises(ValueError, match="component names"):
+            cfg.exclude_components(bad, reason="unused")
+    for components, reason in ((["vision", "audio"], "unused"), (["vision"], " ")):
+        with pytest.raises(ValueError, match="matches no leaf|empty exclusion reason"):
+            cfg.exclude_components(components, reason=reason)
+    assert not cfg._excluded_leaves
+    assert cfg.exclude_components(["audio"], reason="unused", allow_missing=True) == ()
+    excluded = ("vision.a", "vision.b.c")
+    assert cfg.exclude_components(["audio", "vision"], reason="unused", allow_missing=True) == excluded
+    assert cfg._excluded_leaves == dict.fromkeys(excluded, "unused")
+    cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
+    cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), "visionary.d")
+    cfg.verify_complete_consumption()

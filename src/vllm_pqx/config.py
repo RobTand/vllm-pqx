@@ -3,6 +3,7 @@
 import bisect
 import os
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 
 import torch
 from vllm.model_executor.layers import linear
@@ -12,7 +13,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, 
 from . import ops, ring
 from .delegate import NativeDelegationRegistry
 from .linear import PqxLinearMethod
-from .spec import load_and_validate_checkpoint, register_auxiliary_group, validate_raw_quant_config
+from .spec import (component_names, in_component, load_and_validate_checkpoint, register_auxiliary_group,
+                   validate_raw_quant_config)
 from .spec_ext import (COMPAT_QUANT_METHOD, LEAF_TRELLIS_FORMATS, NATIVE_FORMATS,
                        PAD_TENSOR_PREFIXES, QUANT_METHOD, TORCH_TO_WIRE_DTYPE,
                        extract_leaf_suffix, is_pad_key, require, split_tensor_key)
@@ -56,26 +58,35 @@ def register_sidecar_binding(name, resolver):
     _SIDECAR_BINDINGS[name] = resolver
 
 
-def _resolve_sidecar(model_dir, ck, explicit):
+def _resolve_sidecars(model_dir, ck, explicit):
+    """Return the one binding of each n-gram table by owner. A resolver is called once per table and returns None
+    for a table it does not bind. explicit is a binding, a resolver or a collection of them."""
     from importlib.metadata import entry_points
 
+    if not ck.sidecar_specs:
+        return {}
     if explicit is None:
         entries = entry_points(group="vllm_pqx.sidecar_bindings")
         candidates = [*_SIDECAR_BINDINGS.values(), *(entry.load() for entry in entries)]
     else:
-        candidates = [explicit]
-    matches = []
+        candidates = list(explicit) if isinstance(explicit, (list, tuple, set, frozenset)) else [explicit]
+    owners = {table.prefix for table in ck.sidecar_specs}
     for candidate in candidates:
-        binding = candidate(model_dir, ck.sidecar_spec) if callable(candidate) else candidate
-        if binding is not None:
-            matches.append(binding)
-    require(len(matches) <= 1, "ambiguous sidecar bindings")
-    if matches:
+        require(callable(candidate) or getattr(candidate, "owner", None) in owners,
+                f"sidecar binding owner {getattr(candidate, 'owner', None)!r} names no table")
+    bindings = {}
+    for table in ck.sidecar_specs:
+        owner = table.prefix
+        found = [c(model_dir, table) if callable(c) else c if c.owner == owner else None for c in candidates]
+        matches = [binding for binding in found if binding is not None]
+        require(len(matches) <= 1, f"ambiguous sidecar bindings for {owner}")
+        if not matches:
+            raise NotImplementedError("PLE sidecar requires an explicit embedding binding")
         binding, = matches
-        owner = ck.sidecar_spec.prefix
         require(isinstance(binding, SidecarBinding) and binding.owner == owner
                 and binding.tensor_keys == ck.leaves[owner].stored_tensors.keys(), f"{owner} sidecar binding mismatch")
-        return binding
+        bindings[owner] = binding
+    return bindings
 
 
 def _components(layer, prefix, mapping, leaves):
@@ -128,8 +139,8 @@ class PqxConfig(QuantizationConfig):
         self._excluded_written = set()
         self._stacked_raw = {}
         self._buffer_keys = set()
-        self._sidecar_binding = None
-        self._sidecar_bound = False
+        self._sidecar_bindings = {}
+        self._bound_sidecars = set()
         self.checkpoint = None
         self._ext_key_map = {}
         self._claimed_leaves = set()
@@ -174,17 +185,32 @@ class PqxConfig(QuantizationConfig):
     def add_auxiliary_group(self, spec):
         register_auxiliary_group(spec, registry=self._auxiliary_groups)
 
+    @property
+    def sidecar_bindings(self):
+        """The binding of each n-gram table, by current owner name."""
+        return MappingProxyType(self._sidecar_bindings)
+
+    @property
+    def _sidecar_binding(self):
+        """The binding of the only n-gram table, or None with none or several."""
+        return next(iter(self._sidecar_bindings.values())) if len(self._sidecar_bindings) == 1 else None
+
+    @property
+    def _sidecar_bound(self):
+        return bool(self._sidecar_bindings) and self._bound_sidecars == self._sidecar_bindings.keys()
+
     def set_sidecar_binding(self, binding):
+        """Bind n-gram tables with a SidecarBinding, a resolver, or a collection of them. None uses the registry."""
         self._sidecar_override = binding
 
     def mark_sidecar_bound(self, owner, tensor_keys):
-        binding = self._sidecar_binding
-        require(binding is not None and not self._sidecar_bound and binding.owner == owner
+        binding = self._sidecar_bindings.get(owner)
+        require(binding is not None and owner not in self._bound_sidecars
                 and binding.tensor_keys == frozenset(tensor_keys), f"{owner} missing, invalid or duplicate sidecar binding")
         require(not binding.tensor_keys.intersection(self.written_keys), "duplicate sidecar write")
         for key in binding.tensor_keys:
             self.record_write(key, owner)
-        self._sidecar_bound = True
+        self._bound_sidecars.add(owner)
 
     def maybe_update_config(self, model_name, hf_config=None, revision=None):
         self._reset_checkpoint()
@@ -192,10 +218,7 @@ class PqxConfig(QuantizationConfig):
             raise ValueError("PQX requires a local checkpoint directory for physical shard validation")
         ck = load_and_validate_checkpoint(model_name, hf_config=hf_config,
                                           auxiliary_groups=self._auxiliary_groups.values())
-        self._sidecar_binding = (_resolve_sidecar(model_name, ck, self._sidecar_override)
-                                 if ck.has_ngram_sidecar else None)
-        if ck.has_ngram_sidecar and self._sidecar_binding is None:
-            raise NotImplementedError("PLE sidecar requires an explicit embedding binding")
+        self._sidecar_bindings = _resolve_sidecars(model_name, ck, self._sidecar_override)
         self.native = NativeDelegationRegistry(ck.must_understand)
         self._raw_leaves = ck.leaves
         for leaf in ck.leaves.values():
@@ -209,6 +232,9 @@ class PqxConfig(QuantizationConfig):
             self._ext_key_map[prefix + suffix] = prefix + suffix.removeprefix("ext.")
         self.checkpoint, self.raw_qcfg = ck, ck.raw_qcfg
         self._tied = ck.tie_word_embeddings
+        # A stripped checkpoint has no leaf below an excluded component; a full one keeps them out of consumption.
+        for component in ck.excluded_components:
+            self.exclude_components((component,), reason=f"excluded_component:{component}", allow_missing=True)
 
     def apply_vllm_mapper(self, hf_to_vllm_mapper):
         if self.checkpoint:
@@ -217,8 +243,9 @@ class PqxConfig(QuantizationConfig):
             self.checkpoint.apply_rename_mapper(mapper)
             self._excluded_leaves = {leaves[n].name: reason for n, reason in self._excluded_leaves.items()}
             self._claimed_leaves = {leaves[n].name for n in self._claimed_leaves}
-            if binding := self._sidecar_binding:
-                self._sidecar_binding = replace(binding, owner=leaves[binding.owner].name)
+            self._sidecar_bindings = {leaves[o].name: replace(b, owner=leaves[o].name)
+                                      for o, b in self._sidecar_bindings.items()}
+            self._bound_sidecars = {leaves[o].name for o in self._bound_sidecars}
             self.native.apply_vllm_mapper(mapper)
 
     def get_checkpoint_weight_mapper(self):
@@ -271,8 +298,7 @@ class PqxConfig(QuantizationConfig):
         names = _names(names)
         for name in names:
             require(name in ck.leaves and name not in self._claimed_leaves and
-                    self._excluded_leaves.get(name, reason) == reason and
-                    not (self._sidecar_binding and name == self._sidecar_binding.owner),
+                    self._excluded_leaves.get(name, reason) == reason and name not in self._sidecar_bindings,
                     f"unknown, claimed or conflicting exclusion {name}")
             keys = ck.leaves[name].stored_tensors.keys()
             require(not (keys & self._stacked_raw.keys() or keys & self._buffer_keys or keys & self.written_keys.keys()),
@@ -280,6 +306,22 @@ class PqxConfig(QuantizationConfig):
         self._excluded_leaves.update(dict.fromkeys(names, reason))
         self._excluded_keys.update(k for n in names for k in ck.leaves[n].stored_tensors)
         self._checked = False
+
+    def exclude_components(self, components, *, reason, allow_missing=False):
+        """Exclude every leaf at or below each dotted component name and return the excluded names, sorted.
+
+        A component that matches no leaf is refused, as a likely typo, unless allow_missing is True."""
+        ck = self._require_checkpoint()
+        components = component_names(components)
+        require(_nonempty(reason), "empty exclusion reason")
+        names = set()
+        for component in components:
+            matched = {name for name in ck.leaves if in_component(name, component)}
+            require(matched or allow_missing, f"excluded component {component} matches no leaf")
+            names |= matched
+        if names:
+            self.exclude_leaves(sorted(names), reason=reason)
+        return tuple(sorted(names))
 
     def _destinations(self, raw_keys, *, buffers):
         ck = self._require_checkpoint()
@@ -292,10 +334,10 @@ class PqxConfig(QuantizationConfig):
         for key in keys:
             require(key in ck.physical_non_pad_keys, f"unknown key {key}")
             leaf = self._raw_leaves[split_tensor_key(key)[0]]
-            binding = self._sidecar_binding
+            # A binding holds exactly the keys of its owner leaf.
             require(leaf.name not in self._excluded_leaves and leaf.name not in self._claimed_leaves and
                     key not in self._stacked_raw and key not in self._buffer_keys and
-                    key not in self.written_keys and not (binding and key in binding.tensor_keys),
+                    key not in self.written_keys and leaf.name not in self._sidecar_bindings,
                     f"unknown or conflicting key {key}")
             require(buffers or (leaf.quant_format in (None, "fp16", "bf16") and not leaf.is_ring_embedding),
                     f"{key} requires an unquantized tensor")
@@ -314,7 +356,7 @@ class PqxConfig(QuantizationConfig):
         ck = self._require_checkpoint()
         if self._checked and model is None and not require_writes and not self._excluded_leaves:
             return
-        leaves, binding = ck.leaves, self._sidecar_binding
+        leaves, bindings = ck.leaves, self._sidecar_bindings
         excluded = self._excluded_keys
         conflicts = (self._excluded_leaves.keys() & self._claimed_leaves) | self._excluded_written
         require(not conflicts, f"excluded leaves claimed or written {sorted(conflicts)}")
@@ -326,14 +368,15 @@ class PqxConfig(QuantizationConfig):
             declared = self._stacked_raw.keys() | self._buffer_keys
             missing = [n for n, leaf in leaves.items()
                        if n not in self._claimed_leaves and n not in self._excluded_leaves
-                       and not (binding and n == binding.owner)
+                       and n not in bindings
                        and (leaf.quant_format in LEAF_TRELLIS_FORMATS or leaf.quant_format in NATIVE_FORMATS
                             or leaf.is_ring_embedding)
                        and not (leaf.stored_tensors and leaf.stored_tensors.keys() <= declared)]
             require(not missing, f"unclaimed checkpoint leaves {missing}")
             self._checked = True
         if model is not None:
-            require(not binding or self._sidecar_bound, "registered sidecar binding was not bound")
+            unbound = sorted(bindings.keys() - self._bound_sidecars)
+            require(not unbound, f"registered sidecar binding was not bound: {unbound}")
             self._verify_model(model)
 
     def _verify_model(self, model):
@@ -366,7 +409,7 @@ class PqxConfig(QuantizationConfig):
         for name, leaf in self.checkpoint.leaves.items():
             if name in self._excluded_leaves:
                 continue
-            claimed = name in self._claimed_leaves or (self._sidecar_binding and name == self._sidecar_binding.owner)
+            claimed = name in self._claimed_leaves or name in self._sidecar_bindings
             for key in leaf.stored_tensors:
                 buffer = key in self._buffer_keys
                 targets = buffers if buffer else params

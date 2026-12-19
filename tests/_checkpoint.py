@@ -75,20 +75,26 @@ def configured(runtime, root):
     return config
 
 
-def ple(root, *, strict=False, fmt="exl3_ngram_trellis", split=True,
-        misplaced=False, update=None, edit=None):
-    data = {"ple.head_bias": ("F16", [1, 32], bytes(64)),
-            "ple.head_offsets": ("I64", [1], bytes(8)),
-            "ple.head_vocab_sizes": ("I64", [1], bytes(8)),
-            "ple.layer_multipliers": ("I64", [1], bytes(8))}
+def ple_table(prefix="ple", *, fmt="exl3_ngram_trellis", split=True, update=None):
+    """Return the tensors and the header metadata of one PLE table."""
+    data = {f"{prefix}.head_bias": ("F16", [1, 32], bytes(64)),
+            f"{prefix}.head_offsets": ("I64", [1], bytes(8)),
+            f"{prefix}.head_vocab_sizes": ("I64", [1], bytes(8)),
+            f"{prefix}.layer_multipliers": ("I64", [1], bytes(8))}
     if split:
         for i in range(2):
-            data[f"ple.shard_{i}.trellis"] = ("I16", [1, 5], bytes(10))
+            data[f"{prefix}.shard_{i}.trellis"] = ("I16", [1, 5], bytes(10))
     else:
-        data["ple.trellis"] = ("I16", [2, 5], bytes(20))
+        data[f"{prefix}.trellis"] = ("I16", [2, 5], bytes(20))
     meta = dict(format=fmt, version="1", codebook="mul1", source="", K="2",
                 row_dim="32", rows="2", shard_rows="1" if split else "2")
     meta.update(update or {})
+    return data, meta
+
+
+def ple(root, *, strict=False, fmt="exl3_ngram_trellis", split=True,
+        misplaced=False, update=None, edit=None):
+    data, meta = ple_table(fmt=fmt, split=split, update=update)
 
     def include(storage):
         storage.update(descriptors(data))
