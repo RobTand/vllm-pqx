@@ -1007,3 +1007,26 @@ def test_ring_method_preserves_injected_extension(runtime):
     load_param(layer, "signs", torch.ones((1, 256), dtype=torch.half))
     method.process_weights_after_loading(layer)
     assert torch.equal(method.embedding(layer, torch.tensor([0])), layer.signs)
+
+
+def test_ring_custom_op_validates_dims(monkeypatch):
+    from vllm_pqx import ops
+
+    ext = RingExt()
+    decode = ring._decode
+    monkeypatch.setattr(ring, "_decode", lambda *args: decode(*args[:-1], ext.ngram_dequant))
+    ids = torch.tensor([0])
+    # hidden=256 requires 1 group, not 2; width=66 matches 2 groups at k=2 and must be rejected.
+    with pytest.raises(ValueError, match="mul1_ring"):
+        ops.pqx_ring_embedding(ids, torch.zeros((4, 66), dtype=torch.int16),
+                               torch.ones((2, 256), dtype=torch.half), 256, 2, torch.half)
+    for trellis, signs, hidden, k in (
+        (torch.zeros((4, 33), dtype=torch.int16), torch.ones((1, 256), dtype=torch.half), 256, 0),
+        (torch.zeros((4, 145), dtype=torch.int16), torch.ones((1, 256), dtype=torch.half), 256, 9),
+        (torch.zeros((4, 33), dtype=torch.int16), torch.ones((1, 256), dtype=torch.half), 0, 2),
+        (torch.zeros((4, 32), dtype=torch.int16), torch.ones((1, 256), dtype=torch.half), 256, 2),
+        (torch.zeros((33,), dtype=torch.int16), torch.ones((1, 256), dtype=torch.half), 256, 2),
+    ):
+        with pytest.raises(ValueError, match="mul1_ring"):
+            ops.pqx_ring_embedding(ids, trellis, signs, hidden, k, torch.half)
+    assert not ext.calls

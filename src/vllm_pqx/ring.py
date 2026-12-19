@@ -29,6 +29,12 @@ def _positive(n):
     return type(n) is int and n > 0
 
 
+def _check_embed_ring_dims(vocab_size, hidden_size, groups, k):
+    require(all(map(_positive, (vocab_size, hidden_size, groups, k)))
+            and k <= 8 and groups == -(-hidden_size // EMBED_GROUP_DIM),
+            "invalid mul1_ring dimensions or K")
+
+
 @dataclass(frozen=True)
 class EmbedRingSpec:
     vocab_size: int
@@ -37,9 +43,7 @@ class EmbedRingSpec:
     k: int
 
     def __post_init__(self):
-        require(all(map(_positive, (self.vocab_size, self.hidden_size, self.groups, self.k)))
-                and self.k <= 8 and self.groups == -(-self.hidden_size // EMBED_GROUP_DIM),
-                "invalid mul1_ring dimensions or K")
+        _check_embed_ring_dims(self.vocab_size, self.hidden_size, self.groups, self.k)
 
 
 def validate_embed_ring_spec(name, trellis_shape, trellis_dtype, signs_shape, signs_dtype,
@@ -175,11 +179,14 @@ def _decode(packed, k, heads, aux, dim, rotate, dtype, dequant, *, validate_head
 
 def _embedding_forward(trellis, signs, input_, hidden, k, dtype, dequant):
     torch = _get_torch()
+    require(trellis.ndim == 2 and signs.ndim == 2, "invalid mul1_ring tensor rank")
+    groups = signs.size(0)
+    _check_embed_ring_dims(trellis.size(0), hidden, groups, k)
+    require(trellis.size(1) == groups * (1 + TILE * k), "invalid mul1_ring trellis width")
     ids, inverse = input_.reshape(-1), None
     if ids.numel() > DEDUP_MIN_TOKENS and not (
             torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()):
         ids, inverse = torch.unique(ids, return_inverse=True)
-    groups = signs.size(0)
     rows = trellis.index_select(0, ids)
     rings = rows.reshape(ids.numel() * groups, 1 + TILE * k)
     result = _decode(rings, k, None, signs, EMBED_GROUP_DIM, True, dtype, dequant)
