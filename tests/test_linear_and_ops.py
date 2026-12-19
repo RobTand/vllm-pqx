@@ -1937,3 +1937,85 @@ def test_compiled_stacked_bf16_uses_fused_ops(runtime, ext, vllm_ops, monkeypatc
     ext.fused.clear()
     assert torch.equal(method.apply(layer, inputs[1], bias), want[1])
     assert ext.fused == fused_log("auto", 7, widths, None, fused, False)
+
+
+def test_capturing_uses_input_device(monkeypatch):
+    for name in ("_GEMM_SCRATCH", "_BF16_SCRATCH"):
+        monkeypatch.setattr(ops, name, {})
+    monkeypatch.setattr(ops, "_GEMM_SCRATCH_RETIRED", [])
+    dev0, dev1 = torch.device("cuda", 0), torch.device("cuda", 1)
+    current = [dev0]
+    capturing = {dev0: False, dev1: True}
+    entered = []
+
+    class DeviceCtx:
+        def __init__(self, dev):
+            self.dev = torch.device(dev)
+
+        def __enter__(self):
+            self.prev = current[0]
+            current[0] = self.dev
+            entered.append(self.dev)
+
+        def __exit__(self, *exc):
+            current[0] = self.prev
+
+    monkeypatch.setattr(torch.cuda, "device", DeviceCtx)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[current[0]])
+    x1 = SimpleNamespace(is_cuda=True, device=dev1, shape=(ops.MAX_DECODE_ROWS + 1, 256))
+    x0 = SimpleNamespace(is_cuda=True, device=dev0, shape=(ops.MAX_DECODE_ROWS + 1, 256))
+    assert ops._capturing(x1) is True and current[0] == dev0 and entered == [dev1]
+    assert ops._capturing(x0) is False and current[0] == dev0 and entered == [dev1, dev0]
+    # Pool must not grow when x.device is capturing even if the thread's current device is not.
+    pool = {("c", dev1, 0): torch.empty(16, dtype=torch.float32)}
+    assert ops._pooled(pool, ("c", dev1, 0), x1, 512, torch.float32) is None
+    assert pool[("c", dev1, 0)].numel() == 16 and not ops._GEMM_SCRATCH_RETIRED
+    # And when the thread's current device is capturing but x.device is not, _capturing returns False.
+    capturing[dev0], capturing[dev1] = True, False
+    assert ops._capturing(x1) is False and current[0] == dev0
+
+
+def test_bf16_linear_zero_rows_validates():
+    x = torch.empty(0, 128, dtype=torch.bfloat16)
+    b = torch.zeros(8, 8, 48, dtype=torch.int16)
+    u = torch.ones(128, dtype=torch.half)
+    v = torch.ones(128, dtype=torch.half)
+    suh_abs = torch.ones(128, dtype=torch.float32)
+    suh_max = torch.tensor(1.0, dtype=torch.float32)
+    suh_norm = torch.ones(128, dtype=torch.float32)
+    bias = torch.zeros(100, dtype=torch.bfloat16)
+    for mode in ops.RESCALE_MODES:
+        out = ops.pqx_bf16_linear_fwd(x, [b], [u], [v], [100], [3.0], [True], [False],
+                                      suh_abs if mode == "auto" else None,
+                                      suh_max if mode == "auto" else None,
+                                      suh_norm if mode == "auto" else None, mode, bias)
+        assert out.shape == (0, 100) and out.dtype == torch.bfloat16
+    bad_cases = [
+        dict(widths=[0]),
+        dict(widths=[-1]),
+        dict(widths=[129]),
+        dict(widths=[True]),
+        dict(x=torch.empty(0, 64, dtype=torch.bfloat16)),
+        dict(suh_abs=None),
+        dict(suh_max=None),
+        dict(suh_abs=torch.ones(128, dtype=torch.half)),
+        dict(suh_abs=torch.ones(64, dtype=torch.float32)),
+        dict(suh_abs=torch.ones(128, dtype=torch.float32, device="meta")),
+        dict(suh_max=torch.ones(2, dtype=torch.float32)),
+        dict(ks=[4.0]),
+        dict(trellises=[torch.zeros(8, 8, 48, dtype=torch.int32)]),
+        dict(trellises=[torch.zeros(4, 8, 48, dtype=torch.int16)]),
+        dict(suhs=[torch.ones(128, dtype=torch.float32)]),
+        dict(svhs=[torch.ones(128, dtype=torch.half, device="meta")]),
+        dict(bias=torch.zeros(100, dtype=torch.bfloat16, device="meta")),
+    ]
+    for overrides in bad_cases:
+        kw = dict(x=x, trellises=[b], suhs=[u], svhs=[v], widths=[100], ks=[3.0], fp32_flags=[True],
+                  int8_prefills=[False], suh_abs=suh_abs, suh_max=suh_max, suh_norm=suh_norm, mode="auto", bias=bias)
+        kw.update(overrides)
+        if "widths" in overrides and type(overrides["widths"][0]) is int and overrides["widths"][0] > 0:
+            kw["bias"] = torch.zeros(overrides["widths"][0], dtype=torch.bfloat16)
+        with pytest.raises(ValueError):
+            ops.pqx_bf16_linear_fwd(kw["x"], kw["trellises"], kw["suhs"], kw["svhs"], kw["widths"], kw["ks"],
+                                    kw["fp32_flags"], kw["int8_prefills"], kw["suh_abs"], kw["suh_max"],
+                                    kw["suh_norm"], kw["mode"], kw["bias"])

@@ -60,8 +60,11 @@ def stream_id(device):
 
 
 def _capturing(x):
-    # CPU torch has no capture query.
-    return x.is_cuda and torch.cuda.is_current_stream_capturing()
+    # Query capture on x's device rather than the thread's current device. CPU torch has no capture query.
+    if not x.is_cuda:
+        return False
+    with torch.cuda.device(x.device):
+        return torch.cuda.is_current_stream_capturing()
 
 
 def _pooled(pool, key, x, cols, dtype):
@@ -544,6 +547,17 @@ def multi_gemv_bf16(fn, x, trellises, suhs, svhs, widths, fp32_flags, suh_abs, s
     return out
 
 
+def _check_auto_scales(x, suh_abs, suh_max, suh_norm):
+    k = x.shape[1]
+    for name, t, shapes in (("suh_abs", suh_abs, ((k,),)), ("suh_max", suh_max, ((), (1,)))):
+        if (not isinstance(t, Tensor) or t.dtype != torch.float32 or t.device != x.device
+                or t.shape not in shapes or not t.is_contiguous() or t.is_neg() or t.is_conj()):
+            raise ValueError(f"PQX {name} requires contiguous float32 {shapes} on {x.device}")
+    if suh_norm is not None and (not isinstance(suh_norm, Tensor) or suh_norm.dtype != torch.float32
+                                 or suh_norm.device != x.device or suh_norm.shape != (k,)):
+        raise ValueError(f"PQX suh_norm requires float32 ({k},) on {x.device}")
+
+
 def pqx_bf16_linear_fwd(x: Tensor, trellises: list[Tensor], suhs: list[Tensor], svhs: list[Tensor],
                         widths: list[int], ks: list[float], fp32_flags: list[bool], int8_prefills: list[bool],
                         suh_abs: Optional[Tensor], suh_max: Optional[Tensor], suh_norm: Optional[Tensor],
@@ -554,16 +568,24 @@ def pqx_bf16_linear_fwd(x: Tensor, trellises: list[Tensor], suhs: list[Tensor], 
     Decode rows of 1 to MAX_MULTI_GEMV_LEAVES leaves take one pqx_multi_gemv_bf16 launch. Other rows, or an
     extension without it, rescale x once and write each leaf into its columns."""
     leaves = (trellises, suhs, svhs, widths, ks, fp32_flags, int8_prefills)
-    total = sum(widths)
     if mode not in RESCALE_MODES:
         raise ValueError(f"unknown BF16 rescale mode {mode}")
     if not trellises or len(set(map(len, leaves))) != 1:
         raise ValueError("PQX BF16 projection needs one trellis, suh, svh, width, rate and flag per leaf")
-    if (x.ndim != 2 or x.dtype != torch.bfloat16
-            or bias is not None and (bias.dtype != torch.bfloat16 or bias.shape != (total,))):
+    if any(type(n) is not int or n <= 0 for n in widths):
+        raise ValueError("PQX BF16 projection requires positive integer leaf widths")
+    total = sum(widths)
+    if (x.ndim != 2 or x.dtype != torch.bfloat16 or not x.shape[1] or x.shape[1] % PAD_TO
+            or bias is not None and (bias.dtype != torch.bfloat16 or bias.shape != (total,)
+                                     or bias.device != x.device)):
         raise ValueError(f"PQX BF16 projection requires a 2D BF16 x and no bias or a ({total},) BF16 bias")
+    if mode == "auto":
+        _check_auto_scales(x, suh_abs, suh_max, suh_norm)
     m = x.shape[0]
     if not m:
+        probe = x.new_empty((0, x.shape[1]), dtype=torch.half)
+        for b, u, v, n, k, _, _ in zip(*leaves):
+            _operands(probe, b, u, v, n, k)
         return x.new_empty((0, total), dtype=torch.bfloat16)
     x, bias = plain(x, 16), plain(bias)
     kernels = fused_bf16_kernels(get_ext())
