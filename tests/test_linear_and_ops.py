@@ -2099,3 +2099,53 @@ def test_bf16_unscale_fullgraph_compile(has_scale, inplace):
         res_alias = fn(rows[:3], None, rows[1:])
         assert res_alias.data_ptr() == rows[1:].data_ptr() and torch.equal(rows[1:], expected_rows)
     torch._dynamo.reset()
+
+
+@pytest.mark.parametrize(
+    ("backend", "bad"),
+    [
+        ("eager", "strided_overlap"),
+        ("aot_eager", "strided_overlap"),
+        ("eager", "expanded"),
+        ("eager", "scale_first_overlap_bf16"),
+        ("aot_eager", "scale_first_overlap_bf16"),
+        ("eager", "scale_second_overlap_bf16"),
+        ("aot_eager", "scale_second_overlap_bf16"),
+        ("eager", "scale_first_overlap_fp32"),
+        ("eager", "scale_second_overlap_fp32"),
+    ],
+)
+def test_bf16_unscale_fullgraph_compile_rejects_bad_out(backend, bad):
+    torch._dynamo.reset()
+    c = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.float32)
+    is_bf16_scale = bad.endswith("_bf16")
+    scale_buf = torch.tensor([2.0, 5.0, 3.0, 4.0, 1.0, 1.0, 1.0, 1.0],
+                             dtype=torch.bfloat16 if is_bf16_scale else torch.float32)
+    first, second = scale_buf[:2].view(2, 1), scale_buf[2:4].view(2, 1)
+    c_before, scale_before = c.clone(), scale_buf.clone()
+    buf = torch.zeros(16, dtype=torch.bfloat16)
+    out = {
+        "strided_overlap": buf.as_strided((2, 3), (1, 1)),
+        "expanded": torch.zeros((1, 3), dtype=torch.bfloat16).expand(2, 3),
+        "scale_first_overlap_bf16": scale_buf[:6].view(2, 3),
+        "scale_second_overlap_bf16": scale_buf[2:8].view(2, 3),
+        "scale_first_overlap_fp32": scale_buf.view(torch.bfloat16)[:6].view(2, 3),
+        "scale_second_overlap_fp32": scale_buf.view(torch.bfloat16)[2:8].view(2, 3),
+    }[bad]
+    # Reject on a fresh compiled wrapper before any valid call.
+    fn_cold = torch.compile(lambda x, s, dst: ops.bf16_unscale(x, s, inplace=True, out=dst),
+                            backend=backend, fullgraph=True)
+    with pytest.raises(ValueError, match="bf16_unscale out"):
+        fn_cold(c, (first, second), out)
+    assert torch.equal(c, c_before) and torch.equal(scale_buf, scale_before) and not buf.any()
+    # Warm a compiled wrapper with a valid output first, then verify bad out is still rejected.
+    torch._dynamo.reset()
+    fn_warm = torch.compile(lambda x, s, dst: ops.bf16_unscale(x, s, inplace=True, out=dst),
+                            backend=backend, fullgraph=True)
+    good = torch.empty((2, 3), dtype=torch.bfloat16)
+    want = (c_before * first * second).bfloat16()
+    assert torch.equal(fn_warm(c.clone(), (first, second), good), want)
+    with pytest.raises(ValueError, match="bf16_unscale out"):
+        fn_warm(c, (first, second), out)
+    assert torch.equal(c, c_before) and torch.equal(scale_buf, scale_before) and not buf.any()
+    torch._dynamo.reset()

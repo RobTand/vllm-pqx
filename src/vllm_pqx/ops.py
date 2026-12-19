@@ -503,6 +503,35 @@ def _can_mutate_in_place(c, *others):
     return not any(isinstance(t, Tensor) and _overlap(c, t) for t in others)
 
 
+def _validate_bf16_unscale_out(out, first, second):
+    if not _unique_elements(out):
+        raise ValueError("PQX bf16_unscale out requires unique non-negated elements")
+    if (first is not None and _overlap(out, first)) or (second is not None and _overlap(out, second)):
+        raise ValueError("PQX bf16_unscale out must not overlap scale")
+
+
+@torch.library.custom_op("pqx::_check_bf16_unscale_out", mutates_args=())
+def _check_bf16_unscale_out_op(out: Tensor, first: Optional[Tensor], second: Optional[Tensor]) -> Tensor:
+    _validate_bf16_unscale_out(out, first, second)
+    return out.new_empty(0, dtype=torch.int8)
+
+
+@_check_bf16_unscale_out_op.register_fake
+def _(out: Tensor, first: Optional[Tensor], second: Optional[Tensor]) -> Tensor:
+    return out.new_empty(0, dtype=torch.int8)
+
+
+@torch.library.custom_op("pqx::_write_bf16_unscale_out", mutates_args=("out",))
+def _write_bf16_unscale_out_op(out: Tensor, src: Tensor, token: Tensor, check_src_overlap: bool) -> None:
+    _ = token
+    out.copy_(src.clone() if check_src_overlap and _overlap(src, out) else src)
+
+
+@_write_bf16_unscale_out_op.register_fake
+def _(out: Tensor, src: Tensor, token: Tensor, check_src_overlap: bool) -> None:
+    return None
+
+
 def bf16_unscale(c, scale, *, inplace=False, out=None):
     """Return c * first * second, clamped to the BF16 range, as BF16. scale is as for scale_factors, or None.
 
@@ -512,22 +541,27 @@ def bf16_unscale(c, scale, *, inplace=False, out=None):
     non-negated elements and disjoint from scale, that receives the result, and the call returns it."""
     compiling = torch.compiler.is_compiling()
     first, second = scale_factors(scale) if scale is not None else (None, None)
+    t_first = first if isinstance(first, Tensor) else None
+    t_second = second if isinstance(second, Tensor) else None
+    token = None
     if out is not None:
         if (not isinstance(out, Tensor) or out.dtype != torch.bfloat16
                 or out.shape != c.shape or out.device != c.device):
             raise ValueError(f"PQX bf16_unscale out requires bfloat16 {tuple(c.shape)} on {c.device}")
-        if not compiling:
-            if not _unique_elements(out):
-                raise ValueError("PQX bf16_unscale out requires unique non-negated elements")
-            if scale is not None and any(isinstance(t, Tensor) and _overlap(out, t) for t in (first, second)):
-                raise ValueError("PQX bf16_unscale out must not overlap scale")
+        if compiling:
+            token = _check_bf16_unscale_out_op(out, t_first, t_second)
+        else:
+            _validate_bf16_unscale_out(out, t_first, t_second)
     if scale is not None:
         mutate = c.dtype != torch.float32 or (inplace and _can_mutate_in_place(c, first, second, out))
         c = c.float().mul_(first) if mutate else c * first
         c = c.mul_(second).clamp_(-_BF16_MAX, _BF16_MAX)
     if out is None:
         return c.clone() if c.dtype == torch.bfloat16 and not inplace else c.bfloat16()
-    return out.copy_(c.clone() if scale is None and (compiling or _overlap(c, out)) else c)
+    if compiling:
+        _write_bf16_unscale_out_op(out, c, token, scale is None)
+        return out
+    return out.copy_(c.clone() if scale is None and _overlap(c, out) else c)
 
 
 def plain(t, align=1):
