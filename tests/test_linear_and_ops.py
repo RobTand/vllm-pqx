@@ -2049,3 +2049,53 @@ def test_bf16_linear_zero_rows_validates():
             ops.pqx_bf16_linear_fwd(kw["x"], kw["trellises"], kw["suhs"], kw["svhs"], kw["widths"], kw["ks"],
                                     kw["fp32_flags"], kw["int8_prefills"], kw["suh_abs"], kw["suh_max"],
                                     kw["suh_norm"], kw["mode"], kw["bias"])
+
+
+@pytest.mark.parametrize("bad", ["non_tensor", "fp32", "fp16", "shape", "device", "strided_overlap",
+                                 "expanded", "neg_view", "scale_first_overlap", "scale_second_overlap"])
+def test_bf16_unscale_rejects_bad_out(bad):
+    c = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.float32)
+    scale_buf = torch.tensor([2.0, 5.0, 3.0, 4.0], dtype=torch.float32)
+    first, second = scale_buf[:2].view(2, 1), scale_buf[2:].view(2, 1)
+    c_before, scale_before = c.clone(), scale_buf.clone()
+    buf = torch.zeros(16, dtype=torch.bfloat16)
+    out = {
+        "non_tensor": "not_a_tensor",
+        "fp32": torch.zeros((2, 3), dtype=torch.float32),
+        "fp16": torch.zeros((2, 3), dtype=torch.float16),
+        "shape": torch.zeros((2, 2), dtype=torch.bfloat16),
+        "device": torch.empty((2, 3), dtype=torch.bfloat16, device="meta"),
+        "strided_overlap": buf.as_strided((2, 3), (1, 1)),
+        "expanded": torch.zeros((1, 3), dtype=torch.bfloat16).expand(2, 3),
+        "neg_view": torch.zeros((2, 3), dtype=torch.bfloat16)._neg_view(),
+        "scale_first_overlap": scale_buf.view(torch.bfloat16)[:6].view(2, 3),
+        "scale_second_overlap": scale_buf.view(torch.bfloat16)[2:8].view(2, 3),
+    }[bad]
+    with pytest.raises(ValueError, match="bf16_unscale out"):
+        ops.bf16_unscale(c, (first, second), inplace=True, out=out)
+    assert torch.equal(c, c_before) and torch.equal(scale_buf, scale_before) and not buf.any()
+    # A valid BF16 out that views c's own storage (disjoint from scale) still succeeds without corrupting c.
+    aliased = c.view(torch.bfloat16)[:, :3]
+    want = (c_before * first * second).bfloat16()
+    got = ops.bf16_unscale(c, (first, second), inplace=True, out=aliased)
+    assert got.data_ptr() == aliased.data_ptr() and torch.equal(got, want)
+
+
+@pytest.mark.parametrize("has_scale", [False, True])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_bf16_unscale_fullgraph_compile(has_scale, inplace):
+    torch._dynamo.reset()
+    c = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.float32)
+    scale = (torch.tensor([[2.0], [5.0]]), torch.tensor([[3.0], [4.0]])) if has_scale else None
+    want = ops.bf16_unscale(c.clone(), scale)
+    fn = torch.compile(lambda x, s, dst: ops.bf16_unscale(x, s, inplace=inplace, out=dst),
+                       backend="eager", fullgraph=True)
+    out = torch.empty((2, 3), dtype=torch.bfloat16)
+    res = fn(c.clone(), scale, out)
+    assert res.data_ptr() == out.data_ptr() and torch.equal(out, want)
+    if not has_scale:
+        rows = torch.arange(12, dtype=torch.bfloat16).view(4, 3)
+        expected_rows = rows[:3].clone()
+        res_alias = fn(rows[:3], None, rows[1:])
+        assert res_alias.data_ptr() == rows[1:].data_ptr() and torch.equal(rows[1:], expected_rows)
+    torch._dynamo.reset()

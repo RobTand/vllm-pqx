@@ -474,23 +474,33 @@ def _span(t):
 
 
 def _overlap(a, b):
+    if a.device != b.device or a.is_meta:
+        return False
     (a0, a1), (b0, b1) = _span(a), _span(b)
     return a0 < b1 and b0 < a1
 
 
-def _can_mutate_in_place(c, *others):
-    """True when c has no negative bit, each element of c has its own bytes, and no tensor of others shares a
-    byte range with c. It reads only metadata, so it never synchronizes. Under torch.compile it reads no layout
-    and returns False."""
-    if torch.compiler.is_compiling() or c.is_neg():
+def _unique_elements(t):
+    if t.is_neg() or t.is_conj():
         return False
+    if not t.numel():
+        return True
     extent = 1
-    for stride, size in sorted(zip(c.stride(), c.shape)):
+    for stride, size in sorted(zip(t.stride(), t.shape)):
         if size > 1:
             if stride < extent:
                 return False
             extent += (size - 1) * stride
-    return not any(t is not None and _overlap(c, t) for t in others)
+    return True
+
+
+def _can_mutate_in_place(c, *others):
+    """True when c has no negative or conjugate bit, each element of c has its own bytes, and no tensor of others
+    shares a byte range with c. It reads only metadata, so it never synchronizes. Under torch.compile it reads no
+    layout and returns False."""
+    if torch.compiler.is_compiling() or not _unique_elements(c):
+        return False
+    return not any(isinstance(t, Tensor) and _overlap(c, t) for t in others)
 
 
 def bf16_unscale(c, scale, *, inplace=False, out=None):
@@ -498,16 +508,26 @@ def bf16_unscale(c, scale, *, inplace=False, out=None):
 
     inplace=True lets an FP32 c hold the FP32 product when c owns its bytes. With internal overlap, a negative bit,
     or bytes shared with the scale or out, the product goes to a new tensor. Otherwise c is never written, and the
-    result never shares storage with c. out, when given, is an (m, n) BF16 tensor that receives the result, and
-    the call returns it."""
+    result never shares storage with c. out, when given, is a BF16 tensor of c's shape and device, with unique
+    non-negated elements and disjoint from scale, that receives the result, and the call returns it."""
+    compiling = torch.compiler.is_compiling()
+    first, second = scale_factors(scale) if scale is not None else (None, None)
+    if out is not None:
+        if (not isinstance(out, Tensor) or out.dtype != torch.bfloat16
+                or out.shape != c.shape or out.device != c.device):
+            raise ValueError(f"PQX bf16_unscale out requires bfloat16 {tuple(c.shape)} on {c.device}")
+        if not compiling:
+            if not _unique_elements(out):
+                raise ValueError("PQX bf16_unscale out requires unique non-negated elements")
+            if scale is not None and any(isinstance(t, Tensor) and _overlap(out, t) for t in (first, second)):
+                raise ValueError("PQX bf16_unscale out must not overlap scale")
     if scale is not None:
-        first, second = scale_factors(scale)
         mutate = c.dtype != torch.float32 or (inplace and _can_mutate_in_place(c, first, second, out))
         c = c.float().mul_(first) if mutate else c * first
         c = c.mul_(second).clamp_(-_BF16_MAX, _BF16_MAX)
     if out is None:
         return c.clone() if c.dtype == torch.bfloat16 and not inplace else c.bfloat16()
-    return out.copy_(c.clone() if _overlap(c, out) else c)
+    return out.copy_(c.clone() if scale is None and (compiling or _overlap(c, out)) else c)
 
 
 def plain(t, align=1):
