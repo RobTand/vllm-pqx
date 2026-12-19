@@ -232,6 +232,7 @@ def ext_rates_forward(x, handle, suh, svh, out_n, *, sides, fp32, wide=False):
     require(sides in SIDES, f"Invalid rotation sides {sides}")
     require((sides, out_n, wide) == (handle.sides, handle.out_n, handle.wide),
             f"ExtRatesPlan {handle.plan_id} serves sides={handle.sides}, out_n={handle.out_n}, wide={handle.wide}")
+    require(x.device == suh.device, f"PQX x requires device {suh.device}")
     m, in_pad = x.shape
     out_dtype = torch.float32 if fp32 or wide else torch.half
     if not m:
@@ -287,6 +288,8 @@ def pqx_ext_rates_fwd(x: Tensor, suh: Tensor, svh: Tensor, out_n: int, sides: st
 
 def gemm_unchecked(gemm, x, trellis, suh, svh, out_fp32, out_n):
     """Run exl3_gemm on operands that _operands already accepted, with x non-empty."""
+    if x.device != trellis.device:
+        raise ValueError(f"PQX x requires device {trellis.device}")
     n = svh.numel()
     c = _output(x, n, out_fp32)
     gemm(x, trellis, c, suh, gemm_scratch(x), svh, -1, False, True, 0)

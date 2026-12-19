@@ -109,6 +109,7 @@ class PqxLinearMethod(LinearMethodBase):
         widths = tuple(output_partition_sizes)
         require(widths and all(type(n) is int and n > 0 for n in (input_size_per_partition, *widths)),
                 f"{self.prefix} invalid partition width")
+        require(params_dtype in _INPUT_DTYPES, f"{self.prefix} expected FP16 or BF16 params_dtype")
         count = len(widths)
         leaves = len(self.leaf_specs)
         size, rank = getattr(layer, "tp_size", 1), getattr(layer, "tp_rank", 0)
@@ -191,6 +192,7 @@ class PqxLinearMethod(LinearMethodBase):
         return weight_loader
 
     def process_weights_after_loading(self, layer):
+        self._ready = layer._pqx_ready = False
         expected = {(norm, i) for (_, i), norm in self.expected.items()}
         missing = expected - layer._pqx_loaded_shards
         if missing:
@@ -199,9 +201,13 @@ class PqxLinearMethod(LinearMethodBase):
             self.config.verify_complete_consumption()
         self.plan = []
         peak = None
+        device = self._device = layer.trellis.device
         safe = self.params_dtype == torch.bfloat16 and self.rescale_mode == "auto"
         for i, (s, n) in enumerate(zip(self.leaf_specs, self.ns)):
             b, u, v = (getattr(layer, f"_pqx_{plane}_{i}") for plane in ("trellis", "suh", "svh"))
+            for plane, t in zip(("trellis", "suh", "svh"), (b, u, v)):
+                if t is None or t.device != device:
+                    raise ValueError(f"{self.prefix} {plane} must be on {device}")
             sides = s.rotation["sides"]
             path = "fused" if sides == "in_out" else "reconstruct"
             gain = 1.0
@@ -244,7 +250,7 @@ class PqxLinearMethod(LinearMethodBase):
         for name, t in (("abs", peak), ("max", top), ("norm", norm)):
             layer.register_buffer(f"_pqx_suh_{name}", t, persistent=False)
         self._suh_abs, self._suh_max, self._suh_norm = peak, top, norm
-        self._is_cuda = layer.trellis.is_cuda
+        self._is_cuda = device.type == "cuda"
         if self._is_cuda:
             ops.register_custom_ops()
             self.warmup(layer, ops.CAPTURE_SIZES, self.config._warm_keys if self.config else set())
@@ -279,8 +285,10 @@ class PqxLinearMethod(LinearMethodBase):
     def apply(self, layer, x, bias=None):
         if not self._ready or not layer._pqx_ready:
             raise ValueError(f"{self.prefix} weights are not ready")
-        if x.shape[-1] != self.d or x.dtype not in _INPUT_DTYPES:
-            raise ValueError(f"{self.prefix} expected FP16 or BF16 input width {self.d}")
+        if x.shape[-1] != self.d or x.dtype != self.params_dtype:
+            raise ValueError(f"{self.prefix} expected {self.params_dtype} input width {self.d}")
+        if x.device != self._device:
+            raise ValueError(f"{self.prefix} expected input on {self._device}, got {x.device}")
         shape = x.shape
         x = x.reshape(-1, self.d)
         if self.d != self.in_pad:

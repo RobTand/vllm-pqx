@@ -1341,3 +1341,35 @@ def test_ext_rates_handle_args(rates_ext):
         with pytest.raises(ValueError, match="serves"):
             ops.pqx_ext_rates_fwd(x, u, u, out_n, sides, False, wide, handle.plan_id)
     assert not rates_ext.plans[-1].calls
+
+
+def test_direct_decode_rejects_wrong_device(runtime, rates_ext):
+    layer = runtime.linear.MergedColumnParallelLinear()
+    specs = [leaf(3), extended_leaf()]
+    method = create(runtime, layer, specs)
+    load(layer, specs[0], 0)
+    load(layer, specs[1], 1)
+    method.process_weights_after_loading(layer)
+    method._is_cuda = True
+    wrong = torch.empty(2, 128, dtype=torch.half, device="meta")
+    with pytest.raises(ValueError, match="device|cpu"):
+        method.apply(layer, wrong)
+    assert not rates_ext.calls and not rates_ext.plans[-1].calls
+    plan_id = method.plan[1].ext_handle.plan_id
+    with pytest.raises(ValueError, match="device|cpu"):
+        ops.pqx_ext_rates_fwd(wrong, method.plan[1].u, method.plan[1].v, 128, "in_out", False, False, plan_id)
+    assert not rates_ext.plans[-1].calls
+
+
+def test_linear_enforces_params_dtype(runtime, ext):
+    with pytest.raises(ValueError, match="params_dtype"):
+        create(runtime, runtime.linear.ReplicatedLinear(), [leaf()], dtype=torch.float32)
+    for configured_dtype, wrong_dtype in ((torch.half, torch.bfloat16), (torch.bfloat16, torch.half)):
+        layer = runtime.linear.ReplicatedLinear()
+        s = leaf(3, compute_hint={"out_dtype": "fp16"})
+        method = create(runtime, layer, [s], dtype=configured_dtype)
+        load(layer, s)
+        method.process_weights_after_loading(layer)
+        with pytest.raises(ValueError, match="input width"):
+            method.apply(layer, torch.ones(16, 128, dtype=wrong_dtype))
+        assert not ext.calls
