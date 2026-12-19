@@ -1,4 +1,6 @@
+import inspect
 import json
+import math
 import os
 import re
 import struct
@@ -202,7 +204,7 @@ def load(layer, method, rates=UNIFORM, legacy=False):
 
 @pytest.fixture
 def kernels(monkeypatch):
-    calls = SimpleNamespace(coop=[], fused=[], gather=[], plans=[], runs=[], allocations=[])
+    calls = SimpleNamespace(coop=[], fused=[], gather=[], plans=[], runs=[], allocations=[], act_limit=0.0)
 
     def concurrency(device):
         calls.allocations.append(device)
@@ -212,7 +214,8 @@ def kernels(monkeypatch):
              kg, ku, kd, mcg, mul1, act, limit, limit2, gated, hg, hu, gg, gu, a, d, ctr, out, sh, sw):
         assert x.dtype == rw.dtype == torch.half and sel.dtype == torch.long
         assert (lo, hi) == (0, len(ut)) and kg == ku
-        assert (gb, ub, db, mcg, mul1, limit, limit2, sh, sw) == (None, None, None, False, True, 0, 0, None, None)
+        assert (gb, ub, db, mcg, mul1, sh, sw) == (None, None, None, False, True, None, None)
+        assert (limit, limit2) == (calls.act_limit, 0.0)
         for t in (gt, gs, gv, ut, us, uv, dt, ds, dv):
             assert t.is_contiguous() and t.shape == (hi,) and t.dtype == torch.long
             assert all(p and p % 16 == 0 for p in t.tolist())
@@ -235,6 +238,7 @@ def kernels(monkeypatch):
         assert hg.shape == hu.shape == (2, 256, x.shape[1])
         assert ig.shape == iu.shape and ig.shape[:2] == (2, 256)
         assert kg == ku and (gm, g1, um, u1, dm, d1) == (False, True) * 3
+        assert (limit, limit2) == (calls.act_limit, 0.0)
         assert counts.dtype == tokens.dtype == base.dtype == torch.long
         assert counts.shape == (len(gt) + 1,) and counts[-1] == 0
         assert rw.dtype == torch.half and rw.is_contiguous() and len(rw) == len(tokens) == counts.sum()
@@ -265,6 +269,7 @@ def kernels(monkeypatch):
 
     class Plan:
         def __init__(self, **kwargs):
+            self.kwargs = kwargs
             calls.plans.append(kwargs)
 
         def run(self, x, sel, rw, out, mode):
@@ -578,7 +583,7 @@ def test_split_gate_up(runtime, tmp_path, names):
 @pytest.mark.parametrize("field,value", [
     ("activation", "gelu"), ("activation", "swigluoai"), ("activation", "relu2"),
     ("apply_router_weight_on_input", True), ("has_bias", True), ("enable_eplb", True),
-    ("swiglu_limit", 0), ("swiglu_alpha", 1), ("swiglu_beta", 0)])
+    ("swiglu_alpha", 1), ("swiglu_beta", 0)])
 def test_unsupported(runtime, field, value):
     layer = runtime.experts()
     setattr(layer if hasattr(layer, field) else layer.moe_config, field, value)
@@ -935,7 +940,8 @@ def rdna(kernels):
         n_proj, slots, experts = 2 if gated else 1, sel.numel(), len(d_trellis)
         assert y.dtype == weights.dtype == yh.dtype == gu.dtype == a_had.dtype == torch.half
         assert sel.dtype == torch.long and out.dtype == out_dst.dtype == torch.float32
-        assert (g_bias, u_bias, d_bias, cb_gu, cb_d, act_limit, act_limit2) == (None, None, None, 2, 2, 0.0, 0.0)
+        assert (g_bias, u_bias, d_bias, cb_gu, cb_d) == (None, None, None, 2, 2)
+        assert (act_limit, act_limit2) == (kernels.act_limit, 0.0)
         assert (min_expert, max_expert) == (0, experts) and sel.shape == weights.shape == (len(y), sel.shape[1])
         for tables, count in (((gu_trellis, gu_suh, gu_svh), n_proj * experts), ((d_trellis, d_suh, d_svh), experts)):
             for t in tables:
@@ -1125,3 +1131,103 @@ def test_rdna_reprepare_resets_backend(runtime, kernels, rdna, monkeypatch):
     with pytest.raises(ValueError, match="EXL3_ROCM_HALF_GEMV"):
         method2.process_weights_after_loading(layer2)
     assert method2.rdna_bsz_max == 0 and not method2._ready and not layer2._pqx_ready
+
+
+@pytest.mark.parametrize("value", [0, -1.0, True, False, math.nan, math.inf, 1e-45, 1e40, "10.0", "conflict"])
+def test_invalid_swiglu_limit(runtime, tmp_path, value):
+    cfg = configured(runtime, write(tmp_path, expert_data()))
+    layer = runtime.experts()
+    layer.swiglu_limit = 10.0 if value == "conflict" else value
+    if value == "conflict":
+        layer.moe_config.swiglu_limit = 7.0
+    with pytest.raises(ValueError, match=("conflicting" if value == "conflict" else "invalid") + " swiglu_limit"):
+        cfg.get_quant_method(layer, PREFIX)
+    assert not cfg._claimed_leaves and not cfg._claimed_modules
+
+
+@pytest.mark.parametrize("activation", ["gelu_tanh", "relu2_no_mul"])
+def test_swiglu_limit_requires_silu(runtime, activation):
+    layer = runtime.experts()
+    gated = activation == "gelu_tanh"
+    layer.moe_config.activation, layer.moe_config.is_act_and_mul = activation, gated
+    layer.swiglu_limit = 10.0
+    with pytest.raises(NotImplementedError, match="swiglu_limit requires silu activation"):
+        create(layer, make_method(layer, names=DEFAULT if gated else ("up_proj", None, "down_proj")))
+
+
+def swiglu(x, limit):
+    """The ACT_SILU gate of the native kernels for an expert whose gate input is x and whose up input is x with its
+    columns reversed: min(silu(g), limit) * clamp(u, -limit, limit) when limit != 0."""
+    g, u = x.float(), x.float().flip(-1)
+    h = nn.functional.silu(g)
+    return h.clamp(max=limit) * u.clamp(-limit, limit) if limit else h * u
+
+
+@pytest.fixture
+def gated(kernels, rdna, monkeypatch):
+    """Make each fake MoE kernel, after its own checks, return the sum over valid routes of weight * swiglu."""
+    ext = sys.modules["pqx_ext"]
+
+    def routed(x, sel, rw, limit):
+        return swiglu(x, limit) * (rw.float() * (sel >= 0)).sum(1, keepdim=True)
+
+    def prefill(x, counts, tokens, rw, limit, scratch, base, lo, hi, **_):
+        for i, n in enumerate(counts.tolist()):
+            if lo <= n <= hi:
+                rows, dst = slice(int(counts[:i].sum()), int(counts[:i + 1].sum())), int(base[i])
+                scratch[dst:dst + n] = swiglu(x[tokens[rows]], limit) * rw[rows, None].float()
+
+    for name, write in (
+            ("exl3_moe_coop", lambda x, sel, rw, limit, out, **_: out[:len(x)].copy_(routed(x, sel, rw, limit))),
+            ("rdna_moe", lambda y, sel, weights, act_limit, out_dst, **_: out_dst.copy_(
+                routed(y, sel, weights, act_limit))),
+            ("exl3_moe", prefill)):
+        def run(*args, fake=getattr(ext, name), write=write):
+            fake(*args)
+            write(**inspect.signature(fake).bind(*args).arguments)
+        monkeypatch.setattr(ext, name, run)
+    plan_run = ext.OptionBMoePlan.run
+
+    def run_plan(self, x, sel, rw, out, mode):
+        plan_run(self, x, sel, rw, out, mode)
+        out.copy_(routed(x, sel, rw, self.kwargs["act_limit"]))
+    monkeypatch.setattr(ext.OptionBMoePlan, "run", run_plan)
+
+
+@pytest.mark.parametrize("owner", ["layer", "moe_config", "moe_parallel_config"])
+@pytest.mark.parametrize("path", ["stock_coop", "rdna_moe", "optionb", "prefill"])
+def test_swiglu_limit(runtime, kernels, rdna, gated, monkeypatch, owner, path):
+    if path == "stock_coop":
+        monkeypatch.setenv("PQX_MOE_BACKEND", "stock_coop")
+    rates = MIXED if path == "optionb" else UNIFORM
+    bsz = 40 if path == "prefill" else 4
+    # (gate, up) inputs: both above the limit, gate above and up below -limit, up alone above it, and interior.
+    pairs = torch.tensor([(20, 15), (10.5, -12), (0.5, 25), (-14, 30), (12, 3), (-2, -11), (1.5, -0.75)])
+    row = torch.zeros(128)
+    row[:len(pairs)], row[-len(pairs):] = pairs[:, 0], pairs[:, 1].flip(0)
+    x = (row + torch.arange(bsz)[:, None] / 8).half()
+    ids, rw = torch.tensor([[0, 1]]).expand(bsz, -1), torch.ones(bsz, 2)
+    outs = {}
+    for limit in (10.0, None):
+        layer = runtime.experts()
+        layer.moe_config.moe_parallel_config = SimpleNamespace()
+        target = {"layer": layer, "moe_config": layer.moe_config}.get(owner, layer.moe_config.moe_parallel_config)
+        target.swiglu_limit, kernels.act_limit = limit, limit or 0.0
+        method = make_method(layer, rates)
+        load(layer, method, rates)
+        assert method.supports_swiglu_limit and (method.swiglu_limit, method.act_limit) == (limit, limit or 0.0)
+        outs[limit] = method.apply(layer, x, rw, ids)
+    served = {"stock_coop": kernels.coop, "rdna_moe": rdna.runs, "optionb": kernels.runs, "prefill": kernels.gather}
+    assert all(bool(calls) == (name == path) for name, calls in served.items())
+    if path == "optionb":
+        assert [(p["act_limit"], p["act_limit2"]) for p in kernels.plans] == [(10.0, 0.0), (0.0, 0.0)]
+    g, u = x.float(), x.float().flip(-1)
+    reference = torch.minimum(nn.functional.silu(g), torch.tensor(10.0)) * torch.clamp(u, -10.0, 10.0) * 2
+    assert torch.equal(outs[10.0], reference.half())
+    assert (outs[10.0][0, [0, -1]] == 200).all() and outs[10.0][0, 1] == -200
+    # Columns 121 to 127 hold the pairs swapped, so (-11, -2) and (-0.75, 1.5) stay inside the limit there.
+    assert (outs[10.0] != outs[None]).any(0).nonzero().flatten().tolist() == [*range(6), *range(123, 128)]
+    # Clamping the gate after the SiLU, as the kernels do, or before it moves a gate value by at most 4.5e-4.
+    gate = torch.linspace(-30, 30, 60001, dtype=torch.float64)
+    gap = (nn.functional.silu(gate).clamp(max=10) - nn.functional.silu(gate.clamp(max=10))).abs().max()
+    assert gap <= 10.0 / (1.0 + math.exp(10.0)) + 1e-6
