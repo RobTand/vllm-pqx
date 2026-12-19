@@ -720,7 +720,7 @@ def test_invalid_shapes(runtime):
     with pytest.raises(ValueError, match="shape"):
         create(layer, make_method(layer))
     layer = runtime.experts(expert_map=[0, 0])
-    with pytest.raises(ValueError, match="duplicate"):
+    with pytest.raises(ValueError, match="expert map"):
         load(layer, make_method(layer))
 
 
@@ -1056,3 +1056,59 @@ def test_rdna_prewarm(runtime, kernels, rdna, monkeypatch):
     with pytest.raises(RuntimeError, match="rdna_moe prewarm requires execution outside CUDA graph capture"):
         load(layer, make_method(layer))
     assert rdna.prewarm == [0] and not layer._pqx_ready
+
+
+def test_expert_map_mutation_rejected(runtime, kernels):
+    # Post-load permutation: experts loaded under [0, 1], then map swapped to [1, 0] before finalization.
+    layer = runtime.experts(2, expert_map=[0, 1])
+    method = make_method(layer, MIXED)
+    create(layer, method)
+    for e, (gu, down) in enumerate(MIXED):
+        for role, k in (("w1", gu), ("w3", gu), ("w2", down)):
+            send(layer, e, role, "trellis", torch.zeros(8, 8, int(16 * k), dtype=torch.int16))
+            send(layer, e, role, "suh", torch.ones(128, dtype=torch.half))
+            send(layer, e, role, "svh", torch.ones(128, dtype=torch.half))
+            send(layer, e, role, "mul1", torch.tensor(-2082680531, dtype=torch.int32))
+    layer.expert_map = [1, 0]
+    with pytest.raises(ValueError, match="expert map"):
+        method.process_weights_after_loading(layer)
+    assert not layer._pqx_ready and not method._ready
+    # Mid-load mutation must also fail closed.
+    layer2 = runtime.experts(2, expert_map=[0, 1])
+    method2 = make_method(layer2, MIXED)
+    create(layer2, method2)
+    layer2.expert_map = [1, 0]
+    with pytest.raises(ValueError, match="expert map"):
+        send(layer2, 0, "w1", "mul1", torch.tensor(-2082680531, dtype=torch.int32))
+
+
+def test_rdna_reprepare_resets_backend(runtime, kernels, rdna, monkeypatch):
+    # Prepare eligible layer with rdna_moe, then re-prepare with stock_coop.
+    layer = runtime.experts()
+    method = make_method(layer)
+    load(layer, method)
+    assert method.moe_backend == "rdna_moe" and method.rdna_bsz_max == 32
+    monkeypatch.setenv("PQX_MOE_BACKEND", "stock_coop")
+    method.process_weights_after_loading(layer)
+    assert method.moe_backend == "stock_coop" and method.rdna_bsz_max == 0
+    x = torch.ones(1, 128, dtype=torch.half)
+    ids, rw = torch.tensor([[0, 1]]), torch.ones(1, 2)
+    method.apply(layer, x, rw, ids)
+    assert len(kernels.coop) == 1 and not rdna.runs
+    # Re-prepare a 2.5-bit layer after disabling EXL3_ROCM_HALF_GEMV.
+    monkeypatch.delenv("PQX_MOE_BACKEND")
+    rates = [(2.5, 3)] * 2
+    layer2 = runtime.experts()
+    method2 = make_method(layer2, rates)
+    load(layer2, method2, rates)
+    assert method2.moe_backend == "rdna_moe" and method2.rdna_bsz_max == 32
+    monkeypatch.setenv("EXL3_ROCM_HALF_GEMV", "0")
+    method2.process_weights_after_loading(layer2)
+    assert method2.moe_backend == "stock_coop" and method2.rdna_bsz_max == 0
+    method2.apply(layer2, x, rw, ids)
+    assert len(kernels.coop) == 2 and not rdna.runs
+    # Explicit rdna_moe failure leaves layer unready and rdna_bsz_max == 0.
+    monkeypatch.setenv("PQX_MOE_BACKEND", "rdna_moe")
+    with pytest.raises(ValueError, match="EXL3_ROCM_HALF_GEMV"):
+        method2.process_weights_after_loading(layer2)
+    assert method2.rdna_bsz_max == 0 and not method2._ready and not layer2._pqx_ready
