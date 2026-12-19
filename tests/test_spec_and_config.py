@@ -2017,6 +2017,150 @@ def test_legacy_weights_mapper(runtime, tmp_path):
         cfg.get_checkpoint_weight_mapper()
 
 
+@dataclasses.dataclass
+class RegexMapper:
+    """vLLM WeightsMapper without weights_transforms: applies orig_to_new_renaming, orig_to_new_regex,
+    orig_to_new_substr, orig_to_new_prefix, and orig_to_new_suffix in vLLM's exact stage order."""
+    orig_to_new_renaming: list = dataclasses.field(default_factory=list)
+    orig_to_new_regex: dict = dataclasses.field(default_factory=dict)
+    orig_to_new_substr: dict = dataclasses.field(default_factory=dict)
+    orig_to_new_prefix: dict = dataclasses.field(default_factory=dict)
+    orig_to_new_suffix: dict = dataclasses.field(default_factory=dict)
+
+    def __or__(self, other):
+        pairs = ((getattr(self, f.name), getattr(other, f.name)) for f in dataclasses.fields(self))
+        return type(self)(*([*a, *b] if isinstance(a, list) else {**a, **b} for a, b in pairs))
+
+    def get_rename_mapper(self):
+        keep = lambda d: {k: v for k, v in d.items() if v is not None}
+        return type(self)(list(self.orig_to_new_renaming), keep(self.orig_to_new_regex),
+                          keep(self.orig_to_new_substr), keep(self.orig_to_new_prefix),
+                          keep(self.orig_to_new_suffix))
+
+    def map_name(self, key):
+        for renaming in self.orig_to_new_renaming:
+            key, _ = renaming.rename_source_key(key)
+        for pattern, new in self.orig_to_new_regex.items():
+            if pattern.search(key):
+                if new is None:
+                    return None
+                key = pattern.sub(new, key)
+        for table, hit in ((self.orig_to_new_substr, str.__contains__), (self.orig_to_new_prefix, str.startswith)):
+            for old, new in table.items():
+                if hit(key, old):
+                    if new is None:
+                        return None
+                    key = key.replace(old, new, 1)
+        for old, new in self.orig_to_new_suffix.items():
+            if key.endswith(old):
+                if new is None:
+                    return None
+                key = new.join(key.rsplit(old, 1))
+        return key
+
+    def apply(self, weights):
+        return [(name, t) for key, t in weights if (name := self.map_name(key)) is not None]
+
+    def apply_dict(self, data):
+        return {name: v for key, v in data.items() if (name := self.map_name(key)) is not None}
+
+    def apply_list(self, names):
+        return [name for key in names if (name := self.map_name(key)) is not None]
+
+
+def test_regex_weights_mapper_with_substring_and_model_regex(runtime, tmp_path):
+    import re
+
+    runtime.module("vllm.model_executor.models.utils", WeightsMapper=RegexMapper)
+    # 1. Model with orig_to_new_substr (".attn." -> ".self_attn.") composing via `|=`: PQX anchored regex runs
+    #    before substring processing so `.ext.trellis` is stripped before `.attn.` becomes `.self_attn.`.
+    leaf_name = "model.L_module.layers.0.attn.o_proj"
+    data = dense(leaf_name, ext=True) | dense("vision.encoder.proj", ext=True) | {PAD: ("U8", [2], bytes(2))}
+    root1 = tmp_path / "substr"
+    root1.mkdir()
+    write(root1, data, extended=True, index=True,
+          changes=dict(must_understand=["rtq1", "pad_tensors"], excluded_components=["vision"]),
+          edit=lambda s: [s[n].update(quant_format="rtq1") for n in (leaf_name, "vision.encoder.proj")])
+    cfg = configured(runtime, root1)
+    model_mapper = RegexMapper(orig_to_new_substr={".attn.": ".self_attn."})
+    cfg.apply_vllm_mapper(model_mapper)
+    cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), leaf_name.replace(".attn.", ".self_attn."))
+    pqx_mapper = cfg.get_checkpoint_weight_mapper()
+    combined = model_mapper | pqx_mapper
+    stream = [(k, i) for i, k in enumerate(data)]
+    want = [(k.replace(".ext.", ".").replace(".attn.", ".self_attn."), i)
+            for i, k in enumerate(data) if k.startswith(leaf_name + ".")]
+    assert combined.apply(stream) == want
+    assert type(pqx_mapper) is RegexMapper and not pqx_mapper.orig_to_new_substr and pqx_mapper.orig_to_new_regex
+    # Regex rules are escaped and anchored: dots do not match arbitrary characters and trailing newlines do not match.
+    assert pqx_mapper.map_name(leaf_name.replace(".", "X") + "XextXtrellis") == (
+        leaf_name.replace(".", "X") + "XextXtrellis")
+    assert pqx_mapper.map_name(leaf_name + ".ext.trellis\n") == leaf_name + ".ext.trellis\n"
+
+    # 2. Preceding model orig_to_new_renaming + orig_to_new_regex + orig_to_new_substr + orig_to_new_prefix,
+    #    plus pad tensor rewritten by model regex and excluded FP8 leaf with proj.weight & proj.weight_scale.
+    root2 = tmp_path / "regex_and_fp8"
+    root2.mkdir()
+    fp8_excluded = {
+        "vision.proj.weight": ("F8_E4M3", [128, 128], bytes(16384)),
+        "vision.proj.weight_scale": ("F32", [128, 1], bytes(512)),
+    }
+    raw_leaf = "raw.backbone.layers.0.attn.o_proj"
+    data2 = (dense(raw_leaf, ext=True) | dense("encoder.proj") | dense("vision.encoder.proj")
+             | fp8_excluded | {PAD: ("U8", [2], bytes(2))})
+    write(root2, data2, extended=True, index=True,
+          changes=dict(must_understand=["rtq1", "pad_tensors", "native_fp8_fp4"], excluded_components=["vision"]),
+          edit=lambda s: (s[raw_leaf].update(quant_format="rtq1"),
+                          s["vision.proj"].update(quant_format="fp8_e4m3", scale_strategy="channel")))
+    cfg2 = configured(runtime, root2)
+    cfg2.exclude_leaves(["encoder.proj"], reason="unused")
+
+    class PrefixRenaming:
+        def rename_source_key(self, key):
+            return (key.removeprefix("raw."), None)
+
+    model_mapper2 = RegexMapper(
+        orig_to_new_renaming=[PrefixRenaming()],
+        orig_to_new_regex={
+            re.compile(r"^backbone\.(.+)$"): r"model.\1",
+            re.compile(r"^__pqx_pad__\.(.+)$"): r"model.__pqx_pad__.\1",
+        },
+        orig_to_new_substr={".attn.": ".self_attn."},
+        orig_to_new_prefix={"model.": "lm.model."},
+    )
+    cfg2.apply_vllm_mapper(model_mapper2)
+    cfg2.get_quant_method(runtime.linear.ColumnParallelLinear(), "lm.model.layers.0.self_attn.o_proj")
+    pqx_mapper2 = cfg2.get_checkpoint_weight_mapper()
+    combined2 = model_mapper2 | pqx_mapper2
+    stream2 = [(k, i) for i, k in enumerate(data2)]
+    got2 = combined2.apply(stream2)
+    want2 = [(k.removeprefix("raw.").replace("backbone.", "lm.model.", 1).replace(".attn.", ".self_attn.")
+              .replace(".ext.", "."), i)
+             for i, k in enumerate(data2) if k.startswith(raw_leaf + ".")]
+    assert got2 == want2
+
+    # 3. Excluded encoder.proj alongside live vision.encoder.proj succeeds with anchored regex rules.
+    root3 = tmp_path / "anchored_excl"
+    root3.mkdir()
+    data3 = dense(ext=True) | dense("encoder.proj") | dense("vision.encoder.proj")
+    write(root3, data3, extended=True, changes=dict(must_understand=["rtq1"]),
+          edit=lambda s: s[NAME].update(quant_format="rtq1"))
+    cfg3 = configured(runtime, root3)
+    cfg3.exclude_leaves(["encoder.proj"], reason="unused")
+    for n in (NAME, "vision.encoder.proj"):
+        cfg3.get_quant_method(runtime.linear.ColumnParallelLinear(), n)
+    m3 = cfg3.get_checkpoint_weight_mapper()
+    got3 = m3.apply([(k, i) for i, k in enumerate(data3)])
+    assert [k for k, _ in got3] == [k.replace(".ext.", ".") for k in data3 if not k.startswith("encoder.proj.")]
+    # Fail closed if a model regex drops a live extension key or collides an excluded key onto a live key.
+    cfg3._vllm_mappers = [RegexMapper(orig_to_new_regex={re.compile(r"\.ext\.trellis$"): None})]
+    with pytest.raises(ValueError, match="dropped extension key"):
+        cfg3.get_checkpoint_weight_mapper()
+    cfg3._vllm_mappers = [RegexMapper(orig_to_new_regex={re.compile(r"^encoder\.proj\."): "vision.encoder.proj."})]
+    with pytest.raises(ValueError, match="ambiguous weight mapping"):
+        cfg3.get_checkpoint_weight_mapper()
+
+
 def test_legacy_weights_mapper_refuses_substrings(runtime, tmp_path):
     runtime.module("vllm.model_executor.models.utils", WeightsMapper=LegacyMapper)
     # The excluded key encoder.proj.suh is a substring of vision.encoder.proj.suh, which a substring map would drop.
