@@ -1512,6 +1512,36 @@ def test_unscale_writes_only_when_asked():
     assert torch.equal(ops.bf16_unscale(before, None, out=out[:, :256]), before.bfloat16())
 
 
+@pytest.mark.parametrize("case", ["bf16_result", "out_view", "expanded", "overlapping", "scale_view", "plain",
+                                  "column_slice"])
+def test_unscale_writes_only_own_bytes(case):
+    g = torch.Generator().manual_seed(3)
+    if case == "bf16_result":
+        c = torch.randn(3, 256, generator=g).bfloat16()
+        before = c.clone()
+        ops.bf16_unscale(c, None).fill_(0)
+        assert torch.equal(c, before)
+        return
+    if case == "out_view":
+        rows = torch.randn(4, 256, generator=g).bfloat16()
+        source = rows[:3].clone()
+        assert ops.bf16_unscale(rows[:3], None, out=rows[1:]).data_ptr() == rows[1:].data_ptr()
+        assert torch.equal(rows[1:], source)
+        return
+    c = {"expanded": lambda: torch.randn(1, 256, generator=g).expand(3, -1),
+         "overlapping": lambda: torch.randn(512, generator=g).as_strided((3, 256), (128, 1)),
+         "column_slice": lambda: torch.randn(3, 384, generator=g)[:, :256]}.get(
+        case, lambda: torch.randn(3, 256, generator=g))()
+    first, second = (c[:, :1], c[:, 1:2]) if case == "scale_view" else (
+        torch.tensor([[2.0], [0.5], [3.0]]), torch.tensor([[0.25], [4.0], [1.5]]))
+    snapshot = c.clone()
+    big = torch.finfo(torch.bfloat16).max
+    product = (snapshot * first.clone() * second.clone()).clamp(-big, big)
+    assert torch.equal(ops.bf16_unscale(c, (first, second), inplace=True), product.bfloat16())
+    # Only a c that owns its bytes holds the product. Any other c, and a scale that views it, keep their values.
+    assert torch.equal(c, product if case in ("plain", "column_slice") else snapshot)
+
+
 def rtq1_leaf(k, n=128):
     s = LeafSpec("unit", "rtq1", k, 128, n, trellis_suffix="ext.trellis", has_mul1=True)
     s.rotation["scale_dtype"] = "bf16"

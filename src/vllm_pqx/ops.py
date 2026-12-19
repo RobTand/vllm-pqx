@@ -465,16 +465,49 @@ def scale_factors(scale):
     return scale.split(1, dim=1) if isinstance(scale, Tensor) else scale
 
 
+def _span(t):
+    """Return the [start, end) byte addresses that t can read or write, from its sizes and strides."""
+    if not t.numel():
+        return 0, 0
+    start = t.data_ptr()
+    return start, start + (1 + sum((n - 1) * s for n, s in zip(t.shape, t.stride()))) * t.element_size()
+
+
+def _overlap(a, b):
+    (a0, a1), (b0, b1) = _span(a), _span(b)
+    return a0 < b1 and b0 < a1
+
+
+def _can_mutate_in_place(c, *others):
+    """True when c has no negative bit, each element of c has its own bytes, and no tensor of others shares a
+    byte range with c. It reads only metadata, so it never synchronizes. Under torch.compile it reads no layout
+    and returns False."""
+    if torch.compiler.is_compiling() or c.is_neg():
+        return False
+    extent = 1
+    for stride, size in sorted(zip(c.stride(), c.shape)):
+        if size > 1:
+            if stride < extent:
+                return False
+            extent += (size - 1) * stride
+    return not any(t is not None and _overlap(c, t) for t in others)
+
+
 def bf16_unscale(c, scale, *, inplace=False, out=None):
     """Return c * first * second, clamped to the BF16 range, as BF16. scale is as for scale_factors, or None.
 
-    inplace=True lets an FP32 c hold the FP32 product; otherwise c is never written. out, when given,
-    is an (m, n) BF16 tensor that receives the result, and the call returns it."""
+    inplace=True lets an FP32 c hold the FP32 product when c owns its bytes. With internal overlap, a negative bit,
+    or bytes shared with the scale or out, the product goes to a new tensor. Otherwise c is never written, and the
+    result never shares storage with c. out, when given, is an (m, n) BF16 tensor that receives the result, and
+    the call returns it."""
     if scale is not None:
         first, second = scale_factors(scale)
-        c = c.float().mul_(first) if inplace or c.dtype != torch.float32 else c * first
+        mutate = c.dtype != torch.float32 or (inplace and _can_mutate_in_place(c, first, second, out))
+        c = c.float().mul_(first) if mutate else c * first
         c = c.mul_(second).clamp_(-_BF16_MAX, _BF16_MAX)
-    return c.bfloat16() if out is None else out.copy_(c)
+    if out is None:
+        return c.clone() if c.dtype == torch.bfloat16 and not inplace else c.bfloat16()
+    return out.copy_(c.clone() if _overlap(c, out) else c)
 
 
 def plain(t, align=1):
