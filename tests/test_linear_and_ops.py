@@ -715,7 +715,7 @@ def rates_ext(ext):
     ext.diag = torch.tensor([1, -2, 0.5, -1], dtype=torch.half).repeat(32)
     inner = torch.diag(ext.diag).roll(1, dims=1)
     ext.plans, ext.had_calls, ext.hgemm_calls = [], [], []
-    ext.plan_info = dict(has_mma=1, is_hip=0, max_rows=16)
+    ext.plan_info = dict(has_mma=1, is_hip=0)
 
     def hgemm(x, w, y):
         assert x.dtype == w.dtype == torch.half and y.dtype == torch.float32
@@ -735,27 +735,30 @@ def rates_ext(ext):
     class Plan:
         def __init__(self, *, trellis, suh, svh, k2, in_features, out_features,
                      has_out_had, max_rows, out_scale, out_scale2):
-            assert trellis.shape == (8, 8, 8 * k2) and trellis.dtype == torch.int16
+            out_pad = 128 * ((out_features + 127) // 128)
+            assert trellis.shape == (8, out_pad // 16, 8 * k2) and trellis.dtype == torch.int16
             assert trellis.is_contiguous() and trellis.data_ptr() % 16 == 0
-            assert in_features == 128 and 0 < out_features <= 128 and k2 in (9, 11, 13)
-            assert max_rows == 16 and out_scale == out_scale2 == 1.0
+            assert in_features == 128 and 0 < out_features <= 256 and k2 in (9, 11, 13)
+            assert max_rows in (0, 16) and out_scale == out_scale2 == 1.0
+            self.max_rows = max_rows
             assert suh.shape == (128,) and suh.dtype == torch.half
-            assert svh is None or (svh.shape == (128,) and svh.dtype == torch.half)
+            assert svh is None or (svh.shape == (out_pad,) and svh.dtype == torch.half)
             self.u, self.v, self.rotate_out = suh, svh, has_out_had
             self.k2, self.n, self.calls = k2, out_features, []
             ext.plans.append(self)
 
         def info(self):
-            return ext.plan_info
+            return {"max_rows": self.max_rows} | ext.plan_info
 
         def serve(self, name, x, out):
+            assert self.max_rows > 0
             assert 1 <= len(x) <= self.info().get("max_rows", 16)
             assert x.shape == (len(x), 128) and x.dtype == torch.half and x.is_contiguous()
             assert out.shape == (len(x), self.n) and out.is_contiguous()
             self.calls.append((name, len(x), out.dtype))
             y = (x.float() * self.u).flip(1) @ inner.float()
             y = y.flip(1) if self.rotate_out else y
-            out.copy_((y * self.v)[:, :self.n])
+            out.copy_((y.repeat(1, self.v.numel() // 128) * self.v)[:, :self.n])
 
         def gemv(self, x, out):
             self.serve("gemv", x, out)
@@ -820,7 +823,8 @@ def test_extended_checkpoint(runtime, rates_ext, tmp_path, k, k2, hip):
     assert plan.k2 == k2 and plan.rotate_out and method.plan[0].ext_handle.has_mma == (not hip)
     assert set(layer.state_dict()) == {"trellis", "suh", "svh", "mul1"}
     method.warmup(layer, [1, 8, 16], set())
-    assert not ext.calls and not plan.calls
+    assert not ext.calls and plan.calls == [("gemv", 1, torch.half)]
+    plan.calls.clear()
     for m, chunks in [(0, []), (1, [1]), (8, [8]), (9, [9]), (16, [16]), (35, [16, 16, 3])]:
         x = torch.arange(m * 128).reshape(m, 128).remainder(17).half()
         y = method.apply(layer, x)
@@ -867,6 +871,29 @@ def test_extended_plan_info(runtime, rates_ext, source, hip, mma):
         assert h.plan.calls == [("gemv", 4, torch.half), *expected]
 
 
+def test_extended_warmup(runtime, rates_ext, monkeypatch):
+    from vllm_pqx import linear
+
+    seen = set()
+    call = ("gemv", 1, torch.half)
+    for n in (128, 256):
+        layer, s = runtime.linear.ReplicatedLinear(), extended_leaf()
+        s.out_pad = n
+        method = create(runtime, layer, [s])
+        load(layer, s)
+        method.process_weights_after_loading(layer)
+        plan = rates_ext.plans[-1]
+        for sizes in ([], [0], (-1,)):
+            method.warmup(layer, sizes, seen)
+        assert not plan.calls
+        method.warmup(layer, (m for m in (1, 8, 16)), seen)
+        method.warmup(layer, [1], seen)
+        assert plan.calls == [call]
+    monkeypatch.setattr(linear, "_stream_id", lambda device: 1)
+    method.warmup(layer, [8], seen)
+    assert plan.calls == [call, call]
+
+
 def test_extended_plan_info_preserves_plan_is_hip():
     ext = SimpleNamespace(_ext_rates=SimpleNamespace(info=lambda: dict(is_hip=0, has_mma=1)))
     plan = SimpleNamespace(info=lambda: dict(is_hip=1, max_rows=8))
@@ -885,6 +912,10 @@ def test_extended_reconstruction(runtime, rates_ext, sides, dtype):
     p, = method.plan
     serve = sides in ("in_out", "in_only")
     assert p.path == ("ext_rates" if serve else "ext_rates_reconstruct")
+    assert p.ext_handle.plan.max_rows == (16 if serve else 0)
+    if not serve:
+        method.warmup(layer, [1], set())
+        assert not p.ext_handle.plan.calls
     x = torch.arange(9 * 128).reshape(9, 128).remainder(7).to(dtype)
     if dtype == torch.bfloat16:
         x[0, 32] = 2.**17
@@ -934,6 +965,10 @@ def test_extended_bf16_scales(runtime, rates_ext, monkeypatch, case):
     load(layer, s, len(specs) - 1, scales=(u, v))
     method.process_weights_after_loading(layer)
     p = method.plan[-1]
+    if case.endswith("wide"):
+        assert p.ext_handle.plan.max_rows == 0
+        method.warmup(layer, [1], set())
+        assert not p.ext_handle.plan.calls
     y = method.apply(layer, x)
     assert y.dtype == x.dtype and torch.isfinite(y).all()
     assert torch.equal(y[:, -128:], extended_expected(rates_ext, x, u, v))
@@ -1087,6 +1122,18 @@ def test_extended_operands(rates_ext):
     with pytest.raises(ValueError, match="k2=9"):
         ops.prepare_ext_rates(b, u, v, 4.5, 128, 128, sides="in_out")
     assert not rates_ext.plans and not rates_ext.calls
+
+
+def test_reconstruct_only_plan_info(rates_ext):
+    b = torch.zeros(8, 8, 72, dtype=torch.short)
+    u = torch.ones(128, dtype=torch.half)
+    for limit in (1, 16, -1, False, 0.0):
+        rates_ext.plan_info["max_rows"] = limit
+        with pytest.raises(ValueError, match="max_rows"):
+            ops.prepare_ext_rates(b, u, u, 4.5, 128, 128, sides="none")
+    rates_ext.plan_info.update(max_rows=0, has_scratch=1)
+    with pytest.raises(ValueError, match="scratch"):
+        ops.prepare_ext_rates(b, u, u, 4.5, 128, 128, sides="out_only")
 
 
 @pytest.mark.parametrize("limit", [0, 17, True, 4.0])

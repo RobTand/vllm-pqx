@@ -28,9 +28,19 @@ See [third-party notices](THIRD_PARTY_NOTICES.md).
   Keep tensor-parallel splits aligned to 128 elements. Trellis rotations
   other than `in_out` and the wide-range BF16 scale fallback at strict rates
   require `reconstruct_slice` in the active extension.
-- Dense `rtq1` also supports `extended_half_rates` (4.5, 5.5 and 6.5) with
-  `ExtRatesPlan` in `pqx_ext >= 0.2.0`. Each input and output dimension
-  must be in `1..32768`. See the [source status](docs/PQX_SPEC_v1.0.md#runtime-support).
+- Dense `rtq1` supports `extended_half_rates` (4.5, 5.5 and 6.5). Each input
+  and output dimension must be in `1..32768`. Use `pqx_ext >= 0.2.0` with
+  `ExtRatesPlan` support for `max_rows=0` and shared scratch per stream.
+  The reconstruct-only paths (`out_only`, `none`, and the wide-range BF16
+  fallback) pass `max_rows=0` and allocate no scratch. Serving plans share one
+  scratch buffer per `(device, stream)`, sized for the largest plan. Before
+  CUDA graph capture on a different stream, run an eager forward (or `gemv`,
+  `mma`, or `PqxLinearMethod.warmup`) on the capture stream; loading calls
+  `warmup` only on the load stream. Wait for all replays to finish before
+  growing the buffer or freeing the last plan. Capture graphs again after
+  growth. Do not replay two graphs captured on the same stream, or one of them
+  and eager calls on that stream, at the same time.
+  See the [source status](docs/PQX_SPEC_v1.0.md#runtime-support).
 - The plugin delegates native FP8 and FP4 linears to vLLM. Rotated layers
   apply the transforms on the specified sides. Packed native projections
   and MXFP8 E5M2 have no delegate. Token embeddings support `mul1_ring`.

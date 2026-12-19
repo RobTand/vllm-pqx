@@ -179,12 +179,20 @@ def prepare_ext_rates(trellis, suh, svh, k, in_pad, out_n, *, sides, wide=False)
     # Reconstruction uses only the packed weights. Keep wide scales outside the FP16 plan.
     if wide:
         suh, svh = torch.ones(in_pad, dtype=torch.half, device=trellis.device), None
+    reconstruct_only = wide or sides not in ("in_out", "in_only")
+    requested_rows = 0 if reconstruct_only else EXT_RATES_PLAN_MAX_ROWS
     plan = ext.ExtRatesPlan(trellis=trellis, suh=suh, svh=svh, k2=k2, in_features=in_pad, out_features=out_n,
-                            has_out_had=not wide and sides == "in_out", max_rows=EXT_RATES_PLAN_MAX_ROWS,
+                            has_out_had=not wide and sides == "in_out", max_rows=requested_rows,
                             out_scale=1.0, out_scale2=1.0)
-    max_rows = _info(plan).get("max_rows", EXT_RATES_PLAN_MAX_ROWS)
-    require(type(max_rows) is int and 1 <= max_rows <= EXT_RATES_PLAN_MAX_ROWS,
-            f"Invalid ExtRatesPlan max_rows={max_rows}")
+    info = _info(plan)
+    max_rows = info.get("max_rows", requested_rows)
+    if reconstruct_only:
+        require(type(max_rows) is int and max_rows == 0, f"Invalid ExtRatesPlan max_rows={max_rows}")
+        if "has_scratch" in info:
+            require(not info["has_scratch"], "reconstruct-only ExtRatesPlan allocated scratch")
+    else:
+        require(type(max_rows) is int and 1 <= max_rows <= EXT_RATES_PLAN_MAX_ROWS,
+                f"Invalid ExtRatesPlan max_rows={max_rows}")
     has_mma = ext_rates_has_mma(ext, plan)
     with _EXT_RATES_LOCK:
         plan_id = next(_NEXT_EXT_RATES_ID)
