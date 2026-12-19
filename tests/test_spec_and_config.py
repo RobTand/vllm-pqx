@@ -1,3 +1,4 @@
+import dataclasses
 import gzip
 import io
 import json
@@ -1938,3 +1939,92 @@ def test_sidecar_compat_and_rename_accounting(runtime, tmp_path, monkeypatch):
     stream = [(k, 1) for k in dense()] + [(k, 2) for k in extra]
     mapped = list(ex_cfg.get_checkpoint_weight_mapper().apply(stream))
     assert [k for k, _ in mapped] == list(dense())
+
+
+@dataclasses.dataclass
+class LegacyMapper:
+    """The vLLM WeightsMapper of older releases, with no weights_transforms field: it maps a name by substring,
+    then by prefix, and drops the name on a None value."""
+    orig_to_new_substr: dict = dataclasses.field(default_factory=dict)
+    orig_to_new_prefix: dict = dataclasses.field(default_factory=dict)
+    orig_to_new_suffix: dict = dataclasses.field(default_factory=dict)
+
+    def __or__(self, other):
+        pairs = ((getattr(self, f.name), getattr(other, f.name)) for f in dataclasses.fields(self))
+        return type(self)(*([*a, *b] if isinstance(a, list) else {**a, **b} for a, b in pairs))
+
+    def map_name(self, key):
+        for table, hit in ((self.orig_to_new_substr, str.__contains__), (self.orig_to_new_prefix, str.startswith)):
+            for old, new in table.items():
+                if hit(key, old):
+                    if new is None:
+                        return None
+                    key = key.replace(old, new, 1)
+        return key
+
+    def apply(self, weights):
+        for transform in getattr(self, "weights_transforms", ()):
+            weights = transform(weights)
+        return [(name, t) for key, t in weights if (name := self.map_name(key)) is not None]
+
+
+@dataclasses.dataclass
+class TransformMapper(LegacyMapper):
+    weights_transforms: list = dataclasses.field(default_factory=list)
+
+
+def rtq1_checkpoint(root, extra):
+    return write(root, dense(ext=True) | extra | {PAD: ("U8", [2], bytes(2))}, extended=True, index=True,
+                 changes=dict(must_understand=["rtq1", "pad_tensors"], excluded_components=["vision"]),
+                 edit=lambda s: s[NAME].update(quant_format="rtq1"))
+
+
+@pytest.mark.parametrize("mapper", ["plain", "dataclass"])
+def test_modern_weights_mapper(runtime, tmp_path, mapper):
+    if mapper == "dataclass":
+        runtime.module("vllm.model_executor.models.utils", WeightsMapper=TransformMapper)
+    cfg = configured(runtime, rtq1_checkpoint(tmp_path, {}))
+    # The transform checks consumption when the weights stream, so the mapper exists before the layers claim.
+    weights_mapper = cfg.get_checkpoint_weight_mapper()
+    assert len(weights_mapper.weights_transforms) == 1 and not weights_mapper.orig_to_new_substr
+    assert weights_mapper.orig_to_new_prefix == {"__pqx_pad__.": None, "__exl3_pad__.": None}
+    cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
+    stream = [(key, i) for i, key in enumerate([*dense(ext=True), PAD])]
+    assert list(weights_mapper.apply(stream)) == [(key.replace(".ext.", "."), i) for key, i in stream[:4]]
+
+
+def test_legacy_weights_mapper(runtime, tmp_path):
+    runtime.module("vllm.model_executor.models.utils", WeightsMapper=LegacyMapper)
+    extra = dense("vision.encoder.proj")
+    cfg = configured(runtime, rtq1_checkpoint(tmp_path, extra))
+    # With no transform to defer it, consumption is checked when the mapper is made.
+    with pytest.raises(ValueError, match="unclaimed"):
+        cfg.get_checkpoint_weight_mapper()
+    cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
+    weights_mapper = cfg.get_checkpoint_weight_mapper()
+    assert type(weights_mapper) is LegacyMapper
+    assert weights_mapper.orig_to_new_substr == {NAME + ".ext.trellis": NAME + ".trellis", **dict.fromkeys(extra)}
+    assert weights_mapper.orig_to_new_prefix == {"__pqx_pad__.": None, "__exl3_pad__.": None}
+    # vLLM joins the mapper of the model and this one with |=.
+    combined = LegacyMapper(orig_to_new_prefix={"model.": "language_model.model."})
+    combined |= weights_mapper
+    stream = [(key, i) for i, key in enumerate([*dense(ext=True), *extra, PAD])]
+    renamed = [(key.replace(".ext.", ".").replace("model.", "language_model.model.", 1), i) for key, i in stream[:4]]
+    assert combined.apply(stream) == renamed
+    # An extension key that the reader did not check is refused before any weight loads.
+    cfg._ext_key_map.clear()
+    with pytest.raises(ValueError, match="unvalidated extension key " + NAME + ".ext.trellis"):
+        cfg.get_checkpoint_weight_mapper()
+
+
+def test_legacy_weights_mapper_refuses_substrings(runtime, tmp_path):
+    runtime.module("vllm.model_executor.models.utils", WeightsMapper=LegacyMapper)
+    # The excluded key encoder.proj.suh is a substring of vision.encoder.proj.suh, which a substring map would drop.
+    cfg = configured(runtime, write(tmp_path, dense(ext=True) | dense("encoder.proj") | dense("vision.encoder.proj"),
+                                    extended=True, changes=dict(must_understand=["rtq1"]),
+                                    edit=lambda s: s[NAME].update(quant_format="rtq1")))
+    cfg.exclude_leaves(["encoder.proj"], reason="unused")
+    for name in (NAME, "vision.encoder.proj"):
+        cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), name)
+    with pytest.raises(ValueError, match="ambiguous substring weight mapping for encoder.proj"):
+        cfg.get_checkpoint_weight_mapper()

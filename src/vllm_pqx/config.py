@@ -1,6 +1,8 @@
 """Resolve individual checkpoint leaves before vLLM stacks their weights."""
 
 import bisect
+import dataclasses
+import inspect
 import os
 from dataclasses import dataclass, replace
 from types import MappingProxyType
@@ -291,6 +293,11 @@ class PqxConfig(QuantizationConfig):
         from vllm.model_executor.models.utils import WeightsMapper
 
         exact = dict(self._ext_key_map)
+        drop_pads = {prefix: None for prefix in PAD_TENSOR_PREFIXES}
+        fields = ({f.name for f in dataclasses.fields(WeightsMapper)} if dataclasses.is_dataclass(WeightsMapper)
+                  else inspect.signature(WeightsMapper).parameters)
+        if "weights_transforms" not in fields:
+            return WeightsMapper(orig_to_new_substr=self._substring_map(exact), orig_to_new_prefix=drop_pads)
 
         # Return a base WeightsMapper: vLLM AutoWeightsLoader combines mappers with `|=`,
         # whose __or__ copies only dataclass fields and drops subclass overrides.
@@ -306,10 +313,23 @@ class PqxConfig(QuantizationConfig):
                 else:
                     yield key, tensor
 
-        return WeightsMapper(
-            weights_transforms=[_remap_ext_weights],
-            orig_to_new_prefix={prefix: None for prefix in PAD_TENSOR_PREFIXES},
-        )
+        return WeightsMapper(weights_transforms=[_remap_ext_weights], orig_to_new_prefix=drop_pads)
+
+    def _substring_map(self, exact):
+        """Return the renames and drops of a WeightsMapper without weights_transforms, which maps names by
+        substring: each checked extension key to its name, and each excluded key to None. No key of the map may
+        be in another checkpoint key or new name, so that each maps only itself."""
+        self.verify_complete_consumption()
+        ck = self.checkpoint
+        for key in sorted(ck.physical_non_pad_keys - self._excluded_keys):
+            if ".ext." in key and key not in exact:
+                raise ValueError(f"unvalidated extension key {key}")
+        substr = {**exact, **{key: None for key in sorted(self._excluded_keys)}}
+        names = ck.physical_non_pad_keys | ck.pad_tensors | set(exact.values())
+        for old in substr:
+            if any(old in name and old != name for name in names):
+                raise ValueError(f"ambiguous substring weight mapping for {old}")
+        return substr
 
     def record_write(self, raw_key, destination, shard_id=None):
         require(_nonempty(raw_key) and _nonempty(destination), "invalid write key or destination")
