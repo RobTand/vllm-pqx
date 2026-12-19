@@ -1343,6 +1343,47 @@ def test_ext_rates_handle_args(rates_ext):
     assert not rates_ext.plans[-1].calls
 
 
+def test_ext_rates_requires_plan_device(rates_ext):
+    b = torch.zeros(8, 8, 72, dtype=torch.int16)
+    u = torch.ones(128, dtype=torch.half)
+    handle = ops.prepare_ext_rates(b, u, u, 4.5, 128, 128, sides="in_out")
+    assert handle.device == b.device
+    x = torch.ones(2, 128, dtype=torch.half)
+    mx, mu = x.to("meta"), u.to("meta")
+    # Operands that agree with each other but not with the plan, a stray svh, and an empty batch.
+    for args in ((mx, mu, mu), (x, u, mu), (x, mu, u), (mx, u, u), (mx[:0], u, u)):
+        with pytest.raises(ValueError, match="device cpu"):
+            ops.pqx_ext_rates_fwd(*args, 128, "in_out", False, False, handle.plan_id)
+    assert not rates_ext.plans[-1].calls
+
+
+def test_gemm_scratch_is_fp16(monkeypatch):
+    monkeypatch.setattr(ops, "_GEMM_SCRATCH", {})
+    monkeypatch.setattr(ops, "_GEMM_SCRATCH_RETIRED", [])
+    for dtype in (torch.bfloat16, torch.float32, torch.half):
+        scratch = ops.gemm_scratch(torch.zeros(3, 128, dtype=dtype))
+        assert scratch.dtype == torch.half and scratch.shape == (3, 128) and scratch.is_contiguous()
+    buf, = ops._GEMM_SCRATCH.values()
+    assert buf.dtype == torch.half and buf.numel() == ops.MAX_DECODE_ROWS * 128
+
+
+def test_warmup_per_stream(runtime, ext, monkeypatch):
+    from vllm_pqx import linear
+
+    layer, s = runtime.linear.ReplicatedLinear(), leaf()
+    method = create(runtime, layer, [s])
+    load(layer, s)
+    method.process_weights_after_loading(layer)
+    seen = set()
+    for _ in range(2):
+        method.warmup(layer, [1], seen)
+    assert len(ext.calls) == 1
+    # A new stream has its own scratch, so exl3_gemm warms again there.
+    monkeypatch.setattr(linear, "_stream_id", lambda device: 1)
+    method.warmup(layer, [1], seen)
+    assert len(ext.calls) == 2
+
+
 def test_direct_decode_rejects_wrong_device(runtime, rates_ext):
     layer = runtime.linear.MergedColumnParallelLinear()
     specs = [leaf(3), extended_leaf()]

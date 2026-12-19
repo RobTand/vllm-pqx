@@ -36,10 +36,11 @@ _GEMM_SCRATCH, _GEMM_SCRATCH_RETIRED = {}, []
 
 class _ExtRatesHandle:
     __slots__ = ("plan_id", "plan", "ext", "has_mma", "max_rows", "sides", "out_n", "wide", "out_pad",
-                 "rotate_in", "rotate_out", "gemv_limit", "gemv_fn", "mma_fn", "__weakref__")
+                 "rotate_in", "rotate_out", "gemv_limit", "gemv_fn", "mma_fn", "device", "__weakref__")
 
-    def __init__(self, plan_id, plan, ext, has_mma, max_rows, sides, out_n, wide):
+    def __init__(self, plan_id, plan, ext, has_mma, max_rows, sides, out_n, wide, device):
         self.plan_id, self.plan, self.ext, self.has_mma, self.max_rows = plan_id, plan, ext, has_mma, max_rows
+        self.device = device
         self.sides, self.out_n, self.wide, self.out_pad = sides, out_n, wide, pad_128(out_n)
         self.rotate_in, self.rotate_out = sides in ("in_out", "in_only"), sides in ("in_out", "out_only")
         self.gemv_limit = min(EXT_RATES_GEMV_MAX_ROWS, max_rows)
@@ -56,16 +57,17 @@ def stream_id(device):
 
 
 def gemm_scratch(x):
-    """Return an (m, k) view of the exl3_gemm Hadamard scratch for x's stream. Grow it only outside capture."""
+    """Return an (m, k) FP16 view of the exl3_gemm Hadamard scratch for x's stream, for any x dtype.
+    Grow it only outside capture."""
     m, k = x.shape
     key = (x.device, stream_id(x.device))
     buf = _GEMM_SCRATCH.get(key)
     if buf is None or buf.numel() < m * k:
         if x.is_cuda and torch.cuda.is_current_stream_capturing():
-            return torch.empty_like(x)
+            return torch.empty((m, k), dtype=torch.float16, device=x.device)
         if buf is not None:
             _GEMM_SCRATCH_RETIRED.append(buf)
-        buf = _GEMM_SCRATCH[key] = x.new_empty(max(m, MAX_DECODE_ROWS) * k)
+        buf = _GEMM_SCRATCH[key] = torch.empty(max(m, MAX_DECODE_ROWS) * k, dtype=torch.float16, device=x.device)
     return buf[:m * k].view(m, k)
 
 
@@ -223,7 +225,7 @@ def prepare_ext_rates(trellis, suh, svh, k, in_pad, out_n, *, sides, wide=False)
     has_mma = ext_rates_has_mma(ext, plan)
     with _EXT_RATES_LOCK:
         plan_id = next(_NEXT_EXT_RATES_ID)
-        handle = _ExtRatesHandle(plan_id, plan, ext, has_mma, max_rows, sides, out_n, wide)
+        handle = _ExtRatesHandle(plan_id, plan, ext, has_mma, max_rows, sides, out_n, wide, trellis.device)
         _EXT_RATES_PLANS[plan_id] = handle
     return handle
 
@@ -232,7 +234,9 @@ def ext_rates_forward(x, handle, suh, svh, out_n, *, sides, fp32, wide=False):
     require(sides in SIDES, f"Invalid rotation sides {sides}")
     require((sides, out_n, wide) == (handle.sides, handle.out_n, handle.wide),
             f"ExtRatesPlan {handle.plan_id} serves sides={handle.sides}, out_n={handle.out_n}, wide={handle.wide}")
-    require(x.device == suh.device, f"PQX x requires device {suh.device}")
+    device = handle.device
+    if not x.device == suh.device == svh.device == device:
+        raise ValueError(f"PQX x, suh and svh require device {device}")
     m, in_pad = x.shape
     out_dtype = torch.float32 if fp32 or wide else torch.half
     if not m:

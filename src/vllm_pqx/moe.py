@@ -40,26 +40,35 @@ def _align_up(nbytes):
 class _MoESlabArena:
     """Carve 256 B aligned expert planes from a few device slabs instead of one tensor per plane.
 
-    A slab holds at most _MOE_SLAB_BYTES unless one plane needs more. The last slab holds only
-    the planned remainder. The layer keeps each slab as a non-persistent buffer."""
+    A shared slab holds at most _MOE_SLAB_BYTES. A larger plane gets its own slab of its exact size,
+    and the open shared slab stays open for the planes that follow. The last shared slab holds only
+    the planned remainder of the shared planes. The layer keeps each slab as a non-persistent buffer."""
 
-    def __init__(self, layer, planned_bytes):
-        self.layer, self.remaining, self.slabs, self.offset, self.end = layer, planned_bytes, [], 0, 0
+    def __init__(self, layer, sizes):
+        """sizes: the aligned byte size of each plane the loaders will request."""
+        self.layer, self.count, self.slab, self.offset, self.end = layer, 0, None, 0, 0
+        self.remaining = sum(n for n in sizes if n <= _MOE_SLAB_BYTES)
+
+    def _new_slab(self, cap, device):
+        slab = torch.empty(cap + _MOE_SLAB_ALIGN, dtype=torch.uint8, device=device)
+        self.layer.register_buffer(f"_pqx_moe_slab_{self.count}", slab, persistent=False)
+        self.count += 1
+        return slab, -slab.data_ptr() % _MOE_SLAB_ALIGN
 
     def __call__(self, shape, dtype, device):
         nbytes = math.prod(shape) * dtype.itemsize
         need = _align_up(nbytes)
-        if not self.slabs or self.slabs[-1].device != device or self.offset + need > self.end:
-            cap = max(min(self.remaining, _MOE_SLAB_BYTES), need)
-            slab = torch.empty(cap + _MOE_SLAB_ALIGN, dtype=torch.uint8, device=device)
-            self.offset = -slab.data_ptr() % _MOE_SLAB_ALIGN
-            self.end = self.offset + cap
-            self.layer.register_buffer(f"_pqx_moe_slab_{len(self.slabs)}", slab, persistent=False)
-            self.slabs.append(slab)
-        raw = self.slabs[-1][self.offset:self.offset + nbytes]
-        self.offset += need
-        self.remaining -= need
-        return raw.view(dtype).view(shape)
+        if need > _MOE_SLAB_BYTES:
+            slab, start = self._new_slab(need, device)
+        else:
+            if self.slab is None or self.slab.device != device or self.offset + need > self.end:
+                cap = max(min(self.remaining, _MOE_SLAB_BYTES), need)
+                self.slab, self.offset = self._new_slab(cap, device)
+                self.end = self.offset + cap
+            slab, start = self.slab, self.offset
+            self.offset += need
+            self.remaining -= need
+        return slab[start:start + nbytes].view(dtype).view(shape)
 
 
 def _encode_rdna_rate(k):
@@ -207,10 +216,9 @@ class PqxMoEMethod(FusedMoEMethodBase):
         self._expert_map = self._read_expert_map(layer)
         layer._pqx_ready = False
         self.loaded, self._plane_views = set(), {}
-        planned = sum(_align_up(math.prod(self._plane_shape(role, plane, e)) * ops.WIRE_DTYPES[plane].itemsize)
-                      for e, local in enumerate(self._expert_map) if local != -1
-                      for role in self.roles for plane in _PLANES)
-        self._arena = _MoESlabArena(layer, planned)
+        self._arena = _MoESlabArena(layer, (
+            _align_up(math.prod(self._plane_shape(role, plane, e)) * ops.WIRE_DTYPES[plane].itemsize)
+            for e, local in enumerate(self._expert_map) if local != -1 for role in self.roles for plane in _PLANES))
         for (group, kind), dtype in params.items():
             param = nn.Parameter(torch.empty(0, dtype=dtype), requires_grad=False)
             set_weight_attrs(param, {"weight_loader": self._loader(layer, group, kind)})

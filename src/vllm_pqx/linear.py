@@ -276,7 +276,7 @@ class PqxLinearMethod(LinearMethodBase):
                 if not 0 < m <= ops.MAX_DECODE_ROWS:
                     continue
                 bucket = m if m <= 4 else ops.m_bucket(m)
-                key = (bucket, self.in_pad, v.numel(), plan.k, plan.fp32, b.device)
+                key = (bucket, self.in_pad, v.numel(), plan.k, plan.fp32, b.device, _stream_id(b.device))
                 if key not in seen_keys:
                     x = torch.zeros((bucket, self.in_pad), dtype=torch.half, device=b.device)
                     ops.pqx_gemm_fwd(x, b, u, v, plan.fp32, plan.width)

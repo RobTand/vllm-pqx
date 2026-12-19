@@ -827,10 +827,11 @@ def test_slab_buffer_count(runtime, kernels):
     assert len(dict(layer.named_buffers())) == len(dict(small.named_buffers()))
 
 
-def test_slab_chunks(runtime, kernels, monkeypatch):
+@pytest.mark.parametrize("limit", [4096, 1024])
+def test_slab_chunks(runtime, kernels, monkeypatch, limit):
     from vllm_pqx import moe
 
-    monkeypatch.setattr(moe, "_MOE_SLAB_BYTES", 4096)
+    monkeypatch.setattr(moe, "_MOE_SLAB_BYTES", limit)
     layer = runtime.experts()
     method = make_method(layer)
     load(layer, method)
@@ -838,16 +839,21 @@ def test_slab_chunks(runtime, kernels, monkeypatch):
     assert len(slabs) > 1 and sorted(owners) == list(range(len(slabs)))
     trellis = torch.arange(3072, dtype=torch.int32).short().view(8, 8, 48)
     scale = torch.arange(129, dtype=torch.half)[1:]
+    shared = []
     for i, spans in owners.items():
         cap, used = slabs[i].numel() - 256, sum(aligned(e - s) for s, e, _ in spans)
-        assert used <= cap <= max(4096, used)
+        # No slab has unused bytes beyond the alignment pad.
+        assert cap == used
         if any(key[1] == "trellis" for _, _, key in spans):
             # A 6144 B plane exceeds the slab size and gets a dedicated slab of its exact size.
-            assert len(spans) == 1 and cap == used == 6144
+            assert len(spans) == 1 and used == 6144
+        else:
+            shared.append(used)
         for _, _, key in spans:
             assert torch.equal(method._plane_views[key], trellis if key[1] == "trellis" else scale)
-    # The final slab holds only the planned remainder.
-    assert slabs[-1].numel() - 256 == sum(aligned(e - s) for s, e, _ in owners[len(slabs) - 1])
+    # The twelve 256 B scale planes arrive between the large planes and still fill the fewest shared slabs.
+    assert sum(shared) == 12 * 256 and len(shared) == -(-12 * 256 // limit)
+    assert all(used <= limit for used in shared)
     check_tables(method)
 
 
@@ -862,9 +868,16 @@ def test_bf16_input_clamp(runtime, kernels):
     for x in bits:
         method.apply(layer, x, rw, ids)
     got = torch.cat([call[0] for call in kernels.coop]).flatten()
-    want = bits.flatten().float().clamp(-65504.0, 65504.0).half()
-    same = (got.view(torch.int16) == want.view(torch.int16)) | (got.isnan() & want.isnan())
-    assert got.dtype == torch.half and bool(same.all())
+    source = bits.flatten()
+    want = source.float().clamp(-65504.0, 65504.0).half()
+    nan = source.isnan()
+    # No NaN becomes finite and no value becomes NaN. Every other BF16 value gets the exact bits of a
+    # clamp in FP32 followed by the cast.
+    assert got.dtype == torch.half and int(nan.sum()) == 254
+    assert torch.equal(got.isnan(), nan) and torch.equal(want.isnan(), nan)
+    assert torch.equal(got[~nan].view(torch.int16), want[~nan].view(torch.int16))
+    # The cast and the clamp can change a NaN payload, but each NaN stays a quiet FP16 NaN.
+    assert bool(((got[nan].view(torch.int16) & 0x7E00) == 0x7E00).all())
     assert torch.equal(bits.view(torch.int16), before)
     x = torch.ones(32, 128, dtype=torch.half)
     method.apply(layer, x, rw, ids)
