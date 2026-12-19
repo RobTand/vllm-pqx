@@ -2745,3 +2745,80 @@ def test_epilogue_invalid_mode_never_falls_back(runtime, ext, vllm_ops, monkeypa
         with pytest.raises(ValueError, match="VLLM_PQX_EPILOGUE"):
             bf16_op(method_ok, bf16_input(m))
     assert not ext.epilogue and not ext.fused
+
+
+@pytest.mark.parametrize(
+    ("case", "backend"),
+    [
+        ("five", "eager"),
+        ("five", "aot_eager"),
+        ("gain", "eager"),
+        ("gain", "aot_eager"),
+        ("fp16_gemm", "eager"),
+        ("fp16_ext_rates", "eager"),
+        ("fp16_reconstruct", "eager"),
+    ],
+)
+def test_compiled_fallback_rejects_invalid_epilogue_mode(runtime, rates_ext, vllm_ops, monkeypatch, case, backend):
+    epilogue_ext(rates_ext)
+    if case == "five":
+        layer, method = bf16_layer(runtime, monkeypatch, 5)
+        dtype = torch.bfloat16
+    elif case == "gain":
+        layer = runtime.linear.MergedColumnParallelLinear()
+        specs = [leaf(3), rtq1_leaf(2.5)]
+        method = create(runtime, layer, specs, dtype=torch.bfloat16)
+        load(layer, specs[0], 0)
+        load(layer, specs[1], 1, scales=(torch.ones(128, dtype=torch.bfloat16) * 2,
+                                         torch.ones(128, dtype=torch.bfloat16) * 3))
+        method.process_weights_after_loading(layer)
+        assert method.plan[1].has_gain
+        dtype = torch.bfloat16
+    else:
+        layer = runtime.linear.ReplicatedLinear()
+        if case == "fp16_reconstruct":
+            spec = rtq1_leaf(2.5)
+            spec.rotation["sides"] = "in_only"
+            spec.rotation["scale_dtype"] = "fp16"
+        else:
+            spec = leaf(3) if case == "fp16_gemm" else extended_leaf(4.5)
+        method = create(runtime, layer, [spec], dtype=torch.half)
+        load(layer, spec)
+        method.process_weights_after_loading(layer)
+        assert (method.plan[0].path == "reconstruct") == (case == "fp16_reconstruct")
+        dtype = torch.half
+    recon_calls = []
+    if case == "fp16_reconstruct":
+        def fake_reconstruct(x, trellis, suh, svh, *, sides):
+            recon_calls.append((x.shape[0], sides))
+            return x.new_zeros((x.shape[0], svh.numel()), dtype=torch.float32)
+
+        monkeypatch.setattr(ops, "reconstruct_rotated_forward", fake_reconstruct)
+    assert not method._bf16_linear
+    method._is_cuda = True
+    torch._dynamo.reset()
+    compiled = torch.compile(lambda x: method.apply(layer, x), backend=backend, fullgraph=True, dynamic=False)
+
+    def make_x(m):
+        x = bf16_input(m, m) if dtype == torch.bfloat16 else torch.ones(m, 128, dtype=torch.half)
+        if m >= 2:
+            torch._dynamo.mark_dynamic(x, 0)
+        return x
+
+    # Warm the compiled fallback graph while VLLM_PQX_EPILOGUE is valid.
+    for m in (2, ops.MAX_DECODE_ROWS + 1):
+        assert compiled(make_x(m)).shape == (m, method._total_out)
+    rates_ext.calls.clear()
+    rates_ext.epilogue.clear()
+    rates_ext.fused.clear()
+    recon_calls.clear()
+    for plan in rates_ext.plans:
+        plan.calls.clear()
+    monkeypatch.setenv("VLLM_PQX_EPILOGUE", "AUTO")
+    # Every compiled fallback invocation (decode, prefill, and zero-row) must reject an invalid mode with zero kernels.
+    for m in (0, 2, ops.MAX_DECODE_ROWS + 1):
+        with pytest.raises(ValueError, match="VLLM_PQX_EPILOGUE"):
+            compiled(make_x(m))
+    assert not rates_ext.calls and not rates_ext.epilogue and not rates_ext.fused and not recon_calls
+    assert all(not plan.calls for plan in rates_ext.plans)
+    torch._dynamo.reset()

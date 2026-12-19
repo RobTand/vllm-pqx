@@ -382,6 +382,7 @@ def ext_rates_forward(x, handle, suh, svh, out_n, *, sides, fp32, wide=False):
 
 def pqx_ext_rates_fwd(x: Tensor, suh: Tensor, svh: Tensor, out_n: int, sides: str,
                       out_fp32: bool, wide: bool, plan_id: int) -> Tensor:
+    epilogue_mode()
     with _EXT_RATES_LOCK:
         handle = _EXT_RATES_PLANS.get(plan_id) if type(plan_id) is int else None
     if handle is None:
@@ -401,6 +402,7 @@ def gemm_unchecked(gemm, x, trellis, suh, svh, out_fp32, out_n):
 
 def pqx_gemm_fwd(x: Tensor, trellis: Tensor, suh: Tensor, svh: Tensor,
                   out_fp32: bool, out_n: int) -> Tensor:
+    epilogue_mode()
     _operands(x, trellis, suh, svh, out_n)
     if not x.size(0):
         return _output(x, out_n, out_fp32)
@@ -408,6 +410,7 @@ def pqx_gemm_fwd(x: Tensor, trellis: Tensor, suh: Tensor, svh: Tensor,
 
 
 def _prefill(x, trellis, suh, svh, k, out_fp32, out_n, int8):
+    epilogue_mode()
     n = _operands(x, trellis, suh, svh, out_n, k)
     if not x.size(0):
         return _output(x, out_n, out_fp32)
@@ -446,6 +449,7 @@ def pqx_int8_prefill(x: Tensor, trellis: Tensor, suh: Tensor, svh: Tensor,
 
 
 def pqx_reconstruct_fwd(x: Tensor, trellis: Tensor, suh: Tensor, svh: Tensor, sides: str) -> Tensor:
+    epilogue_mode()
     return reconstruct_rotated_forward(x, trellis, suh, svh, sides=sides)
 
 
@@ -944,6 +948,7 @@ def pqx_bf16_rescale_fwd(x: Tensor, suh_abs: Optional[Tensor], suh_max: Optional
                          suh_norm: Optional[Tensor], mode: str) -> tuple[Tensor, Tensor]:
     """Return bf16_safe_rescale_fused of the BF16 x: FP16 x and its (m, 2) FP32 scale, or a (0, 2) scale unless
     mode is "auto"."""
+    epilogue_mode()
     x = plain(x, 16)
     x16, scale = bf16_safe_rescale_fused(fused_bf16_kernels(get_ext())["bf16_rescale_to_fp16"], x, suh_abs,
                                          suh_max, suh_norm, mode)
@@ -952,6 +957,7 @@ def pqx_bf16_rescale_fwd(x: Tensor, suh_abs: Optional[Tensor], suh_max: Optional
 
 def pqx_bf16_unscale_fwd(y: Tensor, scale: Optional[Tensor], width: int, bias: Optional[Tensor]) -> Tensor:
     """Return bf16_unscale(y[:, :width], scale) + bias as a new (m, width) BF16 tensor."""
+    epilogue_mode()
     y = plain(y)
     out = y.new_empty((y.shape[0], width), dtype=torch.bfloat16)
     return bf16_unscale_fused(fused_bf16_kernels(get_ext())["fp32_unscale_to_bf16_into"], y, plain(scale), out, 0,
