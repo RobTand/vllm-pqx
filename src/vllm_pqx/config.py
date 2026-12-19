@@ -123,6 +123,8 @@ class PqxConfig(QuantizationConfig):
         self.written_keys = {}
         self._raw_leaves = {}
         self._excluded_leaves = {}
+        self._excluded_keys = set()
+        self._excluded_written = set()
         self._stacked_raw = {}
         self._buffer_keys = set()
         self._sidecar_binding = None
@@ -246,6 +248,8 @@ class PqxConfig(QuantizationConfig):
         require(_nonempty(raw_key) and _nonempty(destination), "invalid write key or destination")
         require(raw_key not in self.written_keys, f"duplicate write {raw_key}")
         self.written_keys[raw_key] = destination, shard_id
+        if raw_key in self._excluded_keys:
+            self._excluded_written.add(raw_key)
 
     def _record_shard(self, leaf, kind, destination, shard_id=None):
         suffix = leaf.trellis_suffix if kind == "trellis" else kind
@@ -271,6 +275,7 @@ class PqxConfig(QuantizationConfig):
             require(not (keys & self._stacked_raw.keys() or keys & self._buffer_keys or keys & self.written_keys.keys()),
                     f"{name} already has a destination")
         self._excluded_leaves.update(dict.fromkeys(names, reason))
+        self._excluded_keys.update(k for n in names for k in ck.leaves[n].stored_tensors)
         self._checked = False
 
     def _destinations(self, raw_keys, *, buffers):
@@ -307,8 +312,8 @@ class PqxConfig(QuantizationConfig):
         if self._checked and model is None and not require_writes and not self._excluded_leaves:
             return
         leaves, binding = ck.leaves, self._sidecar_binding
-        excluded = {key for n in self._excluded_leaves for key in leaves[n].stored_tensors}
-        conflicts = (self._claimed_leaves & self._excluded_leaves.keys()) | (excluded & self.written_keys.keys())
+        excluded = self._excluded_keys
+        conflicts = (self._excluded_leaves.keys() & self._claimed_leaves) | self._excluded_written
         require(not conflicts, f"excluded leaves claimed or written {sorted(conflicts)}")
         if require_writes:
             active = self.checkpoint.physical_non_pad_keys - excluded

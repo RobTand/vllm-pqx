@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 import re
 import struct
 from collections.abc import Mapping
@@ -27,7 +28,11 @@ SUPPORTED_TOKENS = frozenset({"pad_tensors", "per_expert_mixed_k", "native_fp8_f
                               "custom_rotation", "bf16_scales", "rtq1", "extended_half_rates"})
 SIDECAR_ONLY_KEYS = frozenset({"tensor_storage", "leaf_defaults", "leaf_overrides"})
 SIDECAR_CONFIG_NAMES = ("quantization_config.json", "quantization_config.json.zst", "quantization_config.json.gz")
-
+_EXPERT_LEAF = re.compile(r"((?:.*\.)?experts)\.([0-9]+)\.(.*)")
+_MUL1_BYTES = struct.pack("<I", MUL1_MULTIPLIER)
+_MUL1_DESC = {"dtype": "I32", "shape": [], "n_bytes": 4}
+_MUL1_PREAD_WORKERS = 16
+_MUL1_PREAD_MIN_MARKERS = 256
 
 _RESERVED_SUFFIXES = frozenset({
     "weight", "bias", "trellis", "suh", "svh", "su", "sv", "mul1", "signs", "weight_packed",
@@ -251,21 +256,74 @@ def _blocks(file, offset, length):
         length -= len(block)
 
 
+def _pread_exact(fd, length, offset):
+    data = os.pread(fd, length, offset)
+    if not data or len(data) == length:
+        return data
+    buf = bytearray(data)
+    while len(buf) < length and (chunk := os.pread(fd, length - len(buf), offset + len(buf))):
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _read_at(file, length, offset):
+    file.seek(offset)
+    data = b""
+    while len(data) < length and (chunk := file.read(length - len(data))):
+        data += chunk
+    return data
+
+
+def _check_mul1_markers(file, markers):
+    if not markers:
+        return
+    if not hasattr(os, "pread"):
+        for offset, key in markers:
+            require(_read_at(file, 4, offset) == _MUL1_BYTES, f"{key} invalid marker")
+        return
+    fd = file.fileno()
+    count = len(markers)
+    if count < _MUL1_PREAD_MIN_MARKERS:
+        for offset, key in markers:
+            require(_pread_exact(fd, 4, offset) == _MUL1_BYTES, f"{key} invalid marker")
+        return
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _scan(start, stop):
+        for i in range(start, stop):
+            offset, key = markers[i]
+            if _pread_exact(fd, 4, offset) != _MUL1_BYTES:
+                return i, key
+        return None
+
+    workers = min(_MUL1_PREAD_WORKERS, (count + _MUL1_PREAD_MIN_MARKERS - 1) // _MUL1_PREAD_MIN_MARKERS)
+    step = (count + workers - 1) // workers
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        scans = [pool.submit(_scan, i, min(i + step, count)) for i in range(0, count, step)]
+        first = min(filter(None, (scan.result() for scan in scans)), default=None)
+    if first:
+        raise ValueError(f"{first[1]} invalid marker")
+
+
 def _read_shard(path):
     require(path.is_file(), f"missing shard {path.name}")
-    with path.open("rb") as file:
+    with path.open("rb", buffering=0) as file:
         _, tensors, header_end = read_header(file)
         cursor = header_end
+        pads, markers = [], []
         for key, tensor in tensors.items():
             if is_pad_key(key):
                 require(tensor["dtype"] == "U8" and len(tensor["shape"]) == 1, f"invalid pad {key}")
-                for block in _blocks(file, cursor, tensor["n_bytes"]):
-                    require(not block.strip(b"\0"), f"{key} nonzero pad")
+                pads.append((cursor, key, tensor["n_bytes"]))
             if key.endswith(".mul1"):
-                require(tensor == dict(dtype="I32", shape=[], n_bytes=4), key)
-                file.seek(cursor)
-                require(file.read(4) == struct.pack("<I", MUL1_MULTIPLIER), f"{key} invalid marker")
+                require(tensor == _MUL1_DESC, key)
+                markers.append((cursor, key))
             cursor += tensor["n_bytes"]
+        for offset, key, n_bytes in pads:
+            for block in _blocks(file, offset, n_bytes):
+                require(not block.strip(b"\0"), f"{key} nonzero pad")
+        _check_mul1_markers(file, markers)
     return tensors, header_end
 
 
@@ -499,7 +557,9 @@ def _leaf(name, meta, q, tensors, sidecar, sidecar_spec, required, auxiliary):
 def _cohorts(leaves, required):
     rates, pairs, cohorts = {}, {}, {}
     for name, leaf in leaves.items():
-        expert = re.fullmatch(r"((?:.*\.)?experts)\.([0-9]+)\.(.*)", name)
+        if "experts." not in name:
+            continue
+        expert = _EXPERT_LEAF.fullmatch(name)
         if not expert:
             continue
         group, number, proj = expert.groups()
@@ -526,7 +586,7 @@ def _check_mx_scales(leaves, physical, locations):
             path, offset = locations[key]
             by_file.setdefault(path, []).append((offset, key))
     for path, scales in by_file.items():
-        with path.open("rb") as file:
+        with path.open("rb", buffering=0) as file:
             for offset, key in sorted(scales):
                 for block in _blocks(file, offset, physical[key]["n_bytes"]):
                     require(b"\xff" not in block, f"{key} invalid E8M0 byte 0xFF")

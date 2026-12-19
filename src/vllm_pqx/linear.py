@@ -29,6 +29,10 @@ def _buffers(layer, i):
             getattr(layer, f"_pqx_svh_{i}"))
 
 
+def _stream_id(device):
+    return torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else 0
+
+
 class PqxLinearMethod(LinearMethodBase):
     def __init__(self, leaf_specs, *, prefix="", is_lm_head=False, config=None,
                  partition_modes=None, shard_id_map=None, shard_groups=None):
@@ -238,11 +242,23 @@ class PqxLinearMethod(LinearMethodBase):
         layer._pqx_ready = True
 
     def warmup(self, layer, capture_sizes, seen_keys):
+        sizes = tuple(capture_sizes)
+        has_positive = any(0 < m for m in sizes)
         for i, plan in enumerate(self.plan):
+            if plan.path == "ext_rates":
+                if has_positive:
+                    b, u, v = _buffers(layer, i)
+                    key = ("ext_rates", self.in_pad, v.numel(), b.device, _stream_id(b.device))
+                    if key not in seen_keys:
+                        x = torch.zeros((1, self.in_pad), dtype=torch.half, device=b.device)
+                        ops.pqx_ext_rates_fwd(x, u, v, plan.width, plan.sides, plan.fp32, False,
+                                              plan.ext_handle.plan_id)
+                        seen_keys.add(key)
+                continue
             if plan.path != "fused":
                 continue
             b, u, v = _buffers(layer, i)
-            for m in capture_sizes:
+            for m in sizes:
                 if not 0 < m <= ops.MAX_DECODE_ROWS:
                     continue
                 bucket = m if m <= 4 else ops.m_bucket(m)

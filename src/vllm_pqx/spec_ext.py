@@ -58,6 +58,7 @@ TORCH_TO_WIRE_DTYPE = {
 WIRE_WIDTH = dict(I8=1, U8=1, I16=2, I32=4, I64=8, F16=2, BF16=2, F32=4, F8_E4M3=1, F8_E5M2=1)
 STRICT_DTYPES = frozenset({"I8", "U8", "I16", "I32", "I64", *FLOAT_DTYPES})
 _MULTI_SUFFIX = re.compile(r"\.(ext\.(?:trellis|weight|weight_packed)|shard_[0-9]+\.trellis)\Z")
+_SHARD_TRELLIS = re.compile(r"(?:^|\.)shard_\d+\.trellis\Z")
 
 
 def require(condition, message):
@@ -70,8 +71,7 @@ def is_pad_key(key):
 
 
 def split_tensor_key(key):
-    match = _MULTI_SUFFIX.search(key)
-    if match:
+    if (".ext." in key or ".shard_" in key) and (match := _MULTI_SUFFIX.search(key)):
         leaf, suffix = key[:match.start()], match[1]
     else:
         leaf, _, suffix = key.rpartition(".")
@@ -86,10 +86,12 @@ def extract_leaf_suffix(leaf_name, key):
 
 
 def _unique(pairs):
-    result = {}
-    for key, value in pairs:
-        require(key not in result, f"duplicate key {key}")
-        result[key] = value
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        seen = set()
+        for key, _ in pairs:
+            require(key not in seen, f"duplicate key {key}")
+            seen.add(key)
     return result
 
 
@@ -150,13 +152,22 @@ def valid_shape(shape):
     return isinstance(shape, list) and all(type(s) is int and s >= 0 for s in shape)
 
 
+def _read_exact(file, length, message):
+    data = file.read(length)
+    if len(data) == length:
+        return data
+    buf = bytearray(data)
+    while buf and len(buf) < length and (chunk := file.read(length - len(buf))):
+        buf.extend(chunk)
+    require(len(buf) == length, message)
+    return bytes(buf)
+
+
 def _read_header(file, size):
-    prefix = file.read(8)
-    require(len(prefix) == 8, "short safetensors header")
-    length, = struct.unpack("<Q", prefix)
+    message = "short safetensors header"
+    length, = struct.unpack("<Q", _read_exact(file, 8, message))
     require(0 < length <= min(MAX_SAFETENSORS_HEADER_BYTES, size - 8), "invalid header length")
-    raw = file.read(length)
-    require(len(raw) == length, "short safetensors header")
+    raw = _read_exact(file, length, message)
     return _json(raw.decode("utf-8")), length
 
 
@@ -280,7 +291,7 @@ def validate_pad_tensors(ordered_keys, has_index, compat_profile, must_understan
             require(has_index is True, "pad_tensors require index")
             pad_after_shard = seen_shard
             pads.add(key)
-        elif re.search(r"(?:^|\.)shard_\d+\.trellis$", key):
+        elif "shard_" in key and _SHARD_TRELLIS.search(key):
             require(not pad_after_shard, f"pad between PLE shards at {key}")
             seen_shard = True
     return frozenset(pads)
