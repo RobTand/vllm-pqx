@@ -1,6 +1,7 @@
 """PQX routed experts for vLLM. The router supplies global expert IDs."""
 
 import math
+import os
 
 import torch
 from torch import nn
@@ -19,6 +20,7 @@ _PLANES = ("trellis", "suh", "svh")
 _INPUT_DTYPES = (torch.half, torch.bfloat16)
 MTILE_T1, MTILE_T2, FUSED_ROWS = 16, 32, 256
 _MOE_SLAB_BYTES, _MOE_SLAB_ALIGN = 128 * 1024 * 1024, 256
+_OFF = ("0", "false", "no", "off")
 
 
 def _local_id(layer, expert_id):
@@ -60,6 +62,13 @@ class _MoESlabArena:
         return raw.view(dtype).view(shape)
 
 
+def _encode_rdna_rate(k):
+    """rdna_moe K for a mul1 codebook: integer rates 1..8 as is, 1.5, 2.5 and 3.5 as 16 + int(k), else None."""
+    if k in (1.5, 2.5, 3.5):
+        return 16 + int(k)
+    return int(k) if k == int(k) and 1 <= k <= 8 else None
+
+
 def _half(t):
     """Return t as contiguous FP16 without a lazy negation bit. Copy only when needed."""
     if t.dtype != torch.half:
@@ -90,7 +99,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
             raise NotImplementedError(f"{prefix} unsupported activation {activation}")
         self.act_id, self.act_name, self.gated = _ACTIVATIONS[activation]
         self.bsz_max = min(32, 256 // self.topk)
-        self._ready = False
+        self._ready, self.rdna_bsz_max = False, 0
 
     def get_fused_moe_quant_config(self, layer):
         return None
@@ -258,8 +267,6 @@ class PqxMoEMethod(FusedMoEMethodBase):
         except ImportError:
             ext = None
         self.moe_backend = recommend_moe_backend(self.is_mixed, ext=ext)
-        if self.moe_backend == "rdna_moe":
-            raise NotImplementedError("rdna_moe kernel dispatch is not yet implemented; set PQX_MOE_BACKEND=stock_coop")
         if self.is_mixed:
             _outside_capture()
         device = self._device = layer.w2_trellis.device
@@ -286,8 +293,11 @@ class PqxMoEMethod(FusedMoEMethodBase):
             self._mixed_plan(layer, device, rates)
         else:
             self.k_gu, self.k_d = (k / 2 for k in rates[0])
-            self._coop_fn = (ext or ops.get_ext()).exl3_moe_coop
-            self._prepare_coop(layer, device)
+            ext = ext or ops.get_ext()
+            self._coop_fn = ext.exl3_moe_coop
+            if self.moe_backend == "rdna_moe":
+                self._select_rdna(ext)
+            self._prepare_coop(layer, device, ext)
         self._ready = layer._pqx_ready = True
 
     def _mixed_plan(self, layer, device, rates):
@@ -304,30 +314,88 @@ class PqxMoEMethod(FusedMoEMethodBase):
             act=self.act_name, act_limit=0.0, act_limit2=0.0, gated=self.gated)
         self._mixed_run = self.mixed_moe_plan.run
 
-    def _prepare_coop(self, layer, device):
+    def _select_rdna(self, ext):
+        """Find the largest decode batch rdna_moe serves. With none, refuse an explicit request or use stock_coop."""
+        codes = tuple(map(_encode_rdna_rate, (self.k_gu, self.k_d)))
+        if None in codes:
+            reason = f"rates {self.k_gu}/{self.k_d} are not integer 1..8 or 1.5, 2.5, 3.5"
+        elif max(codes) >= 17 and os.getenv("EXL3_ROCM_HALF_GEMV", "1").strip().lower() in _OFF:
+            reason = "EXL3_ROCM_HALF_GEMV disables the 1.5, 2.5 and 3.5 rates"
+        elif self.local_num_experts > 32767:
+            reason = f"{self.local_num_experts} local experts exceed 32767"
+        else:
+            reason = f"rdna_moe_fits rejects every batch for Hi={self.hi}, I={self.inter}, top_k={self.topk}"
+            self.rdna_bsz_max = next((b for b in range(min(self.bsz_max, 64 // self.topk), 0, -1)
+                                      if ext.rdna_moe_fits(b * self.topk, self.hi, self.inter, self.hi,
+                                                           codes[0], 2, codes[1], 2, self.gated)), 0)
+        if self.rdna_bsz_max:
+            self._rdna_codes = codes
+        elif os.getenv("PQX_MOE_BACKEND", "auto") == "rdna_moe":
+            raise ValueError(f"{self.prefix} PQX_MOE_BACKEND=rdna_moe cannot serve this layer: {reason}")
+        else:
+            self.moe_backend = "stock_coop"
+
+    def _prepare_coop(self, layer, device, ext):
         rows, slots = self.bsz_max, self.bsz_max * self.topk
         def scratch(name, width, dtype=torch.half, n=slots):
             return _keep(layer, name, torch.empty((n, width), dtype=dtype, device=device))
 
+        # Gate and up rows share one buffer each: coop uses the halves, rdna_moe reads the block.
+        yh, gu = scratch("yh_buf", self.hi, n=2 * slots), scratch("gu_buf", self.inter, n=2 * slots)
         length = slots * (self.inter // PAD_TO) + rows * (self.hi // PAD_TO) + 2 * slots + 3
-        self.work = (scratch("had_g", self.hi), scratch("had_u", self.hi),
-                     scratch("gu_g", self.inter), scratch("gu_u", self.inter), scratch("act_out", self.inter),
+        self.work = (yh[:slots], yh[slots:], gu[:slots], gu[slots:], scratch("act_out", self.inter),
                      scratch("d_out", self.hi, torch.float32),
                      _keep(layer, "coop_ctr", torch.zeros(length, dtype=torch.int32, device=device)),
                      scratch("out_buf", self.hi, torch.float32, rows))
         self._coop_args = (0, self.local_num_experts, self.hi, *self._ptr_tuple, None, None, None,
                            self.k_gu, self.k_gu, self.k_d, False, True, self.act_id, 0.0, 0.0, self.gated,
                            *self.work, None, None)
+        if self.rdna_bsz_max:
+            self._prepare_rdna(layer, device, ext, *((yh, gu) if self.gated else (yh[:slots], gu[:slots])))
         if device.type == "cuda":
-            seen = self.config._warm_moe_keys if self.config else set()
-            for m in ops.CAPTURE_SIZES:
-                key = (self.hi, self.inter, self.hi, self.k_gu, self.k_d, self.act_id, self.gated,
-                       self.local_num_experts, self.topk, m, device)
-                if m <= rows and key not in seen:
-                    x = torch.zeros((m, self.hidden_size), dtype=torch.half, device=device)
-                    ids = torch.zeros((m, self.topk), dtype=torch.long, device=device)
-                    self._coop(x, ids, torch.ones_like(ids, dtype=torch.half))
-                    seen.add(key)
+            self._warm(device)
+
+    def _prepare_rdna(self, layer, device, ext, yh, gu):
+        if self.gated:
+            gate_up = tuple(_keep(layer, f"gu_{k}", torch.cat((self.ptrs[f"g_{k}"], self.ptrs[f"u_{k}"])))
+                            for k in _PLANES)
+        else:
+            gate_up = tuple(self.ptrs[f"u_{k}"] for k in _PLANES)
+        head = (*gate_up, *(self.ptrs[f"d_{k}"] for k in _PLANES), None, None, None, yh, gu, *self.work[4:6])
+        tail = (self._rdna_codes[0], 2, self._rdna_codes[1], 2, self.act_id, self.gated, 0.0, 0.0,
+                0, self.local_num_experts)
+        # out_dst for batch b is the first b rows of hidden_size floats in out_buf: contiguous, aligned
+        # and disjoint from yh, gu, a_had, out and the input.
+        flat, self._rdna_args = self.work[-1].view(-1), [None]
+        for b in range(1, self.rdna_bsz_max + 1):
+            dst = flat[:b * self.hidden_size].view(b, self.hidden_size)
+            self._rdna_args.append((dst, (*head, dst, *tail)))
+        self._rdna_fn = ext.rdna_moe
+        _outside_capture("PQX rdna_moe prewarm requires execution outside CUDA graph capture")
+        dev = device.index if device.index is not None else (
+            torch.cuda.current_device() if device.type == "cuda" else 0)
+        warmed = self.config._warm_rdna_devices if self.config else set()
+        if dev not in warmed:
+            ext.rdna_moe_prewarm(dev)
+            warmed.add(dev)
+
+    def _warm(self, device):
+        """Run each decode tier once per capture size, so capture finds its kernels loaded."""
+        seen = self.config._warm_moe_keys if self.config else set()
+        for m in ops.CAPTURE_SIZES:
+            rdna = m <= self.rdna_bsz_max
+            key = (rdna, self.hi, self.inter, self.hi, self.k_gu, self.k_d, self.act_id, self.gated,
+                   self.local_num_experts, self.topk, m, device)
+            if m <= self.bsz_max and key not in seen:
+                x = torch.zeros((m, self.hidden_size), dtype=torch.half, device=device)
+                ids = torch.zeros((m, self.topk), dtype=torch.long, device=device)
+                (self._rdna_moe if rdna else self._coop)(x, ids, torch.ones_like(ids, dtype=torch.half))
+                seen.add(key)
+
+    def _rdna_moe(self, x, sel, rw):
+        dst, args = self._rdna_args[len(x)]
+        self._rdna_fn(x, sel, rw, *args)
+        return dst
 
     def _coop(self, x, sel, rw):
         self._coop_fn(x, sel, rw, *self._coop_args)
@@ -360,6 +428,8 @@ class PqxMoEMethod(FusedMoEMethodBase):
         if self.is_mixed and bsz <= self.decode_max_b:
             out = self._mixed_out[:bsz]
             self._mixed_run(x16, sel, rw, out, self.mixed_moe_mode)
+        elif bsz <= self.rdna_bsz_max:
+            out = self._rdna_moe(x16, sel, rw)
         elif not self.is_mixed and bsz <= self.bsz_max:
             out = self._coop(x16, sel, rw)
         else:

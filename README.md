@@ -65,7 +65,8 @@ See [third-party notices](THIRD_PARTY_NOTICES.md).
 | `PQX_INT8_PREFILL` | Enable available INT8 prefill with a nonzero integer (default enabled). |
 | `PQX_INT8_PREFILL_MAX_K` | Maximum bits per weight for INT8 prefill, including explicit hints (default `5.0`). |
 | `PQX_INT8_GEMV` | Set the legacy kernel option at import if unset (default `0`). |
-| `PQX_MOE_BACKEND` | Use `auto` (default), `stock_coop` for uniform rates or `optionb` for mixed rates. The plugin cannot dispatch `rdna_moe` yet. |
+| `PQX_MOE_BACKEND` | Use `auto` (default), `stock_coop` or `rdna_moe` for uniform rates, or `optionb` for mixed rates. `rdna_moe` needs an extension that exports `rdna_moe`, `rdna_moe_fits` and `rdna_moe_prewarm` (ROCm builds). It serves decode batches up to the largest size that `rdna_moe_fits` accepts (at most `64 // top_k`). `stock_coop` serves the larger decode batches. `auto` selects `rdna_moe` only when the extension recommends it and exports all three. An explicit `rdna_moe` that cannot serve a layer stops the load. |
+| `EXL3_ROCM_HALF_GEMV` | Set `0` to stop `rdna_moe` for the 1.5, 2.5 and 3.5 rates (default `1`). |
 | `PQX_MOE_MAX_B` | Mixed-rate decode batch limit (default `8`, maximum `min(32, 256 // top_k)`). |
 | `PQX_MOE_MODE` | Mixed-rate plan mode (default `auto`). |
 
