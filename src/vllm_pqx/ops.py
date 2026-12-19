@@ -3,6 +3,7 @@
 import itertools
 import math
 import os
+import struct
 import threading
 import weakref
 from typing import Optional
@@ -987,7 +988,6 @@ def m_bucket(m):
 MOE_FUSED_KERNELS = ("pqx_moe_bf16_prep", "pqx_moe_swiglu_clamp", "pqx_moe_weighted_reduce_bf16")
 MOE_FUSED_MODES = ("off", "auto", "force")
 _MOE_MAX_COLS = 1 << 20
-_BF16_MAX = torch.finfo(torch.bfloat16).max
 
 
 def moe_fused_mode():
@@ -1024,12 +1024,20 @@ def moe_fused_fn(name, device):
     return fn
 
 
-def _moe_check(t, name, dtypes, shape, device, *, align=1, contiguous=True):
+def _moe_check(t, name, dtypes, shape, device, *, align=None, contiguous=True):
     if t.dtype not in dtypes or tuple(t.shape) != tuple(shape) or t.device != device:
         raise ValueError(f"{name} must be {tuple(shape)} {'|'.join(map(str, dtypes))} on {device}, "
                          f"got {tuple(t.shape)} {t.dtype} on {t.device}")
-    if (contiguous and not t.is_contiguous()) or t.is_neg() or t.is_conj() or (t.numel() and t.data_ptr() % align):
-        raise ValueError(f"{name} must be contiguous, {align} B aligned and without a negative or conjugate bit")
+    need_align = t.element_size() if align is None else align
+    if t.is_neg() or t.is_conj() or (t.numel() and t.data_ptr() % need_align):
+        raise ValueError(f"{name} must be {need_align} B aligned and without a negative or conjugate bit")
+    if contiguous:
+        if not t.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+    elif t.ndim == 2:
+        rows, cols = t.shape
+        if (cols > 1 and t.stride(1) != 1) or (rows > 1 and t.stride(0) < cols):
+            raise ValueError(f"{name} must have unit column stride and row stride >= {cols}, got strides {t.stride()}")
 
 
 def _moe_outputs(outs, ins):
@@ -1079,7 +1087,8 @@ def moe_bf16_prep(fn, x, topk_ids, topk_weights, g2l, local_e, hi=0, *, out_x16=
         fn(x, topk_ids, topk_weights, g2l, local_e, hi, out_x16, out_sel, out_rw)
         return out_x16, out_sel, out_rw
     if m:
-        out_x16[:, :h].copy_(x.resolve_neg().float().clamp(-65504.0, 65504.0))
+        out_x16[:, :h].copy_(x.resolve_neg().float().clamp(-65504.0, 65504.0) if x.dtype == torch.bfloat16
+                             else x.resolve_neg())
         out_x16[:, h:].zero_()
         ids, n = topk_ids.long(), g2l.numel()
         local = g2l.resolve_neg()[ids.clamp(0, n - 1)]
@@ -1095,10 +1104,24 @@ _FLOATS = (torch.float32, torch.half, torch.bfloat16)
 
 def moe_swiglu_limit(limit):
     """Return limit as the float32 clamp of pqx_moe_swiglu_clamp: 0.0 (no clamp) or finite and positive."""
-    f32 = torch.tensor(float(limit) if type(limit) in (int, float) else math.nan, dtype=torch.float32).item()
-    if not (limit == 0 or (math.isfinite(f32) and f32 > 0)):
+    if type(limit) not in (int, float) or not math.isfinite(limit) or limit < 0.0:
+        raise ValueError(f"limit={limit!r} must be 0.0 or a finite positive float32")
+    try:
+        f32 = struct.unpack("<f", struct.pack("<f", float(limit)))[0]
+    except OverflowError:
+        f32 = math.inf
+    if not (limit == 0 or (math.isfinite(f32) and f32 > 0.0)):
         raise ValueError(f"limit={limit!r} must be 0.0 or a finite positive float32")
     return f32
+
+
+def _had128(v):
+    h = v.reshape(-1, PAD_TO)
+    for step in (1, 2, 4, 8, 16, 32, 64):
+        h = h.view(-1, PAD_TO // (2 * step), 2, step)
+        a, b = h[:, :, 0, :], h[:, :, 1, :]
+        h = torch.stack((a + b, a - b), dim=2)
+    return h.reshape_as(v) * (1.0 / _SQRT_PAD_TO)
 
 
 def moe_swiglu_clamp(fn, gate, up=None, *, layout="separate", limit=0.0, slot_w=None, sel=None, down_suh=None,
@@ -1133,10 +1156,11 @@ def moe_swiglu_clamp(fn, gate, up=None, *, layout="separate", limit=0.0, slot_w=
         _moe_check(down_suh, "down_suh", (torch.half,), (max(down_suh.shape[0], 1), i_pad), dev, align=8)
     if out_dtype not in ("", *_OUT_DTYPES):
         raise ValueError(f"out_dtype={out_dtype!r} must be '', 'float16' or 'bfloat16'")
-    dtype = _OUT_DTYPES[out_dtype] if out_dtype else out.dtype if out is not None else torch.half
+    dtype = (_OUT_DTYPES[out_dtype] if out_dtype
+             else (out.dtype if out is not None and out.dtype in (torch.half, torch.bfloat16) else torch.half))
     if out is not None:
         _moe_check(out, "out", (dtype,), (rows, i_pad), dev, align=8, contiguous=False)
-        if out.stride(1) != 1 or out.stride(0) % 4:
+        if rows > 1 and out.stride(0) % 4:
             raise ValueError("out needs unit column stride and a row stride that is a multiple of 4")
     _moe_outputs([("out", out)], [("gate", gate), ("up", up), ("slot_w", slot_w), ("sel", sel),
                                   ("down_suh", down_suh)])
@@ -1144,8 +1168,8 @@ def moe_swiglu_clamp(fn, gate, up=None, *, layout="separate", limit=0.0, slot_w=
     if fn is not None:
         fn(gate, up, layout, limit, slot_w, sel, down_suh, i_pad, out_dtype or str(dtype).split(".")[-1], out)
         return out
-    if down_suh is not None:
-        raise NotImplementedError("the fused had128 down input needs pqx_ext pqx_moe_swiglu_clamp")
+    if not rows:
+        return out
     g = gate.resolve_neg().float()
     if layout == "separate":
         u = up.resolve_neg().float()
@@ -1155,9 +1179,18 @@ def moe_swiglu_clamp(fn, gate, up=None, *, layout="separate", limit=0.0, slot_w=
         g, u = g[:, 0::2], g[:, 1::2]
     if limit:
         g, u = torch.where(g > limit, limit, g), u.clamp(-limit, limit)
-    core = g / (1 + torch.exp(-g)) * u
+    safe_g = torch.where(g < -88.72283, 0.0, g)
+    core = torch.where(g < -88.72283, 0.0, safe_g / (1.0 + torch.exp(-safe_g))) * u
     if slot_w is not None:
         core = slot_w.resolve_neg().float()[:, None] * core
+    if down_suh is not None:
+        padded = core.new_zeros((rows, i_pad))
+        padded[:, :inter] = core
+        active = (sel >= 0) & (sel < down_suh.shape[0])
+        scales = down_suh.resolve_neg()[sel.clamp(0, down_suh.shape[0] - 1)].float()
+        padded = _had128(torch.where(active[:, None], padded * scales, 0.0))
+        out.copy_(padded)
+        return out
     out[:, :inter].copy_(core)
     out[:, inter:].zero_()
     return out
@@ -1202,6 +1235,8 @@ def moe_weighted_reduce_bf16(fn, expert_out, sel, rw=None, *, slot_map=None, pre
     if fn is not None:
         fn(expert_out, sel, rw, slot_map, pre_weighted, scale, shared, h, out)
         return out
+    if not m:
+        return out
     rows = slot_map if slot_map is not None else torch.arange(m * topk, device=dev).view(m, topk)
     acc = expert_out.new_zeros((m, h), dtype=torch.float32)
     for k in range(topk):
@@ -1209,8 +1244,11 @@ def moe_weighted_reduce_bf16(fn, expert_out, sel, rw=None, *, slot_map=None, pre
         if not pre_weighted:
             active &= rw[:, k] != 0
         row = rows[:, k]
-        y = expert_out.resolve_neg()[row.clamp(0, max(eo_rows - 1, 0)), :h].float()
-        y = torch.where(((row >= 0) & (row < eo_rows))[:, None], y, math.nan)
+        if eo_rows:
+            y = expert_out.resolve_neg()[row.clamp(0, eo_rows - 1), :h].float()
+            y = torch.where(((row >= 0) & (row < eo_rows))[:, None], y, math.nan)
+        else:
+            y = expert_out.new_full((m, h), math.nan, dtype=torch.float32)
         acc = torch.where(active[:, None], acc + (y if pre_weighted else rw[:, k, None].float() * y), acc)
     if scale is not None:
         acc = ((acc * scale[:, :1]) * scale[:, 1:]).clamp(-_BF16_MAX, _BF16_MAX)
@@ -1234,6 +1272,8 @@ def pqx_moe_bf16_prep_fwd(x: Tensor, topk_ids: Tensor, topk_weights: Tensor, g2l
 def pqx_moe_swiglu_clamp_fwd(gate: Tensor, up: Optional[Tensor], layout: str, limit: float, slot_w: Optional[Tensor],
                              sel: Optional[Tensor], down_suh: Optional[Tensor], i_pad: int, out_dtype: str) -> Tensor:
     fn = moe_fused_fn("pqx_moe_swiglu_clamp", gate.device)
+    if out_dtype not in ("", *_OUT_DTYPES):
+        raise ValueError(f"out_dtype={out_dtype!r} must be '', 'float16' or 'bfloat16'")
     i_pad = _moe_swiglu_cols(gate, layout, down_suh, i_pad)
     out = gate.new_empty((gate.shape[0], i_pad), dtype=_OUT_DTYPES.get(out_dtype, torch.half))
     return moe_swiglu_clamp(fn, gate, up, layout=layout, limit=limit, slot_w=slot_w, sel=sel, down_suh=down_suh,

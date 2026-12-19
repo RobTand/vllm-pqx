@@ -3002,3 +3002,52 @@ def test_moe_fused_ops_pass_outputs_to_native_kernels(monkeypatch, runtime):
     monkeypatch.setenv("VLLM_PQX_MOE_FUSED", "off")
     x16, sel, _ = runtime.custom["pqx_moe_bf16_prep_fwd"][0](x, ids, ids.float(), torch.arange(2), 2, 0)
     assert not seen and sel.tolist() == ids.tolist()
+
+
+def test_moe_fused_r1_contract_guards_and_fallbacks(monkeypatch):
+    # P0: overlapping 2D output rows and non-FP16/BF16 inferred SwiGLU out dtype are refused.
+    raw = torch.zeros(256, dtype=torch.half)
+    overlap_swiglu = raw.as_strided((2, 128), (4, 1))
+    g, u = torch.ones((2, 4), dtype=torch.float32), torch.ones((2, 4), dtype=torch.float32)
+    with pytest.raises(ValueError, match="row stride"):
+        ops.moe_swiglu_clamp(None, g, u, out=overlap_swiglu)
+    with pytest.raises(ValueError, match="out must be"):
+        ops.moe_swiglu_clamp(None, g, u, out=torch.empty((2, 128), dtype=torch.float32))
+    eo = torch.ones((4, 16), dtype=torch.float32)
+    sel = torch.tensor([[0, 1], [0, 1]], dtype=torch.int64)
+    rw = torch.ones((2, 2), dtype=torch.half)
+    overlap_red = torch.zeros(64, dtype=torch.bfloat16).as_strided((2, 16), (4, 1))
+    with pytest.raises(ValueError, match="row stride"):
+        ops.moe_weighted_reduce_bf16(None, eo, sel, rw, out=overlap_red)
+    # P1: empty reduction (M=0, rw=None, pre_weighted=False) and M>0 with eo_rows=0 and slot_map match native.
+    empty_red = ops.moe_weighted_reduce_bf16(None, eo, torch.empty((0, 2), dtype=torch.int64), None,
+                                             pre_weighted=False, hidden_size=16)
+    assert empty_red.shape == (0, 16) and empty_red.dtype == torch.bfloat16
+    zero_eo = torch.empty((0, 16), dtype=torch.float32)
+    sel_mix = torch.tensor([[-1, -1], [0, -1]], dtype=torch.int64)
+    smap = torch.zeros((2, 2), dtype=torch.int64)
+    out_zero_eo = ops.moe_weighted_reduce_bf16(None, zero_eo, sel_mix, rw, slot_map=smap, hidden_size=16)
+    assert (out_zero_eo[0] == 0).all() and out_zero_eo[1].isnan().all()
+    # P1: FP16 prep copies infinities unchanged (matching native csrc), while BF16 clamps.
+    x_f16 = torch.tensor([[float("inf"), float("-inf"), 1.5, float("nan")]], dtype=torch.half)
+    ids1 = torch.tensor([[0, 1]], dtype=torch.int64)
+    w1 = torch.ones((1, 2), dtype=torch.half)
+    x16_f, _, _ = ops.moe_bf16_prep(None, x_f16, ids1, w1, torch.arange(2), 2)
+    assert torch.equal(x16_f[:, :4].view(torch.int16), x_f16.view(torch.int16))
+    # P1: moe_swiglu_limit performs pure-host scalar conversion (no tensor allocation or device sync).
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "tensor", lambda *a, **k: pytest.fail("tensor created in moe_swiglu_limit"))
+        assert ops.moe_swiglu_limit(10.0) == 10.0 and ops.moe_swiglu_limit(0.0) == 0.0
+    # P1: down_suh fallback computes normalized had128(v * down_suh[sel]) and zeros inactive rows (even with NaN).
+    g_h = torch.tensor([[1.0, 2.0, -0.5, 0.25], [float("nan"), 1.0, 1.0, 1.0]])
+    u_h = torch.tensor([[0.5, -1.0, 2.0, 4.0], [1.0, 1.0, 1.0, 1.0]])
+    suh = torch.ones((2, 128), dtype=torch.half)
+    suh[0, 1] = -2.0
+    sel_h = torch.tensor([0, -1], dtype=torch.int64)
+    y_h = ops.moe_swiglu_clamp(None, g_h, u_h, limit=10.0, sel=sel_h, down_suh=suh, out_dtype="float16")
+    assert y_h.shape == (2, 128) and y_h.dtype == torch.half and not y_h[1].any() and not y_h[1].isnan().any()
+    # Applying had128 twice recovers the scaled vector (H_128^2 = I).
+    v0 = torch.zeros(128, dtype=torch.float32)
+    v0[:4] = (torch.nn.functional.silu(g_h[0]) * u_h[0]) * suh[0, :4].float()
+    recovered = ops._had128(y_h[0].float())
+    assert torch.allclose(recovered, v0, atol=5e-3, rtol=5e-3)

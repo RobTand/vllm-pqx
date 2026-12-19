@@ -118,6 +118,12 @@ def _outside_capture(message="PQX MoE plan creation requires execution outside C
         raise RuntimeError(message)
 
 
+def _native_2d_ok(t):
+    rows, cols = t.shape
+    return (not t.is_neg() and not t.is_conj() and (not t.numel() or t.data_ptr() % t.element_size() == 0)
+            and (cols <= 1 or t.stride(1) == 1) and (rows <= 1 or t.stride(0) >= cols))
+
+
 class PqxMoEMethod(FusedMoEMethodBase):
     is_monolithic = supports_eplb = False
     supports_swiglu_limit = True
@@ -485,19 +491,27 @@ class PqxMoEMethod(FusedMoEMethodBase):
         if x.ndim != 2 or x.shape[1] != self.hidden_size or x.dtype not in _INPUT_DTYPES:
             raise ValueError(f"{self.prefix} expected FP16 or BF16 input of width {self.hidden_size}")
         bsz, mode = x.shape[0], ops.moe_fused_mode()
+        if mode == "force" and self._moe_prep_fn is None:
+            raise ValueError(f"{self.prefix} VLLM_PQX_MOE_FUSED=force but pqx_ext lacks pqx_moe_bf16_prep")
         if not bsz:
             return x.new_empty((0, self.hidden_size))
         if (topk_ids.shape != (bsz, self.topk) or topk_weights.shape != topk_ids.shape
                 or not (x.device == topk_ids.device == topk_weights.device == self._device)):
             raise ValueError(f"{self.prefix} expected routing tensors of shape {(bsz, self.topk)} on {x.device}")
         fused = mode != "off" and self._moe_prep_fn is not None
-        if fused and bsz <= self._decode_cap and self._prep_bufs is not None:
+        x_in, ids_in, w_in = x, topk_ids, topk_weights
+        native_ok = all(_native_2d_ok(t) for t in (x_in, ids_in, w_in))
+        if fused and not native_ok and not ops._capturing(x):
+            x_in, ids_in, w_in = (t if _native_2d_ok(t) else ops.plain(t, t.element_size())
+                                  for t in (x_in, ids_in, w_in))
+            native_ok = True
+        if fused and native_ok and bsz <= self._decode_cap and self._prep_bufs is not None:
             outs = (t[:bsz] for t in self._prep_bufs)
-            x16, sel, rw = ops.moe_bf16_prep(self._moe_prep_fn, x, topk_ids, topk_weights, self._g2l,
+            x16, sel, rw = ops.moe_bf16_prep(self._moe_prep_fn, x_in, ids_in, w_in, self._g2l,
                                              self.local_num_experts, self.hi, **dict(zip(("out_x16", "out_sel",
                                                                                          "out_rw"), outs)))
-        elif fused and bsz > self._decode_cap:
-            x16, sel, rw = ops.moe_bf16_prep(self._moe_prep_fn, x, topk_ids, topk_weights, self._g2l,
+        elif fused and native_ok and bsz > self._decode_cap:
+            x16, sel, rw = ops.moe_bf16_prep(self._moe_prep_fn, x_in, ids_in, w_in, self._g2l,
                                              self.local_num_experts, self.hi)
         else:
             x16, sel, rw = self._torch_prep(x, topk_ids, topk_weights)

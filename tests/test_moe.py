@@ -1269,6 +1269,8 @@ def test_fused_moe_prep_decode_prefill_and_mode(runtime, kernels, monkeypatch):
     seen = []
 
     def prep(x, ids, w, g2l, local_e, hi, out_x16, out_sel, out_rw):
+        for t in (x, ids, w):
+            assert (t.shape[1] <= 1 or t.stride(1) == 1) and (t.shape[0] <= 1 or t.stride(0) >= t.shape[1])
         seen.append((len(x), hi, out_x16.data_ptr()))
         ops.moe_bf16_prep(None, x, ids, w, g2l, local_e, hi, out_x16=out_x16, out_sel=out_sel, out_rw=out_rw)
 
