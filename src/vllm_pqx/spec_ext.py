@@ -59,6 +59,16 @@ WIRE_WIDTH = dict(I8=1, U8=1, I16=2, I32=4, I64=8, F16=2, BF16=2, F32=4, F8_E4M3
 STRICT_DTYPES = frozenset({"I8", "U8", "I16", "I32", "I64", *FLOAT_DTYPES})
 _MULTI_SUFFIX = re.compile(r"\.(ext\.(?:trellis|weight|weight_packed)|shard_[0-9]+\.trellis)\Z")
 _SHARD_TRELLIS = re.compile(r"(?:^|\.)shard_\d+\.trellis\Z")
+# The exact tensor suffixes of a trellis leaf, by (trellis, su, sv, has_bias) suffix.
+_TRELLIS_PARTS = {(tr, su, sv, bias): frozenset({tr, su, sv, "mul1"} | ({"bias"} if bias else set()))
+                  for tr in ("trellis", "ext.trellis") for su in ("suh", "su") for sv in ("svh", "sv")
+                  for bias in (False, True)}
+_UNSET = object()
+_ORJSON = _UNSET  # orjson.loads, or None without orjson: resolved on first use, never at import
+_INT64_FLOAT = 2.0 ** 63
+
+# The per-tensor and per-leaf checks below raise directly instead of through require(), so a passing
+# check never formats its message.
 
 
 def require(condition, message):
@@ -75,13 +85,15 @@ def split_tensor_key(key):
         leaf, suffix = key[:match.start()], match[1]
     else:
         leaf, _, suffix = key.rpartition(".")
-    require(leaf and suffix and leaf != "ext" and not leaf.endswith(".ext"), f"invalid tensor key {key}")
+    if not (leaf and suffix and leaf != "ext" and not leaf.endswith(".ext")):
+        raise ValueError(f"invalid tensor key {key}")
     return leaf, suffix
 
 
 def extract_leaf_suffix(leaf_name, key):
     name, suffix = split_tensor_key(key)
-    require(name == leaf_name, f"{key} does not belong to leaf {leaf_name}")
+    if name != leaf_name:
+        raise ValueError(f"{key} does not belong to leaf {leaf_name}")
     return suffix
 
 
@@ -99,8 +111,127 @@ def _reject_constant(value):
     raise ValueError(f"invalid JSON constant {value}")
 
 
+def _fast_loads(data):
+    """Parse data with no per-object hook, with orjson when it is installed. Return _UNSET for any
+    error, so that only the strict parse decides what to raise."""
+    global _ORJSON
+    if _ORJSON is _UNSET:
+        try:
+            from orjson import loads
+        except ImportError:
+            loads = None
+        _ORJSON = loads
+    try:
+        return json.loads(data, parse_constant=_reject_constant) if _ORJSON is None else _ORJSON(data)
+    except ValueError:
+        return _UNSET
+
+
+def _members(obj, check_float=False):
+    """Count the members of every object in a parsed JSON value. When check_float is true,
+    return -1 for a float of magnitude 2**63 or more: orjson can return a float for an integer
+    beyond 64 bits, where json returns an int."""
+    count = 0
+    stack = [obj]
+    pop = stack.pop
+    append = stack.append
+    _dict = dict
+    _list = list
+    if not check_float:
+        while stack:
+            cur = pop()
+            if type(cur) is _dict:
+                count += len(cur)
+                for v in cur.values():
+                    t = type(v)
+                    if t is _dict:
+                        count += len(v)
+                        for vv in v.values():
+                            tt = type(vv)
+                            if tt is _dict:
+                                count += len(vv)
+                                for vvv in vv.values():
+                                    ttt = type(vvv)
+                                    if ttt is _dict or ttt is _list:
+                                        append(vvv)
+                            elif tt is _list:
+                                for vvv in vv:
+                                    ttt = type(vvv)
+                                    if ttt is _dict or ttt is _list:
+                                        append(vvv)
+                    elif t is _list:
+                        for vv in v:
+                            tt = type(vv)
+                            if tt is _dict or tt is _list:
+                                append(vv)
+            else:
+                for v in cur:
+                    t = type(v)
+                    if t is _dict or t is _list:
+                        append(v)
+        return count
+    _float = float
+    limit = _INT64_FLOAT
+    while stack:
+        cur = pop()
+        if type(cur) is _dict:
+            count += len(cur)
+            cur = cur.values()
+        for v in cur:
+            t = type(v)
+            if t is _dict or t is _list:
+                append(v)
+            elif t is _float and not -limit < v < limit:
+                return -1
+    return count
+
+
+def _string_colons(obj):
+    """Count the ':' characters in the keys and string values of a parsed JSON value."""
+    count, stack = 0, [[obj]]
+    while stack:
+        cur = stack.pop()
+        if type(cur) is dict:
+            count += "".join(cur).count(":")
+            cur = cur.values()
+        for v in cur:
+            t = type(v)
+            if t is str:
+                count += v.count(":")
+            elif t is dict or t is list:
+                stack.append(v)
+    return count
+
+
+def _single_colons(data, text):
+    """True if each ':' in a parsed string of data comes from one raw ':' of data: str or UTF-8 data
+    without a \\u003a escape. This byte search cannot see an escape in UTF-16 or UTF-32 data."""
+    if text:
+        return "\\u003a" not in data and "\\u003A" not in data
+    return (json.detect_encoding(data) in ("utf-8", "utf-8-sig")
+            and b"\\u003a" not in data and b"\\u003A" not in data)
+
+
 def _json(data):
-    obj = json.loads(data, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    """Parse one JSON object. Refuse a duplicate key at any depth, NaN and Infinity.
+
+    The parse with no per-object hook is proved free of duplicate keys by counting. Each member of each
+    object in the text has one structural ':' (byte 0x3A in UTF-8, UTF-16 or UTF-32), and a duplicate
+    key drops a member from the parsed result. So the parsed member count equals the ':' count only
+    when no member was dropped and no string holds a ':'. With str or UTF-8 data and no escaped colon,
+    the colons in the parsed strings are added back, which proves the same for strings that hold ':'.
+    Every other case takes the strict parse, which raises exactly what it always raised."""
+    text = isinstance(data, str)
+    colons = data.count(":" if text else b":")
+    obj = _fast_loads(data)
+    if obj is not _UNSET:
+        members = _members(obj, _ORJSON is not None) if type(obj) is dict or type(obj) is list else 0
+        if 0 <= members != colons and _single_colons(data, text):
+            members += _string_colons(obj)
+        if members != colons:
+            obj = _UNSET
+    if obj is _UNSET:
+        obj = json.loads(data, object_pairs_hook=_unique, parse_constant=_reject_constant)
     require(isinstance(obj, dict), "invalid JSON object")
     return obj
 
@@ -149,7 +280,12 @@ def read_metadata(path):
 
 
 def valid_shape(shape):
-    return isinstance(shape, list) and all(type(s) is int and s >= 0 for s in shape)
+    if not isinstance(shape, list):
+        return False
+    for s in shape:
+        if type(s) is not int or s < 0:
+            return False
+    return True
 
 
 def _read_exact(file, length, message):
@@ -172,29 +308,70 @@ def _read_header(file, size):
 
 
 def _tensor_bounds(key, desc):
-    require(isinstance(desc, dict), f"missing or invalid tensor {key}")
+    if not isinstance(desc, dict):
+        raise ValueError(f"missing or invalid tensor {key}")
     bounds = desc.get("data_offsets")
-    require(valid_shape(bounds) and len(bounds) == 2, f"{key} offsets")
+    if not (isinstance(bounds, list) and len(bounds) == 2 and type(start := bounds[0]) is int
+            and type(end := bounds[1]) is int and start >= 0 and end >= 0):
+        raise ValueError(f"{key} offsets")
     dtype, shape = desc.get("dtype"), desc.get("shape")
-    require(valid_shape(shape) and isinstance(dtype, str) and dtype in WIRE_WIDTH,
-            f"{key} shape or dtype")
-    require(bounds[1] - bounds[0] == math.prod(shape) * WIRE_WIDTH[dtype],
-            f"{key} non-contiguous offsets or byte width")
+    if not (valid_shape(shape) and isinstance(dtype, str) and dtype in WIRE_WIDTH):
+        raise ValueError(f"{key} shape or dtype")
+    rank = len(shape)
+    if rank == 1:
+        count = shape[0]
+    elif rank == 3:
+        count = shape[0] * shape[1] * shape[2]
+    elif rank == 0:
+        count = 1
+    elif rank == 2:
+        count = shape[0] * shape[1]
+    else:
+        count = math.prod(shape)
+    if end - start != count * WIRE_WIDTH[dtype]:
+        raise ValueError(f"{key} non-contiguous offsets or byte width")
     return bounds
 
 
 def read_header(file):
-    """Return descriptors in physical order without reading any tensor data."""
+    """Return descriptors in physical order without reading any tensor data.
+
+    Check each descriptor in header order, then the contiguity of the spans in offset order."""
     size = os.fstat(file.fileno()).st_size
     header, length = _read_header(file, size)
     metadata = header.pop("__metadata__", {})
     require(isinstance(metadata, dict) and all(isinstance(v, str) for v in metadata.values()), "invalid metadata")
-    spans = [(*_tensor_bounds(key, desc), key) for key, desc in header.items()]
+    spans = []
+    for key, desc in header.items():
+        if not isinstance(desc, dict):
+            raise ValueError(f"missing or invalid tensor {key}")
+        bounds = desc.get("data_offsets")
+        if not (isinstance(bounds, list) and len(bounds) == 2 and type(start := bounds[0]) is int
+                and type(end := bounds[1]) is int and start >= 0 and end >= 0):
+            raise ValueError(f"{key} offsets")
+        dtype, shape = desc.get("dtype"), desc.get("shape")
+        if not (valid_shape(shape) and isinstance(dtype, str) and dtype in WIRE_WIDTH):
+            raise ValueError(f"{key} shape or dtype")
+        rank = len(shape)
+        if rank == 1:
+            count = shape[0]
+        elif rank == 3:
+            count = shape[0] * shape[1] * shape[2]
+        elif rank == 0:
+            count = 1
+        elif rank == 2:
+            count = shape[0] * shape[1]
+        else:
+            count = math.prod(shape)
+        if end - start != count * WIRE_WIDTH[dtype]:
+            raise ValueError(f"{key} non-contiguous offsets or byte width")
+        spans.append((start, end, key, dtype, shape))
+    spans.sort()  # Keys are unique, so the sort never compares dtype or shape.
     tensors, cursor = {}, 0
-    for start, end, key in sorted(spans):
-        desc = header[key]
-        require(cursor == start, f"{key} non-contiguous offsets or byte width")
-        tensors[key] = dict(dtype=desc["dtype"], shape=desc["shape"], n_bytes=end - start)
+    for start, end, key, dtype, shape in spans:
+        if cursor != start:
+            raise ValueError(f"{key} non-contiguous offsets or byte width")
+        tensors[key] = {"dtype": dtype, "shape": shape, "n_bytes": end - start}
         cursor = end
     require(cursor == size - 8 - length, "truncated shard or trailing bytes")
     return metadata, tensors, 8 + length
@@ -218,14 +395,22 @@ def validate_extended_tokens(must_understand, required_tokens, supported_tokens,
 
 
 def rotation_tokens(name, rotation, default):
-    require(isinstance(rotation, dict) and rotation.keys() == default.keys(), f"{name} rotation keys")
+    # A built-in default is valid, so a rotation equal to it needs no token. Equality alone also accepts
+    # block_size 128.0 or False, which the full check refuses.
+    if ((default is DEFAULT_TRELLIS_ROTATION or default is DEFAULT_NATIVE_ROTATION) and isinstance(rotation, dict)
+            and rotation == default and type(rotation["block_size"]) is int):
+        return set()
+    if not (isinstance(rotation, dict) and rotation.keys() == default.keys()):
+        raise ValueError(f"{name} rotation keys")
     kind, block = rotation["kind"], rotation["block_size"]
-    require(kind in ("hadamard", "none") and type(block) is int and
-            block == (PAD_TO if kind == "hadamard" else 0), f"{name} rotation kind or block_size")
+    if not (kind in ("hadamard", "none") and type(block) is int and block == (PAD_TO if kind == "hadamard" else 0)):
+        raise ValueError(f"{name} rotation kind or block_size")
     sides, dtype = rotation["sides"], rotation["scale_dtype"]
-    require(sides in SIDES and ((kind == "none") == (sides == "none")), f"{name} rotation sides")
+    if not (sides in SIDES and ((kind == "none") == (sides == "none"))):
+        raise ValueError(f"{name} rotation sides")
     allowed_dtypes = ("fp16", "bf16", "none") if default["scale_dtype"] == "none" else ("fp16", "bf16")
-    require(dtype in allowed_dtypes, f"{name} rotation scale_dtype")
+    if dtype not in allowed_dtypes:
+        raise ValueError(f"{name} rotation scale_dtype")
     tokens = {"custom_rotation"} if rotation != default else set()
     if dtype == "bf16":
         tokens.add("bf16_scales")
@@ -245,7 +430,8 @@ class ExtendedLeafPlan:
 
 
 def validate_period16_mask(name, mask, tokens):
-    require(type(mask) is int and 0 <= mask <= 0xFFFE, f"{name} period16_mask")
+    if not (type(mask) is int and 0 <= mask <= 0xFFFE):
+        raise ValueError(f"{name} period16_mask")
     p = mask.bit_count()
     if mask != CANONICAL_PERIOD16_MASKS[p]:
         tokens.update(("period16_mask", "arbitrary_period16_mask"))
@@ -255,15 +441,19 @@ def validate_period16_mask(name, mask, tokens):
 def validate_trellis_ext_leaf(name, bits_per_weight, ka, period16_mask, rotation,
                               trellis_suffix, tile_words, *, quant_format=QUANT_FORMAT_MUL1,
                               in_mixed_k_cohort=False, available_backends=frozenset()):
-    require(quant_format in LEAF_TRELLIS_FORMATS and quant_format != QUANT_FORMAT_RTQ2,
-            f"{name} unsupported quant_format")
-    require(type(ka) is int and 1 <= ka <= 8, f"{name} ka")
+    if not (quant_format in LEAF_TRELLIS_FORMATS and quant_format != QUANT_FORMAT_RTQ2):
+        raise ValueError(f"{name} unsupported quant_format")
+    if not (type(ka) is int and 1 <= ka <= 8):
+        raise ValueError(f"{name} ka")
     tokens = rotation_tokens(name, rotation, DEFAULT_TRELLIS_ROTATION)
     words = TILE * ka + validate_period16_mask(name, period16_mask, tokens)
-    require(ka < 8 or period16_mask == 0, f"{name} period16_mask")
-    require(type(tile_words) is int and tile_words == words, f"{name} tile_words or period16_mask")
+    if not (ka < 8 or period16_mask == 0):
+        raise ValueError(f"{name} period16_mask")
+    if not (type(tile_words) is int and tile_words == words):
+        raise ValueError(f"{name} tile_words or period16_mask")
     k = bits_per_weight
-    require(type(k) in (int, float) and k == words / TILE, f"{name} bits_per_weight")
+    if not (type(k) in (int, float) and k == words / TILE):
+        raise ValueError(f"{name} bits_per_weight")
     if quant_format == QUANT_FORMAT_RTQ1:
         tokens.add("rtq1")
     if k in EXTENDED_HALF_RATES and period16_mask == HALF_MASK:
@@ -271,7 +461,8 @@ def validate_trellis_ext_leaf(name, bits_per_weight, ka, period16_mask, rotation
     elif period16_mask and (k not in STRICT_HALF_RATES or period16_mask != HALF_MASK):
         tokens.add("period16_mask")
     suffix = "ext.trellis" if tokens or in_mixed_k_cohort else "trellis"
-    require(trellis_suffix in (suffix, "." + suffix), f"{name} requires .{suffix}")
+    if trellis_suffix not in (suffix, "." + suffix):
+        raise ValueError(f"{name} requires .{suffix}")
     for capability in ("extended_half_rates", "period16_mask", "arbitrary_period16_mask"):
         if capability in tokens and capability not in available_backends:
             raise NotImplementedError(f"{name} needs backend capability {capability}")
@@ -292,7 +483,8 @@ def validate_pad_tensors(ordered_keys, has_index, compat_profile, must_understan
             pad_after_shard = seen_shard
             pads.add(key)
         elif "shard_" in key and _SHARD_TRELLIS.search(key):
-            require(not pad_after_shard, f"pad between PLE shards at {key}")
+            if pad_after_shard:
+                raise ValueError(f"pad between PLE shards at {key}")
             seen_shard = True
     return frozenset(pads)
 
@@ -301,28 +493,34 @@ def validate_trellis_layout(leaf, parts, logical):
     name, tr = leaf.name, leaf.trellis_suffix
     su, sv = leaf.su_suffix, leaf.sv_suffix
     rtq1 = leaf.quant_format == QUANT_FORMAT_RTQ1
-    require(tr in ("trellis", "ext.trellis") and su in ("suh", "su") and sv in ("svh", "sv"),
-            f"{name} invalid trellis suffixes")
-    require(not rtq1 or (su, sv) == ("suh", "svh"), f"{name} rtq1 requires suh and svh")
-    expected = {tr, su, sv, "mul1"} | ({"bias"} if leaf.has_bias else set())
-    require(parts.keys() == expected, f"{name} unexpected suffix {parts.keys() ^ expected}")
-    require(parts["mul1"] == ("I32", []), f"{name}.mul1 shape or dtype")
+    if not (tr in ("trellis", "ext.trellis") and su in ("suh", "su") and sv in ("svh", "sv")):
+        raise ValueError(f"{name} invalid trellis suffixes")
+    if rtq1 and (su, sv) != ("suh", "svh"):
+        raise ValueError(f"{name} rtq1 requires suh and svh")
+    expected = _TRELLIS_PARTS[tr, su, sv, bool(leaf.has_bias)]
+    if parts.keys() != expected:
+        raise ValueError(f"{name} unexpected suffix {parts.keys() ^ expected}")
+    if parts["mul1"] != ("I32", []):
+        raise ValueError(f"{name}.mul1 shape or dtype")
     dtype, shape = parts[tr]
-    require(dtype == "I16" and len(shape) == 3 and all(shape), f"{name}.{tr} shape or dtype")
+    if not (dtype == "I16" and len(shape) == 3 and all(shape)):
+        raise ValueError(f"{name}.{tr} shape or dtype")
     rows, cols, words = shape
     pads = rows * TILE, cols * TILE
-    require(all(p % PAD_TO == 0 for p in pads), f"{name}.{tr} alignment")
-    if logical is not None:
-        require(valid_shape(logical) and len(logical) == 2 and
-                all(p - PAD_TO < n <= p for n, p in zip(logical, pads)), f"{name} logical_shape")
+    if pads[0] % PAD_TO or pads[1] % PAD_TO:
+        raise ValueError(f"{name}.{tr} alignment")
+    if logical is not None and not (valid_shape(logical) and len(logical) == 2 and
+                                    all(p - PAD_TO < n <= p for n, p in zip(logical, pads))):
+        raise ValueError(f"{name} logical_shape")
     scale_dtype = "BF16" if leaf.rotation.get("scale_dtype") == "bf16" else "F16"
     for suffix, length in zip((su, sv), pads):
         expected = (scale_dtype, [length]) if suffix.endswith("h") else ("I16", [length // TILE])
-        require(parts[suffix] == expected, f"{name}.{suffix} shape or dtype")
+        if parts[suffix] != expected:
+            raise ValueError(f"{name}.{suffix} shape or dtype")
     if leaf.has_bias:
         d, s = parts["bias"]
-        require(d in (("F16", "BF16") if rtq1 else ("F16",)) and
-                s in ([pads[1]], [(logical or pads)[1]]), f"{name}.bias")
+        if not (d in (("F16", "BF16") if rtq1 else ("F16",)) and s in ([pads[1]], [(logical or pads)[1]])):
+            raise ValueError(f"{name}.bias")
     return pads, words
 
 

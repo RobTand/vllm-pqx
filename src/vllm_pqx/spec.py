@@ -33,6 +33,7 @@ _MUL1_BYTES = struct.pack("<I", MUL1_MULTIPLIER)
 _MUL1_DESC = {"dtype": "I32", "shape": [], "n_bytes": 4}
 _MUL1_PREAD_WORKERS = 16
 _MUL1_PREAD_MIN_MARKERS = 256
+_SHARD_READ_WORKERS = 8
 
 _RESERVED_SUFFIXES = frozenset({
     "weight", "bias", "trellis", "suh", "svh", "su", "sv", "mul1", "signs", "weight_packed",
@@ -274,18 +275,20 @@ def _read_at(file, length, offset):
     return data
 
 
-def _check_mul1_markers(file, markers):
+def _check_mul1_markers(file, markers, parallel=True):
     if not markers:
         return
     if not hasattr(os, "pread"):
         for offset, key in markers:
-            require(_read_at(file, 4, offset) == _MUL1_BYTES, f"{key} invalid marker")
+            if _read_at(file, 4, offset) != _MUL1_BYTES:
+                raise ValueError(f"{key} invalid marker")
         return
     fd = file.fileno()
     count = len(markers)
-    if count < _MUL1_PREAD_MIN_MARKERS:
+    if count < _MUL1_PREAD_MIN_MARKERS or not parallel:
         for offset, key in markers:
-            require(_pread_exact(fd, 4, offset) == _MUL1_BYTES, f"{key} invalid marker")
+            if _pread_exact(fd, 4, offset) != _MUL1_BYTES:
+                raise ValueError(f"{key} invalid marker")
         return
 
     from concurrent.futures import ThreadPoolExecutor
@@ -306,7 +309,7 @@ def _check_mul1_markers(file, markers):
         raise ValueError(f"{first[1]} invalid marker")
 
 
-def _read_shard(path):
+def _read_shard(path, *, parallel_markers=True):
     require(path.is_file(), f"missing shard {path.name}")
     with path.open("rb", buffering=0) as file:
         _, tensors, header_end = read_header(file)
@@ -314,17 +317,24 @@ def _read_shard(path):
         pads, markers = [], []
         for key, tensor in tensors.items():
             if is_pad_key(key):
-                require(tensor["dtype"] == "U8" and len(tensor["shape"]) == 1, f"invalid pad {key}")
+                if not (tensor["dtype"] == "U8" and len(tensor["shape"]) == 1):
+                    raise ValueError(f"invalid pad {key}")
                 pads.append((cursor, key, tensor["n_bytes"]))
             if key.endswith(".mul1"):
-                require(tensor == _MUL1_DESC, key)
+                if tensor != _MUL1_DESC:
+                    raise ValueError(key)
                 markers.append((cursor, key))
             cursor += tensor["n_bytes"]
         for offset, key, n_bytes in pads:
             for block in _blocks(file, offset, n_bytes):
                 require(not block.strip(b"\0"), f"{key} nonzero pad")
-        _check_mul1_markers(file, markers)
+        _check_mul1_markers(file, markers, parallel_markers)
     return tensors, header_end
+
+
+def _read_named_shard(root, filename, parallel_markers=True):
+    require(Path(filename).name == filename and filename.endswith(".safetensors"), "invalid shard name")
+    return _read_shard(root / filename, parallel_markers=parallel_markers)
 
 
 def _physical(root, q):
@@ -354,19 +364,31 @@ def _physical(root, q):
     expected = files | ({SIDECAR_NGRAM} if sidecar.is_file() else set())
     require({p.name for p in root.glob("*.safetensors")} == expected, "missing or stray safetensors shard")
     tensors, pads, locations = {}, set(), {}
-    for filename in sorted(files):
-        require(Path(filename).name == filename and filename.endswith(".safetensors"), "invalid shard name")
-        path = root / filename
-        new, cursor = _read_shard(path)
-        require(cursor % align.get("header_align_bytes", 1) == 0, f"{filename} header_align_bytes")
-        require(not tensors.keys() & new.keys(), f"duplicate shard key in {filename}")
-        if indexed:
-            require(all(weights.get(k) == filename for k in new), f"weight_map mismatch in {filename}")
-        pads.update(validate_pad_tensors(new, indexed, profile, q.get("must_understand", [])))
-        tensors.update(new)
-        for key, desc in new.items():
-            locations[key] = (path, cursor)
-            cursor += desc["n_bytes"]
+    names = sorted(files)
+    # Several shards are read on threads, each with serial marker reads. Results are taken in name
+    # order and each shard's checks run before the next result is taken, so the first error is the one
+    # a serial read raises.
+    pool = None
+    if len(names) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        pool = ThreadPoolExecutor(max_workers=min(_SHARD_READ_WORKERS, len(names)))
+    try:
+        reads = (pool.map(lambda name: _read_named_shard(root, name, False), names) if pool
+                 else map(lambda name: _read_named_shard(root, name), names))
+        for filename, (new, cursor) in zip(names, reads):
+            path = root / filename
+            require(cursor % align.get("header_align_bytes", 1) == 0, f"{filename} header_align_bytes")
+            require(not tensors.keys() & new.keys(), f"duplicate shard key in {filename}")
+            if indexed and any(weights.get(k) != filename for k in new):
+                raise ValueError(f"weight_map mismatch in {filename}")
+            pads.update(validate_pad_tensors(new, indexed, profile, q.get("must_understand", [])))
+            tensors.update(new)
+            for key, desc in new.items():
+                locations[key] = (path, cursor)
+                cursor += desc["n_bytes"]
+    finally:
+        if pool is not None:
+            pool.shutdown(cancel_futures=True)
     if indexed:
         require(weights.keys() == tensors.keys(), "incomplete weight_map")
         total = metadata.get("total_size")
@@ -426,30 +448,35 @@ def _storage(q, grouped, shards):
     return storage
 
 
+def _one_suffix(name, parts, a, b):
+    if (a in parts) == (b in parts):
+        raise ValueError(f"{name} needs exactly one of {a}, {b}")
+    return a if a in parts else b
+
+
 def _trellis(leaf, meta, parts):
     name = leaf.name
     rtq1 = leaf.quant_format == QUANT_FORMAT_RTQ1
-    require(leaf.quant_format != QUANT_FORMAT_RTQ2, f"{name} unsupported rtq2")
-    require(meta.get("codebook", CODEBOOK) in ((CODEBOOK, QUANT_FORMAT_RTQ1) if rtq1 else (CODEBOOK,)),
-            f"{name} codebook")
-
-    def one(a, b):
-        require((a in parts) != (b in parts), f"{name} needs exactly one of {a}, {b}")
-        return a if a in parts else b
-
-    leaf.trellis_suffix = one("trellis", "ext.trellis")
-    leaf.su_suffix = one("suh", "su")
-    leaf.sv_suffix = one("svh", "sv")
+    if leaf.quant_format == QUANT_FORMAT_RTQ2:
+        raise ValueError(f"{name} unsupported rtq2")
+    if meta.get("codebook", CODEBOOK) not in ((CODEBOOK, QUANT_FORMAT_RTQ1) if rtq1 else (CODEBOOK,)):
+        raise ValueError(f"{name} codebook")
+    leaf.trellis_suffix = _one_suffix(name, parts, "trellis", "ext.trellis")
+    leaf.su_suffix = _one_suffix(name, parts, "suh", "su")
+    leaf.sv_suffix = _one_suffix(name, parts, "svh", "sv")
     multiplier = meta.get("mul1_multiplier")
-    require(leaf.has_mul1 and type(multiplier) is int and multiplier == MUL1_MULTIPLIER, f"{name}.mul1")
+    if not (leaf.has_mul1 and type(multiplier) is int and multiplier == MUL1_MULTIPLIER):
+        raise ValueError(f"{name}.mul1")
     logical = meta.get("logical_shape")
     (leaf.in_pad, leaf.out_pad), words = validate_trellis_layout(leaf, parts, logical)
     if logical is not None:
         leaf.logical_shape = tuple(logical)
     k = leaf.bits_per_weight
-    require(type(k) in (int, float) and 1 <= k <= 8, f"{name} bits_per_weight")
+    if not (type(k) in (int, float) and 1 <= k <= 8):
+        raise ValueError(f"{name} bits_per_weight")
     width = meta.get("tile_words", words)
-    require(type(width) is int and width == words == TILE * k, f"{name} trellis tile_words")
+    if not (type(width) is int and width == words == TILE * k):
+        raise ValueError(f"{name} trellis tile_words")
     leaf.needs_ext_trellis_deferred = True
 
 
@@ -457,14 +484,15 @@ def _finish_trellis(leaf, meta, mixed):
     k = leaf.bits_per_weight
     mask = meta.get("period16_mask")
     if "period16_mask" not in meta:
-        require(k - int(k) in (0, 0.5), f"{leaf.name} requires period16_mask")
+        if k - int(k) not in (0, 0.5):
+            raise ValueError(f"{leaf.name} requires period16_mask")
         mask = 0 if k == int(k) else HALF_MASK
     leaf.plan = validate_trellis_ext_leaf(
         leaf.name, k, meta.get("ka", int(k)), mask, leaf.rotation, leaf.trellis_suffix, int(k * TILE),
         quant_format=leaf.quant_format, in_mixed_k_cohort=mixed,
         available_backends=RESERVED_MUST_UNDERSTAND_TOKENS)
-    require(leaf.quant_format == QUANT_FORMAT_RTQ1 or not leaf.plan.required_tokens,
-            f"{leaf.name} requires rtq1 for {leaf.plan.required_tokens}")
+    if not (leaf.quant_format == QUANT_FORMAT_RTQ1 or not leaf.plan.required_tokens):
+        raise ValueError(f"{leaf.name} requires rtq1 for {leaf.plan.required_tokens}")
     leaf.needs_ext_trellis_deferred = False
     return leaf.plan.required_tokens
 
@@ -503,7 +531,15 @@ def _plain(leaf, parts, meta):
         require(d in FLOAT_DTYPES and dims == shape[:1], f"{name}.{suffix}")
 
 
-def _leaf(name, meta, q, tensors, sidecar, sidecar_spec, required, auxiliary):
+def _leaf_defaults(q):
+    """Return the trellis rotation, native rotation and compute_hint that every leaf starts from."""
+    groups = q.get("rotation_defaults", {})
+    return (DEFAULT_TRELLIS_ROTATION | groups.get("trellis", groups.get("exl3", {})),
+            DEFAULT_NATIVE_ROTATION | groups.get("native", {}), q.get("compute_hint", {}))
+
+
+def _leaf(name, meta, q, tensors, sidecar, sidecar_spec, required, auxiliary, *, defaults=None):
+    """defaults, when given, is _leaf_defaults(q), computed once for all leaves."""
     _object(meta, name)
     if "stored_tensors" not in meta:
         require(q.get("compat_profile") == COMPAT_PQX, f"{name} missing stored_tensors")
@@ -513,30 +549,41 @@ def _leaf(name, meta, q, tensors, sidecar, sidecar_spec, required, auxiliary):
         if stored.keys() != tensors.keys():
             raise ValueError(f"{name} stored_tensors mismatch {stored.keys() ^ tensors.keys()}")
     parts = {}
-    for key, tensor in tensors.items():
-        if stored is not tensors:
-            desc = _object(stored[key], key)
+    prefix_len = len(name) + 1
+    if stored is tensors:
+        for key, tensor in tensors.items():
+            parts[key[prefix_len:]] = (tensor["dtype"], tensor["shape"])
+    else:
+        for key, tensor in tensors.items():
+            desc = stored[key]
+            if not isinstance(desc, dict):
+                raise ValueError(f"invalid {key}")
             tag = desc.get("dtype")
-            require(isinstance(tag, str) and len(desc) == 3 and valid_shape(desc.get("shape"))
-                    and type(desc.get("n_bytes")) is int and TORCH_TO_WIRE_DTYPE.get(tag, tag) == tensor["dtype"]
-                    and desc["shape"] == tensor["shape"] and desc["n_bytes"] == tensor["n_bytes"],
-                    f"{key} stored_tensors mismatch")
-        parts[key[len(name) + 1:]] = (tensor["dtype"], tensor["shape"])
+            shape = desc.get("shape")
+            n_bytes = desc.get("n_bytes")
+            if not (isinstance(tag, str) and len(desc) == 3 and valid_shape(shape)
+                    and type(n_bytes) is int and TORCH_TO_WIRE_DTYPE.get(tag, tag) == tensor["dtype"]
+                    and shape == tensor["shape"] and n_bytes == tensor["n_bytes"]):
+                raise ValueError(f"{key} stored_tensors mismatch")
+            parts[key[prefix_len:]] = (tensor["dtype"], tensor["shape"])
     fmt = meta.get("quant_format")
-    require(fmt is None or isinstance(fmt, str), f"{name} quant_format")
+    if not (fmt is None or isinstance(fmt, str)):
+        raise ValueError(f"{name} quant_format")
     trellis = fmt in LEAF_TRELLIS_FORMATS
-    require(trellis or "period16_mask" not in meta, f"{name} period16_mask requires trellis")
-    defaults = q.get("rotation_defaults", {})
-    base = DEFAULT_TRELLIS_ROTATION if trellis else DEFAULT_NATIVE_ROTATION
-    group = defaults.get("trellis", defaults.get("exl3", {})) if trellis else defaults.get("native", {})
-    rot = base | group | _object(meta.get("rotation", {}), f"{name} rotation")
-    hints = q.get("compute_hint", {}) | _object(meta.get("compute_hint", {}), f"{name} compute_hint")
+    if not trellis and "period16_mask" in meta:
+        raise ValueError(f"{name} period16_mask requires trellis")
+    trellis_rot, native_rot, hint = defaults or _leaf_defaults(q)
+    rot = trellis_rot if trellis else native_rot
+    rot = rot | _object(meta["rotation"], f"{name} rotation") if "rotation" in meta else rot.copy()
+    hints = (hint | _object(meta["compute_hint"], f"{name} compute_hint") if "compute_hint" in meta
+             else hint.copy())
     leaf = LeafSpec(name, fmt, meta.get("bits_per_weight"), raw_name=name, rotation=rot, compute_hint=hints,
                     has_bias="bias" in parts, stored_tensors=stored, has_mul1="mul1" in parts)
     if auxiliary is not None:
-        require(not (tensors.keys() & sidecar.keys()), f"{name} auxiliary group overlaps sidecar")
+        if sidecar and not tensors.keys().isdisjoint(sidecar):
+            raise ValueError(f"{name} auxiliary group overlaps sidecar")
         auxiliary.validate(leaf, parts)
-    elif tensors.keys() & sidecar.keys():
+    elif sidecar and not tensors.keys().isdisjoint(sidecar):
         require(fmt in (None, "mul1_ring") and sidecar_spec and sidecar_spec.prefix == name and
                 tensors.keys() == sidecar.keys(), f"{name} PLE sidecar tensor_storage mismatch")
         _ring_metadata(meta, name, "ple", sidecar_spec.k)
@@ -563,8 +610,8 @@ def _cohorts(leaves, required):
         if not expert:
             continue
         group, number, proj = expert.groups()
-        require(proj in ("gate_proj", "up_proj", "down_proj", "w1", "w2", "w3"),
-                f"{name} unknown expert projection")
+        if proj not in ("gate_proj", "up_proj", "down_proj", "w1", "w2", "w3"):
+            raise ValueError(f"{name} unknown expert projection")
         if leaf.quant_format in LEAF_TRELLIS_FORMATS:
             cohorts[name] = (group, proj)
             rates.setdefault((group, proj), set()).add(leaf.bits_per_weight)
@@ -630,7 +677,8 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
     for group in auxiliary_groups or ():
         register_auxiliary_group(group, registry=auxiliary)
         require(group.owner in grouped, f"missing auxiliary owner {group.owner}")
-    leaves = {n: _leaf(n, t, q, grouped[n], sidecar, sidecar_spec, required, auxiliary.get(n))
+    defaults = _leaf_defaults(q)
+    leaves = {n: _leaf(n, t, q, grouped[n], sidecar, sidecar_spec, required, auxiliary.get(n), defaults=defaults)
               for n, t in storage.items()}
     profile = q.get("compat_profile", COMPAT_STRICT)
     mixed = _cohorts(leaves, required)

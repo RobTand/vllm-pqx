@@ -1,11 +1,13 @@
 import gzip
 import io
 import json
+import math
 import os
 import struct
 import sys
+import threading
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
@@ -1416,3 +1418,189 @@ def test_destinations_reject_claimed_and_written(runtime, tmp_path, setup, regis
             cfg.register_stacked_raw("stacked_raw", target)
         else:
             cfg.register_buffer_destinations(target)
+
+
+def fake_orjson(calls):
+    """Stand in for orjson.loads: UTF-8 only, NaN and Infinity refused, and, as orjson can, an integer
+    beyond 64 bits read as a float."""
+    def loads(data):
+        calls.append(data)
+        text = data if isinstance(data, str) else bytes(data).decode("utf-8")
+        return json.loads(text, parse_constant=spec_ext._reject_constant,
+                          parse_int=lambda s: int(s) if -2**63 <= int(s) < 2**64 else float(s))
+    return loads
+
+
+@pytest.fixture(params=["json", "orjson"])
+def fast_json(request, monkeypatch):
+    calls = []
+    monkeypatch.setattr(spec_ext, "_ORJSON", fake_orjson(calls) if request.param == "orjson" else None)
+    return calls
+
+
+@pytest.mark.parametrize("text,match", [
+    ('{"a": 1, "b": 2, "b": 3}', "duplicate key b"),
+    ('{"a": {"x": 1, "y": {"z": 1, "z": 2}}}', "duplicate key z"),
+    ('{"a": [1, {"k": 1, "k": 2}]}', "duplicate key k"),
+    ('{"t": "a:b", "a": 1, "a": "c:d"}', "duplicate key a"),
+    ('{"k:k": 1, "k:k": 2}', "duplicate key k:k"),
+    ('{"x": {"a": 1, "a": 2}, "b": NaN}', "duplicate key a"),
+    ('[{"a": 1, "a": 2}]', "duplicate key a"),
+    ('{"a": {"b": NaN}}', "invalid JSON constant NaN"),
+    ('{"a": [Infinity]}', "invalid JSON constant Infinity"),
+    ('{"a": -Infinity}', "invalid JSON constant -Infinity"),
+    ('[1, 2]', "invalid JSON object"),
+])
+@pytest.mark.parametrize("encode", ["str", "utf-8", "utf-16"])
+def test_json_strict_errors(fast_json, text, match, encode):
+    data = text if encode == "str" else text.encode(encode)
+    with pytest.raises(ValueError, match=f"^{match}$"):
+        spec_ext._json(data)
+
+
+@pytest.mark.parametrize("text", ['{"a": 1,', '{"a" 1}', '{"a": 1} x'])
+def test_json_malformed(fast_json, text):
+    with pytest.raises(json.JSONDecodeError) as fast:
+        spec_ext._json(text)
+    with pytest.raises(json.JSONDecodeError) as strict:
+        json.loads(text, object_pairs_hook=spec_ext._unique)
+    assert str(fast.value) == str(strict.value)
+
+
+def test_json_colons_in_strings(fast_json, monkeypatch):
+    unique, strict = spec_ext._unique, []
+    monkeypatch.setattr(spec_ext, "_unique", lambda pairs: strict.append(pairs) or unique(pairs))
+    text = ('{"t": "2026-12-19T12:00:00Z", "u": "a:b:c", "n": {"k:k": [":", {"x": "::"}]}, '
+            '"v": [1, 2.5, -3, 18446744073709551615]}')
+    for data in (text, text.encode(), bytearray(text.encode())):
+        assert spec_ext._json(data) == json.loads(text)
+    # A proof by counting: the strict parse never ran, and the fast parser read each input once.
+    assert not strict and len(fast_json) in (0, 3)
+    # An escaped colon or UTF-16 text cannot count string colons, so each takes the strict parse.
+    for data in ('{"e": "\\u003a", "f": "a:b"}', '{"e": "\\u003A:"}', text.encode("utf-16")):
+        assert spec_ext._json(data) == json.loads(data)
+        assert strict
+        strict.clear()
+
+
+def test_json_large_integers(fast_json):
+    text = '{"a": 18446744073709551616, "b": -9223372036854775809, "c": [1e300]}'
+    obj = spec_ext._json(text)
+    assert obj == json.loads(text) and type(obj["a"]) is int and type(obj["b"]) is int
+
+
+def test_valid_shape():
+    assert spec_ext.valid_shape([]) and spec_ext.valid_shape([0, 3])
+    for bad in ((1, 2), [1, -1], [1, True], [1.0], None, "12"):
+        assert not spec_ext.valid_shape(bad)
+
+
+@pytest.mark.parametrize("shape", [[], [6], [2, 3], [1, 2, 3], [1, 1, 2, 3]])
+def test_header_byte_width_by_rank(tmp_path, shape):
+    path = tmp_path / MODEL
+    n_bytes = 2 * math.prod(shape)
+    shard(path, {"t.x": ("F16", shape, bytes(n_bytes))})
+    with path.open("rb") as file:
+        assert spec_ext.read_header(file)[1] == {"t.x": dict(dtype="F16", shape=shape, n_bytes=n_bytes)}
+    shard(path, {"t.x": ("F16", shape, bytes(n_bytes + 2))})
+    with path.open("rb") as file, pytest.raises(ValueError, match=r"^t\.x non-contiguous offsets or byte width$"):
+        spec_ext.read_header(file)
+
+
+@pytest.mark.parametrize("default", [spec_ext.DEFAULT_TRELLIS_ROTATION, spec_ext.DEFAULT_NATIVE_ROTATION])
+def test_default_rotation_tokens(default):
+    tokens = spec_ext.rotation_tokens("x", dict(default), default)
+    assert tokens == set()
+    tokens.add("custom_rotation")
+    assert spec_ext.rotation_tokens("x", dict(default), default) == set()
+    # Equal to the default, or nearly, yet refused: the fast path still checks the block_size type.
+    for bad in (128.0, 0.0, False, True):
+        with pytest.raises(ValueError, match="block_size"):
+            spec_ext.rotation_tokens("x", dict(default, block_size=bad), default)
+    with pytest.raises(ValueError, match="rotation keys"):
+        spec_ext.rotation_tokens("x", MappingProxyType(dict(default)), default)
+
+
+def multi_shard(root, count=3):
+    """Write count indexed shards m<i>.safetensors, each with one dense leaf layer<i>."""
+    data = {f"m{i}.safetensors": dense(f"layer{i}") for i in range(count)}
+    sizes = {name: shard(root / name, tensors) for name, tensors in data.items()}
+    (root / INDEX).write_text(json.dumps(dict(metadata=dict(total_size=sum(sizes.values())),
+                                              weight_map={k: name for name, t in data.items() for k in t})))
+    return data, sizes
+
+
+def test_parallel_shards(tmp_path, monkeypatch):
+    data, sizes = multi_shard(tmp_path)
+    calls, read = [], spec._read_shard
+    monkeypatch.setattr(spec, "_read_shard", lambda path, **kw: calls.append((path.name, kw)) or read(path, **kw))
+    tensors, _, pads, _, locations = spec._physical(tmp_path, {})
+    # Each shard is read once, on a pool thread, with serial marker reads.
+    assert sorted(calls) == [(name, {"parallel_markers": False}) for name in data]
+    assert not pads and list(tensors) == [k for t in data.values() for k in t]
+    for i, (name, t) in enumerate(data.items()):
+        stored = descriptors(t)[f"layer{i}"]["stored_tensors"]
+        offset = (tmp_path / name).stat().st_size - sizes[name]
+        for key, desc in stored.items():
+            assert tensors[key] == desc and locations[key] == (tmp_path / name, offset)
+            offset += desc["n_bytes"]
+    one = tmp_path / "one"
+    one.mkdir()
+    calls.clear()
+    spec._physical(write(one), {})
+    assert calls == [(MODEL, {"parallel_markers": True})]
+
+
+def test_parallel_shard_errors_keep_serial_order(tmp_path, monkeypatch):
+    multi_shard(tmp_path)
+    for name in ("m1.safetensors", "m2.safetensors"):
+        raw = bytearray((tmp_path / name).read_bytes())
+        raw[-1] ^= 0xFF  # The last tensor of each shard is its mul1 marker.
+        (tmp_path / name).write_bytes(bytes(raw))
+    finished, read = threading.Event(), spec._read_shard
+
+    def ordered(path, **kw):
+        # m1 reads only after m2 has failed, so a serial loop would stop here.
+        if path.name == "m1.safetensors":
+            assert finished.wait(60), "shard reads did not overlap"
+        try:
+            return read(path, **kw)
+        finally:
+            if path.name == "m2.safetensors":
+                finished.set()
+
+    monkeypatch.setattr(spec, "_read_shard", ordered)
+    with pytest.raises(ValueError, match=r"^layer1\.mul1 invalid marker$"):
+        spec._physical(tmp_path, {})
+    assert finished.is_set()
+
+
+def scan_experts(leaves, prefix):
+    """The expert group rule, as a scan of every leaf."""
+    return {n: s for n, s in leaves.items() if n.startswith(prefix + ".") and (
+        prefix.rsplit(".", 1)[-1] == "experts" or n[len(prefix) + 1:].split(".")[0].isdigit())}
+
+
+def test_expert_index(runtime, tmp_path):
+    names = ["model.layers.0.mlp.experts.0.gate_proj", "model.layers.0.mlp.experts.1.gate_proj",
+             "model.layers.0.mlp.experts.shared.up_proj", "model.layers.1.moe.3.down_proj",
+             "model.layers.1.moe.3x.down_proj", "model.layers.10.mlp.experts.0.gate_proj",
+             "experts.0.w1", "model.layers.0.self_attn.q_proj"]
+    data = {}
+    for name in names:
+        data |= dense(name)
+    cfg = configured(runtime, write(tmp_path, data))
+
+    def check():
+        leaves = cfg.checkpoint.leaves
+        prefixes = {n[:i] for n in leaves for i, c in enumerate(n) if c == "."}
+        for prefix in prefixes | {"", "model.layers.0.mlp.expert", "absent"}:
+            group = cfg._expert_group(prefix)
+            want = scan_experts(leaves, prefix)
+            assert list(group.items()) == list(want.items()), prefix
+        return cfg._expert_index
+
+    index = check()
+    assert cfg._expert_index is index and list(cfg._expert_group("model.layers.0.mlp.experts")) == names[:3]
+    cfg.apply_vllm_mapper(runtime.mapper(orig_to_new_prefix={"model.": "language_model.model."}))
+    assert check() is not index and not cfg._expert_group("model.layers.0.mlp.experts")
