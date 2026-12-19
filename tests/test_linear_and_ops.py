@@ -2249,9 +2249,9 @@ def test_epilogue_fits_and_auto():
     assert [k for k in (0, 64, 128, 16384, 16512) if fits(k, (128,), (6,), (128,))] == [128, 16384]
     assert fits(128, (128,) * 4, (6,) * 4, (128,) * 4) and not fits(128, (128,) * 5, (6,) * 5, (128,) * 5)
     assert not any(fits(128, (n_pad,), (6,), (n,)) for n_pad, n in ((128, 0), (128, 129), (100, 100), (0, 0)))
-    # int32 bounds: the trellis words of one leaf, and 8 rows of every output column.
+    # int32 bounds: the trellis words of one leaf, and m rows of every output column.
     assert fits(16384, (699008,), (12,), (1,)) and not fits(16384, (699136,), (12,), (1,))
-    assert fits(128, (2**28 - 128,), (3,), (2**28 - 128,)) and not fits(128, (2**28,), (3,), (2**28,))
+    assert fits(128, (2**28 - 128,), (3,), (2**28 - 128,), m=8) and not fits(128, (2**28,), (3,), (2**28,), m=8)
     half, whole = 5, 6  # the k2 of 2.5 and 3 bits; 4.5 and 5.5 bits (9 and 11) are half-bit too
     cuda_on = [(4096, (half, whole, whole), 4096), (4096, (9, 11, whole), 4096), (4096, (half,) * 4, 4096),
                (2048, (whole,) * 4, 1024)]
@@ -2584,3 +2584,164 @@ def test_epilogue_extended_rates(runtime, rates_ext, vllm_ops, monkeypatch, case
         assert [call[2] for call in rates_ext.calls] == [1, 8, 16]
         assert [[call[:2] for call in plan.calls] for plan in rates_ext.plans] == [[("gemv", 1)], []]
         assert [call[2] for call in rates_ext.epilogue if call[0] == "rescale"] == [1, 8]
+
+
+def test_epilogue_fits_uses_actual_row_count():
+    # K=128, k2=3, width=n_pad=2**28 fits native int32 bounds for M=1..7 and overflows only at M=8.
+    assert ops.epilogue_fits(128, (2**28,), (3,), (2**28,))
+    assert [ops.epilogue_fits(128, (2**28,), (3,), (2**28,), m=m) for m in range(1, 9)] == [True] * 7 + [False]
+    assert ops.epilogue_max_rows((2**28,)) == 7 and ops.epilogue_max_rows((2**28 - 1,)) == 8
+    assert not any(ops.epilogue_fits(128, (128,), (6,), (128,), m=m) for m in (0, 9, True))
+    assert not any(ops.epilogue_fits(128, (128,), (6,), (128,), num_suh=n) for n in (0, 5, True))
+
+
+def test_epilogue_suh_dedup_and_operand_checks(ext, monkeypatch):
+    epilogue_ext(ext)
+    monkeypatch.setenv("VLLM_PQX_EPILOGUE", "force")
+    b = torch.zeros(8, 8, 48, dtype=torch.int16)
+    u = torch.ones(128, dtype=torch.half)
+    v = torch.ones(128, dtype=torch.half)
+    suh_abs, suh_max, suh_norm = torch.ones(128), torch.tensor(1.0), torch.ones(128)
+    # Same address, shape and strides with different dtype or neg view must not collapse in dedup_suhs.
+    for bad_u in (u.view(torch.bfloat16), torch._neg_view(u)):
+        unique, index = ops.dedup_suhs([u, bad_u])
+        assert len(unique) == 2 and index == [0, 1]
+    misaligned_u = torch.empty(129, dtype=torch.half)[1:]
+    non_contig_u = torch.ones(256, dtype=torch.half)[::2]
+    misaligned_b = torch.empty(b.numel() + 1, dtype=torch.int16)[1:].view_as(b)
+    x = bf16_input(2)
+    base = dict(x=x, trellises=[b, b], suhs=[u, u], svhs=[v, v], widths=[128, 128], ks=[3.0, 3.0],
+                fp32_flags=[True, True], int8_prefills=[False, False], suh_abs=suh_abs, suh_max=suh_max,
+                suh_norm=suh_norm, mode="auto", bias=None)
+    assert ops.pqx_bf16_linear_fwd(**base).shape == (2, 256) and len(ext.epilogue) == 2
+    ext.epilogue.clear()
+    bad_cases = [
+        dict(suhs=[u, u.view(torch.bfloat16)]),
+        dict(suhs=[u, torch._neg_view(u)]),
+        dict(suhs=[u, misaligned_u]),
+        dict(suhs=[u, non_contig_u]),
+        dict(suhs=[u, u[:64]]),
+        dict(suhs=[u, u.to("meta")]),
+        dict(ks=[3.0, 4.0]),
+        dict(trellises=[b, misaligned_b]),
+        dict(trellises=[b, torch._neg_view(b)]),
+        dict(trellises=[b, torch.zeros(8, 8, 72, dtype=torch.int16)], ks=[3.0, 4.5]),
+        dict(svhs=[v, torch._neg_view(v)]),
+        dict(svhs=[v, v.view(torch.bfloat16)]),
+    ]
+    for overrides in bad_cases:
+        kw = base | overrides
+        with pytest.raises(ValueError):
+            ops.pqx_bf16_linear_fwd(**kw)
+    assert not ext.epilogue
+
+
+def test_epilogue_ext_rates_plan_validation(rates_ext, monkeypatch):
+    epilogue_ext(rates_ext)
+    monkeypatch.setenv("VLLM_PQX_EPILOGUE", "force")
+    b1, b2 = torch.zeros(8, 8, 72, dtype=torch.int16), torch.zeros(8, 8, 72, dtype=torch.int16)
+    u1, u2 = torch.ones(128, dtype=torch.half), torch.ones(128, dtype=torch.half)
+    v1, v2 = torch.ones(128, dtype=torch.half), torch.ones(128, dtype=torch.half)
+    h1 = ops.prepare_ext_rates(b1, u1, v1, 4.5, 128, 128, sides="in_out")
+    h2 = ops.prepare_ext_rates(b2, u2, v2, 4.5, 128, 128, sides="in_out")
+    h_in_only = ops.prepare_ext_rates(b1, u1, v1, 4.5, 128, 128, sides="in_only")
+    h_wide = ops.prepare_ext_rates(b1, u1.bfloat16(), v1.bfloat16(), 4.5, 128, 128, sides="in_out", wide=True)
+    suh_abs, suh_max, suh_norm = torch.ones(128), torch.tensor(1.0), torch.ones(128)
+    for m in (0, 2, 9):
+        out = ops.pqx_bf16_linear_fwd(bf16_input(m), [b1, b2], [u1, u2], [v1, v2], [128, 128], [4.5, 4.5],
+                                      [True, True], [False, False], suh_abs, suh_max, suh_norm, "auto", None,
+                                      [h1.plan_id, h2.plan_id])
+        assert out.shape == (m, 256)
+    rates_ext.epilogue.clear()
+    bad_two_leaf = [
+        dict(plan_ids=[h2.plan_id, h1.plan_id]),
+        dict(trellises=[b1.clone(), b2]),
+        dict(svhs=[v1.clone(), v2]),
+        dict(suhs=[u1.clone(), u2]),
+        dict(ks=[5.5, 4.5]),
+        dict(widths=[100, 128]),
+        dict(plan_ids=[h_in_only.plan_id, h2.plan_id]),
+        dict(plan_ids=[h_wide.plan_id, h2.plan_id]),
+        dict(plan_ids=[-1, h2.plan_id]),
+        dict(plan_ids=[True, h2.plan_id]),
+        dict(plan_ids=[False, h2.plan_id]),
+        dict(plan_ids=[999999, h2.plan_id]),
+        dict(plan_ids=[0, h2.plan_id]),
+    ]
+    for m in (0, 2, 9):
+        x = bf16_input(m)
+        for overrides in bad_two_leaf:
+            kw = dict(x=x, trellises=[b1, b2], suhs=[u1, u2], svhs=[v1, v2], widths=[128, 128], ks=[4.5, 4.5],
+                      fp32_flags=[True, True], int8_prefills=[False, False], suh_abs=suh_abs, suh_max=suh_max,
+                      suh_norm=suh_norm, mode="auto", bias=None, plan_ids=[h1.plan_id, h2.plan_id])
+            kw.update(overrides)
+            with pytest.raises(ValueError):
+                ops.pqx_bf16_linear_fwd(**kw)
+    # Alias registration verifies exact bits and rejects mismatched suh.
+    with pytest.raises(ValueError, match="suh alias mismatch"):
+        ops.register_ext_rates_suh_alias(h2, u1 * 2)
+    ops.register_ext_rates_suh_alias(h2, u1)
+    assert ops.pqx_bf16_linear_fwd(bf16_input(2), [b1, b2], [u1, u1], [v1, v2], [128, 128], [4.5, 4.5],
+                                   [True, True], [False, False], suh_abs, suh_max, suh_norm, "auto", None,
+                                   [h1.plan_id, h2.plan_id]).shape == (2, 256)
+    rates_ext.epilogue.clear()
+    # Expired plan_id must fail identically at M=0, M=2 (force epilogue), and M=9.
+    expired_id = h1.plan_id
+    del h1
+    rates_ext.plans.clear()
+    gc.collect()
+    assert expired_id not in ops._EXT_RATES_PLANS
+    for m in (0, 2, 9):
+        with pytest.raises(ValueError, match="ExtRatesPlan handle"):
+            ops.pqx_bf16_linear_fwd(bf16_input(m), [b1], [u1], [v1], [128], [4.5], [True], [False],
+                                    suh_abs, suh_max, suh_norm, "auto", None, [expired_id])
+    assert not rates_ext.epilogue
+
+
+def test_epilogue_invalid_mode_never_falls_back(runtime, ext, vllm_ops, monkeypatch):
+    epilogue_ext(ext)
+    layer_ok, method_ok = bf16_layer(runtime, monkeypatch, 3)
+    layer_five, method_five = bf16_layer(runtime, monkeypatch, 5)
+    layer_fp16 = runtime.linear.ReplicatedLinear()
+    s_fp16 = leaf(3)
+    method_fp16 = create(runtime, layer_fp16, [s_fp16], dtype=torch.half)
+    load(layer_fp16, s_fp16)
+    method_fp16.process_weights_after_loading(layer_fp16)
+    layer_one = runtime.linear.MergedColumnParallelLinear()
+    specs_one = [leaf(3), leaf(1)]
+    method_one = create(runtime, layer_one, specs_one, dtype=torch.bfloat16)
+    for i, s in enumerate(specs_one):
+        load(layer_one, s, i)
+    method_one.process_weights_after_loading(layer_one)
+    method_ok._is_cuda = method_five._is_cuda = method_one._is_cuda = True
+    torch._dynamo.reset()
+    compiled = torch.compile(lambda x: method_ok.apply(layer_ok, x), backend="eager", fullgraph=True)
+    # Warm compiled graph while mode is valid.
+    assert compiled(bf16_input(2)).shape == (2, method_ok._total_out)
+    ext.epilogue.clear()
+    ext.fused.clear()
+    monkeypatch.setenv("VLLM_PQX_EPILOGUE", "AUTO")
+    # Eligible layer: M=0, M=2, M=9 (fallback), M=145 (prefill), CPU, compiled, and warmup all fail closed.
+    for m in (0, 2, 9, ops.MAX_DECODE_ROWS + 1):
+        x = bf16_input(m)
+        for run in (lambda x=x: method_ok.apply(layer_ok, x), lambda x=x: bf16_op(method_ok, x),
+                    lambda x=x: compiled(x)):
+            with pytest.raises(ValueError, match="VLLM_PQX_EPILOGUE"):
+                run()
+    torch._dynamo.reset()
+    method_ok._is_cuda = False
+    with pytest.raises(ValueError, match="VLLM_PQX_EPILOGUE"):
+        method_ok.apply(layer_ok, bf16_input(2))
+    # Ineligible geometries (5 leaves, 1-bit, FP16) and missing kernels also refuse invalid runtime setting.
+    for layer, method, x in ((layer_five, method_five, bf16_input(2)), (layer_five, method_five, bf16_input(0)),
+                             (layer_one, method_one, bf16_input(2)), (layer_one, method_one, bf16_input(9)),
+                             (layer_fp16, method_fp16, torch.ones(2, 128, dtype=torch.half))):
+        with pytest.raises(ValueError, match="VLLM_PQX_EPILOGUE"):
+            method.apply(layer, x)
+        with pytest.raises(ValueError, match="VLLM_PQX_EPILOGUE"):
+            method.warmup(layer, (1, 2), set())
+    del ext.pqx_stacked_gemv_bf16_workspace_bytes
+    for m in (0, 2, 9):
+        with pytest.raises(ValueError, match="VLLM_PQX_EPILOGUE"):
+            bf16_op(method_ok, bf16_input(m))
+    assert not ext.epilogue and not ext.fused

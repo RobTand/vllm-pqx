@@ -289,12 +289,16 @@ class PqxLinearMethod(LinearMethodBase):
         # trellises, suhs, svhs, widths, ks, fp32_flags and int8_prefills, in output order. The epilogue
         # computes the input Hadamard once for each suh with distinct FP16 bits.
         suhs = ops.canonical_suhs([p.u for p in self.plan]) if plan else [p.u for p in self.plan]
+        for p, u in zip(self.plan, suhs):
+            if p.ext_handle is not None and u is not p.u:
+                ops.register_ext_rates_suh_alias(p.ext_handle, u)
         self._bf16_leaves = tuple(zip(*((p.b, u, p.v, p.width, p.k, p.fp32, p.prefill == "int8")
                                         for p, u in zip(self.plan, suhs)))) if self._bf16_linear else None
         self._plan_ids = None if fused or not self._bf16_linear else tuple(
             p.ext_handle.plan_id if p.rates else 0 for p in self.plan)
         self._multi_gemv_fn = kernels["pqx_multi_gemv_bf16"] if self._bf16_linear and fused else None
         self._epilogue = self._epilogue_auto = None
+        self._epilogue_max_rows = 0
         ops.epilogue_mode()  # refuse an invalid VLLM_PQX_EPILOGUE at load
         if plan:
             # fns, the distinct suhs, the suh index and first column of each leaf, n_pads and k2s
@@ -303,8 +307,10 @@ class PqxLinearMethod(LinearMethodBase):
             self._epilogue = (fns, tuple(unique), tuple(index), tuple(itertools.accumulate(widths[:-1], initial=0)),
                               *plan[:2])
             self._epilogue_auto = plan[2]
+            self._epilogue_max_rows = ops.epilogue_max_rows(widths)
 
     def warmup(self, layer, capture_sizes, seen_keys):
+        epilogue_setting = ops.epilogue_mode()
         sizes = tuple(capture_sizes)
         has_positive = any(0 < m for m in sizes)
         for plan in self.plan:
@@ -340,13 +346,13 @@ class PqxLinearMethod(LinearMethodBase):
                     # The first call grows the stream's four scratch buffers to MAX_DECODE_ROWS rows.
                     self._multi_gemv(torch.zeros((m, self.in_pad), dtype=torch.bfloat16, device=device), None)
                     seen_keys.add(key)
-        if self._epilogue is not None and ops.epilogue_enabled(self._epilogue_auto):
+        if self._epilogue is not None and ops.epilogue_enabled(self._epilogue_auto, mode=epilogue_setting):
             device = self._device
             _, suhs, _, _, n_pads, k2s = self._epilogue
             for m in dict.fromkeys(sizes):
                 key = ("epilogue", m, self.in_pad, len(suhs), n_pads, k2s, self.rescale_mode, device,
                        _stream_id(device))
-                if 0 < m <= ops.EPILOGUE_MAX_ROWS and key not in seen_keys:
+                if 0 < m <= self._epilogue_max_rows and key not in seen_keys:
                     # The first call grows the stream's epilogue scratch for every 1..EPILOGUE_MAX_ROWS rows.
                     self._epilogue_gemv(torch.zeros((m, self.in_pad), dtype=torch.bfloat16, device=device), None)
                     seen_keys.add(key)
@@ -380,14 +386,15 @@ class PqxLinearMethod(LinearMethodBase):
         # the registered ops instead, which check them when they run; test is_compiling() first so tracing
         # never guards the dynamic batch size, and read no layout of a traced tensor.
         compiling = torch.compiler.is_compiling()
+        epilogue_setting = None if compiling else ops.epilogue_mode()
         eager = self._is_cuda and not compiling
         fused = (self._is_cuda and self._bias_fusable and bias is not None and bias.dtype == torch.bfloat16
                  and bias.shape == (self._total_out,) and bias.device == self._device)
         fused_bias, tail = (bias, None) if fused else (None, bias)
         if eager:
             original, fused_bias = ops.plain(original, 16), ops.plain(fused_bias)
-        if (eager and 0 < m <= ops.EPILOGUE_MAX_ROWS and self._epilogue is not None
-                and ops.epilogue_enabled(self._epilogue_auto)):
+        if (eager and 0 < m <= self._epilogue_max_rows and self._epilogue is not None
+                and ops.epilogue_enabled(self._epilogue_auto, mode=epilogue_setting)):
             out = self._epilogue_gemv(original, fused_bias)
         elif not (self._bf16_linear and self._is_cuda) or (eager and self._plan_ids is not None):
             # Eager ExtRatesPlan leaves keep their direct decode path.
