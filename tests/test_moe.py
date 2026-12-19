@@ -1261,3 +1261,46 @@ def test_swiglu_limit_fp16_range_and_pre_silu_contract(runtime):
     assert post_bf16 == 99.0 and pre_bf16 == 98.5
     gap1 = (nn.functional.silu(torch.tensor(20.0)).clamp(max=1.0) - nn.functional.silu(torch.tensor(1.0))).item()
     assert gap1 > 0.26
+
+
+def test_fused_moe_prep_decode_prefill_and_mode(runtime, kernels, monkeypatch):
+    from vllm_pqx import ops
+
+    seen = []
+
+    def prep(x, ids, w, g2l, local_e, hi, out_x16, out_sel, out_rw):
+        seen.append((len(x), hi, out_x16.data_ptr()))
+        ops.moe_bf16_prep(None, x, ids, w, g2l, local_e, hi, out_x16=out_x16, out_sel=out_sel, out_rw=out_rw)
+
+    monkeypatch.setattr(sys.modules["pqx_ext"], "pqx_moe_bf16_prep", prep, raising=False)
+    for hidden, bsz in ((128, 3), (124, 300)):
+        layer = runtime.experts()
+        layer.moe_config.hidden_dim = hidden
+        method = make_method(layer)
+        load(layer, method)
+        x = (torch.arange(bsz * hidden) % 7 - 3).view(bsz, hidden).bfloat16()
+        ids, rw = torch.tensor([[0, 1]]).expand(bsz, -1), torch.full((bsz, 2), 0.5)
+        monkeypatch.setenv("VLLM_PQX_MOE_FUSED", "off")
+        want = method.apply(layer, x, rw, ids)
+        ref = [t.clone() for t in kernels.coop[-1][:2]] if kernels.coop else None
+        assert not seen
+        monkeypatch.setenv("VLLM_PQX_MOE_FUSED", "auto")
+        got = method.apply(layer, x, rw, ids)
+        assert [s[:2] for s in seen] == [(bsz, 128)] and got.shape == want.shape == (bsz, hidden)
+        if hidden == 128:
+            # The fake coop kernel writes its call count, so compare the inputs it received.
+            assert all(torch.equal(a, b) for a, b in zip(kernels.coop[-1][:2], ref))
+            assert seen == [(bsz, 128, method._prep_bufs[0].data_ptr())]
+            assert kernels.coop[-1][0].data_ptr() == method._prep_bufs[0].data_ptr()
+        else:
+            assert torch.equal(got, want) and method._prep_bufs is None
+        seen.clear()
+    monkeypatch.setenv("VLLM_PQX_MOE_FUSED", "on")
+    with pytest.raises(ValueError, match="Invalid VLLM_PQX_MOE_FUSED=on"):
+        method.apply(layer, x[:0], rw[:0], ids[:0])
+    with pytest.raises(ValueError, match="Invalid VLLM_PQX_MOE_FUSED=on"):
+        method.process_weights_after_loading(layer)
+    monkeypatch.setenv("VLLM_PQX_MOE_FUSED", "force")
+    monkeypatch.delattr(sys.modules["pqx_ext"], "pqx_moe_bf16_prep")
+    with pytest.raises(ValueError, match="force but pqx_ext lacks pqx_moe_bf16_prep"):
+        method.process_weights_after_loading(layer)

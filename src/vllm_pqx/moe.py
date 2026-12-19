@@ -312,7 +312,8 @@ class PqxMoEMethod(FusedMoEMethodBase):
     def process_weights_after_loading(self, layer):
         self._ready = layer._pqx_ready = False
         self.moe_backend, self.rdna_bsz_max = None, 0
-        self._rdna_args = self._rdna_fn = self._rdna_codes = None
+        self._rdna_args = self._rdna_fn = self._rdna_codes = self._moe_prep_fn = None
+        mode = ops.moe_fused_mode()
         local = range(self.local_num_experts)
         missing = {(r, k, i) for r in self.roles for k in (*_PLANES, "mul1") for i in local} - self.loaded
         if missing:
@@ -333,6 +334,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
         self._g2l = _keep(layer, "g2l", torch.tensor(g2l, dtype=torch.long, device=device))
         self._is_identity_g2l = g2l == tuple(range(self.global_num_experts))
         self._neg1 = _keep(layer, "neg1", torch.tensor(-1, dtype=torch.long, device=device))
+        self._prep(layer, device, mode)
         rates = [rate for i, rate in sorted(zip(g2l, self.rates)) if i != -1]
         tables = {}
         for role in self.roles:
@@ -355,6 +357,23 @@ class PqxMoEMethod(FusedMoEMethodBase):
             rdna = self._select_rdna(ext) if self.moe_backend == "rdna_moe" else None
             self._prepare_coop(layer, device, ext, rdna=rdna)
         self._ready = layer._pqx_ready = True
+
+    def _prep(self, layer, device, mode):
+        """Bind pqx_moe_bf16_prep, and for a layer whose hidden size is a multiple of 128 its decode buffers."""
+        try:
+            ext = ops.get_ext()
+        except ImportError:
+            ext = None
+        fn = ops.fused_moe_kernels(ext)["pqx_moe_bf16_prep"] if ext and ops.moe_fused_supported(ext, device) else None
+        if fn is None and mode == "force":
+            raise ValueError(f"{self.prefix} VLLM_PQX_MOE_FUSED=force but pqx_ext lacks pqx_moe_bf16_prep")
+        self._moe_prep_fn, self._decode_cap = fn, self.decode_max_b if self.is_mixed else self.bsz_max
+        if fn is not None and self.hidden_size == self.hi:
+            self._prep_bufs = tuple(_keep(layer, f"prep_{name}", ops.plain(torch.empty(
+                (self._decode_cap, width), dtype=dtype, device=device), 16)) for name, width, dtype in (
+                ("x16", self.hi, torch.half), ("sel", self.topk, torch.long), ("rw", self.topk, torch.half)))
+        else:
+            self._prep_bufs = None
 
     def _mixed_plan(self, layer, device, rates):
         self.mixed_moe_mode = env_with_fallback("PQX_MOE_MODE", "EXL3_MOE_OPTIONB_MODE", "auto")
@@ -465,12 +484,26 @@ class PqxMoEMethod(FusedMoEMethodBase):
             raise ValueError(f"{self.prefix} weights are not ready")
         if x.ndim != 2 or x.shape[1] != self.hidden_size or x.dtype not in _INPUT_DTYPES:
             raise ValueError(f"{self.prefix} expected FP16 or BF16 input of width {self.hidden_size}")
-        bsz = x.shape[0]
+        bsz, mode = x.shape[0], ops.moe_fused_mode()
         if not bsz:
             return x.new_empty((0, self.hidden_size))
         if (topk_ids.shape != (bsz, self.topk) or topk_weights.shape != topk_ids.shape
                 or not (x.device == topk_ids.device == topk_weights.device == self._device)):
             raise ValueError(f"{self.prefix} expected routing tensors of shape {(bsz, self.topk)} on {x.device}")
+        fused = mode != "off" and self._moe_prep_fn is not None
+        if fused and bsz <= self._decode_cap and self._prep_bufs is not None:
+            outs = (t[:bsz] for t in self._prep_bufs)
+            x16, sel, rw = ops.moe_bf16_prep(self._moe_prep_fn, x, topk_ids, topk_weights, self._g2l,
+                                             self.local_num_experts, self.hi, **dict(zip(("out_x16", "out_sel",
+                                                                                         "out_rw"), outs)))
+        elif fused and bsz > self._decode_cap:
+            x16, sel, rw = ops.moe_bf16_prep(self._moe_prep_fn, x, topk_ids, topk_weights, self._g2l,
+                                             self.local_num_experts, self.hi)
+        else:
+            x16, sel, rw = self._torch_prep(x, topk_ids, topk_weights)
+        return self._experts(x16, sel, rw, bsz).to(x.dtype)
+
+    def _torch_prep(self, x, topk_ids, topk_weights):
         # A nonlinear expert cannot undo a scale applied to its input. Each BF16 value above 65504 becomes
         # inf in FP16, so clamping after the cast is bit-exact with clamping in FP32 first.
         x16 = _half(x.half().clamp_(-65504.0, 65504.0) if x.dtype == torch.bfloat16 else x)
@@ -480,8 +513,9 @@ class PqxMoEMethod(FusedMoEMethodBase):
         valid = (sel >= 0) & (sel < self.global_num_experts)
         if not self._is_identity_g2l:
             sel = self._g2l[sel.clamp(0, self.global_num_experts - 1)]
-        sel = torch.where(valid, sel, self._neg1).contiguous()
-        rw = _half(topk_weights)
+        return x16, torch.where(valid, sel, self._neg1).contiguous(), _half(topk_weights)
+
+    def _experts(self, x16, sel, rw, bsz):
         if self.is_mixed and bsz <= self.decode_max_b:
             out = self._mixed_out[:bsz]
             self._mixed_run(x16, sel, rw, out, self.mixed_moe_mode)
@@ -490,8 +524,8 @@ class PqxMoEMethod(FusedMoEMethodBase):
         elif not self.is_mixed and bsz <= self.bsz_max:
             out = self._coop(x16, sel, rw)
         else:
-            out = self._prefill(x16, sel, rw)
-        return out.to(x.dtype)
+            out = self._prefill(x16, sel, rw, self.hidden_size)
+        return out
 
 
 def _fused_order(counts, lo, hi, device):
@@ -528,14 +562,13 @@ class _SingleSortPrefill:
             start += len(ids)
         self.local_to_perm = torch.tensor(perm, dtype=torch.long, device=device)
 
-    def __call__(self, x, sel, rw):
+    def __call__(self, x, sel, rw, width):
         _outside_capture(
             f"PQX MoE prefill (batch {len(x)} > decode limit {self.capture_limit}) cannot run inside "
             f"CUDA graph capture; {self.capture_hint}")
         ext = ops.get_ext()
-        width = x.shape[1]
-        if width < self.hi:
-            x = nn.functional.pad(x, (0, self.hi - width))
+        if x.shape[1] < self.hi:
+            x = nn.functional.pad(x, (0, self.hi - x.shape[1]))
         if self.temp is None:
             c = int(ext.exl3_moe_max_concurrency(x.device.index or 0))
             self.temp = tuple(x.new_empty((c, FUSED_ROWS, w)) for w in (self.hi, self.hi, self.inter, self.inter))
