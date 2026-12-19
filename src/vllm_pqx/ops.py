@@ -500,11 +500,24 @@ def register_custom_ops():
     def bf16_unscale_into(y, scale, width, bias):
         return y.new_empty((y.shape[0], width), dtype=torch.bfloat16)
 
+    def moe_prep(x, topk_ids, topk_weights, g2l, local_e, hi):
+        m, topk = topk_ids.shape
+        return (x.new_empty((m, hi or pad_128(x.shape[-1])), dtype=torch.half),
+                x.new_empty((m, topk), dtype=torch.int64), x.new_empty((m, topk), dtype=torch.half))
+
+    def moe_swiglu(gate, up, layout, limit, slot_w, sel, down_suh, i_pad, out_dtype):
+        return gate.new_empty((gate.shape[0], _moe_swiglu_cols(gate, layout, down_suh, i_pad)),
+                              dtype=_OUT_DTYPES.get(out_dtype, torch.half))
+
+    def moe_reduce(expert_out, sel, rw, slot_map, pre_weighted, scale, shared, hidden_size):
+        return expert_out.new_empty((sel.shape[0], hidden_size or expert_out.shape[-1]), dtype=torch.bfloat16)
+
     for fn, fake in ((pqx_reconstruct_fwd, reconstruct), (pqx_ring_embedding, embedding),
                      (pqx_ext_rates_fwd, ext_rates), (pqx_gemm_fwd, gemm),
                      (pqx_fp16_prefill, prefill), (pqx_int8_prefill, prefill),
                      (pqx_bf16_linear_fwd, bf16_linear), (pqx_bf16_rescale_fwd, bf16_rescale),
-                     (pqx_bf16_unscale_fwd, bf16_unscale_into)):
+                     (pqx_bf16_unscale_fwd, bf16_unscale_into), (pqx_moe_bf16_prep_fwd, moe_prep),
+                     (pqx_moe_swiglu_clamp_fwd, moe_swiglu), (pqx_moe_weighted_reduce_bf16_fwd, moe_reduce)):
         impl = _dispatch(fn) if fake is prefill else fn
         direct_register_custom_op(fn.__name__, impl, mutates_args=[], fake_impl=fake)
     _REGISTERED = True
@@ -966,3 +979,276 @@ def pqx_bf16_unscale_fwd(y: Tensor, scale: Optional[Tensor], width: int, bias: O
 
 def m_bucket(m):
     return 1 << (m - 1).bit_length() if m <= 16 else min(128, (m + 15) // 16 * 16)
+
+
+# Optional fused MoE kernels of the native extension. A ROCm build serves them with 32-lane waves only. Each wrapper
+# below validates its operands, then runs the kernel, or the PyTorch form of the same FP32 operations when the kernel
+# is absent or VLLM_PQX_MOE_FUSED is "off". The wrappers always pass output buffers, so the kernels never allocate.
+MOE_FUSED_KERNELS = ("pqx_moe_bf16_prep", "pqx_moe_swiglu_clamp", "pqx_moe_weighted_reduce_bf16")
+MOE_FUSED_MODES = ("off", "auto", "force")
+_MOE_MAX_COLS = 1 << 20
+_BF16_MAX = torch.finfo(torch.bfloat16).max
+
+
+def moe_fused_mode():
+    """Return VLLM_PQX_MOE_FUSED: "off", "auto" (the default) or "force". It is read at each call."""
+    mode = os.environ.get("VLLM_PQX_MOE_FUSED", "auto")
+    if mode not in MOE_FUSED_MODES:
+        raise ValueError(f"Invalid VLLM_PQX_MOE_FUSED={mode}")
+    return mode
+
+
+def fused_moe_kernels(ext):
+    """Return each fused MoE kernel that ext exports, by name. A missing kernel maps to None."""
+    return {name: fn if callable(fn := getattr(ext, name, None)) else None for name in MOE_FUSED_KERNELS}
+
+
+def moe_fused_supported(ext, device):
+    """True unless ext is a ROCm build and device has waves other than 32 lanes."""
+    return not (ext_is_hip(ext) and device.type == "cuda"
+                and getattr(torch.cuda.get_device_properties(device), "warp_size", 32) != 32)
+
+
+def moe_fused_fn(name, device):
+    """Return the kernel name for device as VLLM_PQX_MOE_FUSED selects it: None for "off", None when "auto" finds no
+    kernel, and a refusal when "force" finds none."""
+    if (mode := moe_fused_mode()) == "off":
+        return None
+    try:
+        ext = get_ext()
+        fn = fused_moe_kernels(ext)[name] if moe_fused_supported(ext, device) else None
+    except ImportError:
+        fn = None
+    if fn is None and mode == "force":
+        raise RuntimeError(f"VLLM_PQX_MOE_FUSED=force but pqx_ext cannot serve {name} on {device}")
+    return fn
+
+
+def _moe_check(t, name, dtypes, shape, device, *, align=1, contiguous=True):
+    if t.dtype not in dtypes or tuple(t.shape) != tuple(shape) or t.device != device:
+        raise ValueError(f"{name} must be {tuple(shape)} {'|'.join(map(str, dtypes))} on {device}, "
+                         f"got {tuple(t.shape)} {t.dtype} on {t.device}")
+    if (contiguous and not t.is_contiguous()) or t.is_neg() or t.is_conj() or (t.numel() and t.data_ptr() % align):
+        raise ValueError(f"{name} must be contiguous, {align} B aligned and without a negative or conjugate bit")
+
+
+def _moe_outputs(outs, ins):
+    """Refuse an output that overlaps another output or any input."""
+    outs = [(n, t) for n, t in outs if t is not None]
+    for i, (name, t) in enumerate(outs):
+        for other, u in [*outs[:i], *ins]:
+            if u is not None and _overlap(t, u):
+                raise ValueError(f"{name} overlaps {other}")
+
+
+def _moe_cols(value, name, low, *defaults):
+    cols = value or next((d for d in defaults if d), 0) or pad_128(low)
+    if type(cols) is not int or cols % PAD_TO or not low <= cols <= _MOE_MAX_COLS:
+        raise ValueError(f"{name}={cols} must be a multiple of {PAD_TO} in [{low}, {_MOE_MAX_COLS}]")
+    return cols
+
+
+def moe_bf16_prep(fn, x, topk_ids, topk_weights, g2l, local_e, hi=0, *, out_x16=None, out_sel=None, out_rw=None):
+    """Return (x16, sel, rw): x clamped to +-65504 as FP16 with zero columns [H, hi), the local expert of each slot
+    (-1 for an ID outside g2l or a foreign expert) and FP16 routing weights."""
+    if x.ndim != 2 or x.dtype not in (torch.bfloat16, torch.half) or not 1 <= x.shape[1] <= _MOE_MAX_COLS:
+        raise ValueError(f"x must be (M, H) BF16 or FP16 with 1 <= H <= {_MOE_MAX_COLS}")
+    (m, h), dev = x.shape, x.device
+    if topk_ids.ndim != 2 or topk_ids.shape[0] != m or not 1 <= topk_ids.shape[1] <= 32:
+        raise ValueError("topk_ids must be (M, topk) with 1 <= topk <= 32")
+    topk = topk_ids.shape[1]
+    _moe_check(topk_ids, "topk_ids", (torch.int32, torch.int64), (m, topk), dev, contiguous=False)
+    _moe_check(topk_weights, "topk_weights", (torch.float32, torch.bfloat16, torch.half), (m, topk), dev,
+               contiguous=False)
+    if g2l.ndim != 1:
+        raise ValueError("g2l must be 1D")
+    _moe_check(g2l, "g2l", (torch.int64,), g2l.shape, dev)
+    _moe_check(x, "x", (x.dtype,), x.shape, dev, contiguous=False)
+    if type(local_e) is not int or not 1 <= local_e <= g2l.numel():
+        raise ValueError(f"local_e={local_e} must be in [1, {g2l.numel()}]")
+    hi = _moe_cols(hi, "hi", h, out_x16.shape[-1] if out_x16 is not None and out_x16.ndim == 2 else 0)
+    outs = [("out_x16", out_x16), ("out_sel", out_sel), ("out_rw", out_rw)]
+    for (name, t), dtype, cols, align in zip(outs, (torch.half, torch.int64, torch.half), (hi, topk, topk), (16, 8, 2)):
+        if t is not None:
+            _moe_check(t, name, (dtype,), (m, cols), dev, align=align)
+    _moe_outputs(outs, [("x", x), ("topk_ids", topk_ids), ("topk_weights", topk_weights), ("g2l", g2l)])
+    out_x16 = x.new_empty((m, hi), dtype=torch.half) if out_x16 is None else out_x16
+    out_sel = x.new_empty((m, topk), dtype=torch.int64) if out_sel is None else out_sel
+    out_rw = x.new_empty((m, topk), dtype=torch.half) if out_rw is None else out_rw
+    if fn is not None:
+        fn(x, topk_ids, topk_weights, g2l, local_e, hi, out_x16, out_sel, out_rw)
+        return out_x16, out_sel, out_rw
+    if m:
+        out_x16[:, :h].copy_(x.resolve_neg().float().clamp(-65504.0, 65504.0))
+        out_x16[:, h:].zero_()
+        ids, n = topk_ids.long(), g2l.numel()
+        local = g2l.resolve_neg()[ids.clamp(0, n - 1)]
+        out_sel.copy_(torch.where((ids >= 0) & (ids < n) & (local >= 0) & (local < local_e), local, -1))
+        out_rw.copy_(topk_weights.resolve_neg())
+    return out_x16, out_sel, out_rw
+
+
+_SWIGLU_LAYOUTS = ("separate", "concat", "interleave")
+_OUT_DTYPES = {"float16": torch.half, "bfloat16": torch.bfloat16}
+_FLOATS = (torch.float32, torch.half, torch.bfloat16)
+
+
+def moe_swiglu_limit(limit):
+    """Return limit as the float32 clamp of pqx_moe_swiglu_clamp: 0.0 (no clamp) or finite and positive."""
+    f32 = torch.tensor(float(limit) if type(limit) in (int, float) else math.nan, dtype=torch.float32).item()
+    if not (limit == 0 or (math.isfinite(f32) and f32 > 0)):
+        raise ValueError(f"limit={limit!r} must be 0.0 or a finite positive float32")
+    return f32
+
+
+def moe_swiglu_clamp(fn, gate, up=None, *, layout="separate", limit=0.0, slot_w=None, sel=None, down_suh=None,
+                     i_pad=0, out_dtype="", out=None):
+    """Return w * silu(min(g, limit)) * clamp(u, -limit, limit) per row, as (rows, i_pad) FP16 or BF16 with zero
+    columns [I, i_pad). The clamp is before SiLU and keeps NaN; limit 0.0 clamps nothing. With sel and down_suh,
+    the kernel returns had128(v * down_suh[sel[row]]) and zero rows whose sel is outside [0, local_E)."""
+    if layout not in _SWIGLU_LAYOUTS:
+        raise ValueError(f"layout={layout!r} must be one of {_SWIGLU_LAYOUTS}")
+    if (up is None) == (layout == "separate"):
+        raise ValueError(f"layout={layout!r} {'needs' if up is None else 'refuses'} up")
+    if gate.ndim != 2 or gate.dtype not in _FLOATS:
+        raise ValueError("gate must be 2D FP32, FP16 or BF16")
+    (rows, cols), dev = gate.shape, gate.device
+    if layout != "separate" and cols % 2:
+        raise ValueError(f"layout={layout!r} needs an even gate width")
+    inter = cols if layout == "separate" else cols // 2
+    _moe_check(gate, "gate", (gate.dtype,), gate.shape, dev, contiguous=False)
+    if up is not None:
+        _moe_check(up, "up", (gate.dtype,), gate.shape, dev, contiguous=False)
+    limit = moe_swiglu_limit(limit)
+    if slot_w is not None:
+        _moe_check(slot_w, "slot_w", _FLOATS, (rows,), dev, align=slot_w.element_size())
+    if (sel is None) != (down_suh is None):
+        raise ValueError("sel and down_suh go together")
+    if down_suh is not None and down_suh.ndim != 2:
+        raise ValueError("down_suh must be (local_E, I_pad)")
+    i_pad = _moe_cols(i_pad, "i_pad", inter, out.shape[-1] if out is not None and out.ndim == 2 else 0,
+                      down_suh.shape[1] if down_suh is not None else 0)
+    if down_suh is not None:
+        _moe_check(sel, "sel", (torch.int64,), (rows,), dev, align=8)
+        _moe_check(down_suh, "down_suh", (torch.half,), (max(down_suh.shape[0], 1), i_pad), dev, align=8)
+    if out_dtype not in ("", *_OUT_DTYPES):
+        raise ValueError(f"out_dtype={out_dtype!r} must be '', 'float16' or 'bfloat16'")
+    dtype = _OUT_DTYPES[out_dtype] if out_dtype else out.dtype if out is not None else torch.half
+    if out is not None:
+        _moe_check(out, "out", (dtype,), (rows, i_pad), dev, align=8, contiguous=False)
+        if out.stride(1) != 1 or out.stride(0) % 4:
+            raise ValueError("out needs unit column stride and a row stride that is a multiple of 4")
+    _moe_outputs([("out", out)], [("gate", gate), ("up", up), ("slot_w", slot_w), ("sel", sel),
+                                  ("down_suh", down_suh)])
+    out = gate.new_empty((rows, i_pad), dtype=dtype) if out is None else out
+    if fn is not None:
+        fn(gate, up, layout, limit, slot_w, sel, down_suh, i_pad, out_dtype or str(dtype).split(".")[-1], out)
+        return out
+    if down_suh is not None:
+        raise NotImplementedError("the fused had128 down input needs pqx_ext pqx_moe_swiglu_clamp")
+    g = gate.resolve_neg().float()
+    if layout == "separate":
+        u = up.resolve_neg().float()
+    elif layout == "concat":
+        g, u = g[:, :inter], g[:, inter:]
+    else:
+        g, u = g[:, 0::2], g[:, 1::2]
+    if limit:
+        g, u = torch.where(g > limit, limit, g), u.clamp(-limit, limit)
+    core = g / (1 + torch.exp(-g)) * u
+    if slot_w is not None:
+        core = slot_w.resolve_neg().float()[:, None] * core
+    out[:, :inter].copy_(core)
+    out[:, inter:].zero_()
+    return out
+
+
+def moe_weighted_reduce_bf16(fn, expert_out, sel, rw=None, *, slot_map=None, pre_weighted=False, scale=None,
+                             shared=None, hidden_size=0, out=None):
+    """Return BF16 (M, H): the FP32 sum over slots 0..topk-1 with sel >= 0 (and rw != 0 unless pre_weighted) of
+    rw * expert_out[row] (expert_out[row] when pre_weighted), unscaled by scale, plus shared, rounded once. The row
+    of slot (i, k) is slot_map[i, k], else i * topk + k; an active slot whose row is out of range gives NaN."""
+    if expert_out.ndim != 2 or expert_out.dtype not in (torch.float32, torch.half):
+        raise ValueError("expert_out must be 2D FP32 or FP16")
+    if sel.ndim != 2 or not 1 <= sel.shape[1] <= 32:
+        raise ValueError("sel must be (M, topk) with 1 <= topk <= 32")
+    (m, topk), dev, eo_rows = sel.shape, expert_out.device, expert_out.shape[0]
+    h = hidden_size or (out.shape[-1] if out is not None and out.ndim == 2 else expert_out.shape[1])
+    if type(h) is not int or not 1 <= h <= expert_out.shape[1]:
+        raise ValueError(f"hidden_size={h} must be in [1, {expert_out.shape[1]}]")
+    _moe_check(expert_out, "expert_out", (expert_out.dtype,), expert_out.shape, dev, contiguous=False)
+    if expert_out.stride(1) != 1:
+        raise ValueError("expert_out needs unit column stride")
+    _moe_check(sel, "sel", (torch.int64,), (m, topk), dev, align=8)
+    if pre_weighted and rw is not None:
+        raise ValueError("pre_weighted refuses rw")
+    if not pre_weighted and m and rw is None:
+        raise ValueError("rw is required unless pre_weighted")
+    if rw is not None:
+        _moe_check(rw, "rw", (torch.half, torch.float32), (m, topk), dev, align=rw.element_size())
+    if slot_map is not None:
+        _moe_check(slot_map, "slot_map", (torch.int64,), (m, topk), dev, align=8)
+    elif eo_rows < m * topk:
+        raise ValueError(f"expert_out has {eo_rows} rows, fewer than M * topk = {m * topk}")
+    if scale is not None:
+        _moe_check(scale, "scale", (torch.float32,), (m, 2), dev, align=4)
+    if shared is not None:
+        _moe_check(shared, "shared", (torch.bfloat16, torch.float32), (m, h), dev, contiguous=False)
+    if out is not None:
+        _moe_check(out, "out", (torch.bfloat16,), (m, h), dev, contiguous=False)
+    _moe_outputs([("out", out)], [("expert_out", expert_out), ("sel", sel), ("rw", rw), ("slot_map", slot_map),
+                                  ("scale", scale), ("shared", shared)])
+    out = expert_out.new_empty((m, h), dtype=torch.bfloat16) if out is None else out
+    if fn is not None:
+        fn(expert_out, sel, rw, slot_map, pre_weighted, scale, shared, h, out)
+        return out
+    rows = slot_map if slot_map is not None else torch.arange(m * topk, device=dev).view(m, topk)
+    acc = expert_out.new_zeros((m, h), dtype=torch.float32)
+    for k in range(topk):
+        active = sel[:, k] >= 0
+        if not pre_weighted:
+            active &= rw[:, k] != 0
+        row = rows[:, k]
+        y = expert_out.resolve_neg()[row.clamp(0, max(eo_rows - 1, 0)), :h].float()
+        y = torch.where(((row >= 0) & (row < eo_rows))[:, None], y, math.nan)
+        acc = torch.where(active[:, None], acc + (y if pre_weighted else rw[:, k, None].float() * y), acc)
+    if scale is not None:
+        acc = ((acc * scale[:, :1]) * scale[:, 1:]).clamp(-_BF16_MAX, _BF16_MAX)
+    if shared is not None:
+        acc = acc + shared.resolve_neg().float()
+    out.copy_(acc)
+    return out
+
+
+def pqx_moe_bf16_prep_fwd(x: Tensor, topk_ids: Tensor, topk_weights: Tensor, g2l: Tensor, local_e: int,
+                          hi: int) -> tuple[Tensor, Tensor, Tensor]:
+    fn = moe_fused_fn("pqx_moe_bf16_prep", x.device)
+    hi = hi or pad_128(x.shape[-1])
+    m, topk = topk_ids.shape
+    return moe_bf16_prep(fn, x, topk_ids, topk_weights, g2l, local_e, hi,
+                         out_x16=plain(x.new_empty((m, hi), dtype=torch.half), 16),
+                         out_sel=x.new_empty((m, topk), dtype=torch.int64),
+                         out_rw=x.new_empty((m, topk), dtype=torch.half))
+
+
+def pqx_moe_swiglu_clamp_fwd(gate: Tensor, up: Optional[Tensor], layout: str, limit: float, slot_w: Optional[Tensor],
+                             sel: Optional[Tensor], down_suh: Optional[Tensor], i_pad: int, out_dtype: str) -> Tensor:
+    fn = moe_fused_fn("pqx_moe_swiglu_clamp", gate.device)
+    i_pad = _moe_swiglu_cols(gate, layout, down_suh, i_pad)
+    out = gate.new_empty((gate.shape[0], i_pad), dtype=_OUT_DTYPES.get(out_dtype, torch.half))
+    return moe_swiglu_clamp(fn, gate, up, layout=layout, limit=limit, slot_w=slot_w, sel=sel, down_suh=down_suh,
+                            i_pad=i_pad, out_dtype=out_dtype, out=out)
+
+
+def pqx_moe_weighted_reduce_bf16_fwd(expert_out: Tensor, sel: Tensor, rw: Optional[Tensor], slot_map: Optional[Tensor],
+                                     pre_weighted: bool, scale: Optional[Tensor], shared: Optional[Tensor],
+                                     hidden_size: int) -> Tensor:
+    fn = moe_fused_fn("pqx_moe_weighted_reduce_bf16", expert_out.device)
+    out = expert_out.new_empty((sel.shape[0], hidden_size or expert_out.shape[-1]), dtype=torch.bfloat16)
+    return moe_weighted_reduce_bf16(fn, expert_out, sel, rw, slot_map=slot_map, pre_weighted=pre_weighted,
+                                    scale=scale, shared=shared, hidden_size=hidden_size, out=out)
+
+
+def _moe_swiglu_cols(gate, layout, down_suh, i_pad):
+    inter = gate.shape[-1] if layout == "separate" else gate.shape[-1] // 2
+    return i_pad or (down_suh.shape[-1] if down_suh is not None else pad_128(max(inter, 1)))

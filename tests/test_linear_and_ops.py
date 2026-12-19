@@ -564,7 +564,9 @@ def test_op_registration(runtime):
     ops.register_custom_ops()
     assert set(runtime.custom) == {"pqx_gemm_fwd", "pqx_fp16_prefill", "pqx_int8_prefill",
                                    "pqx_ring_embedding", "pqx_reconstruct_fwd", "pqx_ext_rates_fwd",
-                                   "pqx_bf16_linear_fwd", "pqx_bf16_rescale_fwd", "pqx_bf16_unscale_fwd"}
+                                   "pqx_bf16_linear_fwd", "pqx_bf16_rescale_fwd", "pqx_bf16_unscale_fwd",
+                                   "pqx_moe_bf16_prep_fwd", "pqx_moe_swiglu_clamp_fwd",
+                                   "pqx_moe_weighted_reduce_bf16_fwd"}
     args = tuple(t.to("meta") for t in inputs(2))
     x = args[0].bfloat16()
 
@@ -594,6 +596,26 @@ def test_op_registration(runtime):
                 for bias in (None, meta(100, dtype=torch.bfloat16)):
                     y = fake(meta(2, 128, dtype=dtype), scale, 100, bias)
                     assert y.shape == (2, 100) and y.dtype == torch.bfloat16 and y.device.type == "meta"
+            continue
+        if name == "pqx_moe_bf16_prep_fwd":
+            ids = meta(2, 3, dtype=torch.long)
+            for hi, want in ((0, 128), (256, 256)):
+                x16, sel, rw = fake(meta(2, 100, dtype=torch.bfloat16), ids, meta(2, 3), meta(8, dtype=torch.long), 4, hi)
+                assert (x16.shape, x16.dtype, sel.shape, sel.dtype, rw.shape, rw.dtype) == (
+                    (2, want), torch.half, (2, 3), torch.long, (2, 3), torch.half)
+            continue
+        if name == "pqx_moe_swiglu_clamp_fwd":
+            for layout, up, i_pad, out_dtype, want in (("separate", meta(2, 100), 0, "", (128, torch.half)),
+                                                       ("concat", None, 256, "bfloat16", (256, torch.bfloat16)),
+                                                       ("interleave", None, 0, "float16", (128, torch.half))):
+                gate = meta(2, 100 if up is not None else 200)
+                y = fake(gate, up, layout, 10.0, None, None, None, i_pad, out_dtype)
+                assert y.shape == (2, want[0]) and y.dtype == want[1] and y.device.type == "meta"
+            continue
+        if name == "pqx_moe_weighted_reduce_bf16_fwd":
+            for hidden, want in ((0, 128), (100, 100)):
+                y = fake(meta(6, 128), meta(2, 3, dtype=torch.long), meta(2, 3), None, False, None, None, hidden)
+                assert y.shape == (2, want) and y.dtype == torch.bfloat16 and y.device.type == "meta"
             continue
         if name == "pqx_ring_embedding":
             ids = torch.empty((2, 3), dtype=torch.long, device="meta")
@@ -2822,3 +2844,161 @@ def test_compiled_fallback_rejects_invalid_epilogue_mode(runtime, rates_ext, vll
     assert not rates_ext.calls and not rates_ext.epilogue and not rates_ext.fused and not recon_calls
     assert all(not plan.calls for plan in rates_ext.plans)
     torch._dynamo.reset()
+
+
+def _moe_runtime(monkeypatch, kernels):
+    ext = SimpleNamespace(**kernels)
+    monkeypatch.setattr(ops, "get_ext", lambda: ext)
+    return ext
+
+
+def test_moe_fused_mode_is_validated_at_each_call(monkeypatch, runtime):
+    _moe_runtime(monkeypatch, {})
+    ops.register_custom_ops()
+    for mode in ops.MOE_FUSED_MODES:
+        monkeypatch.setenv("VLLM_PQX_MOE_FUSED", mode)
+        assert ops.moe_fused_mode() == mode
+    monkeypatch.setenv("VLLM_PQX_MOE_FUSED", "on")
+    empty = torch.empty((0, 128), dtype=torch.bfloat16)
+    ids = torch.empty((0, 2), dtype=torch.long)
+    calls = (lambda: ops.moe_fused_mode(),
+             lambda: runtime.custom["pqx_moe_bf16_prep_fwd"][0](empty, ids, ids.float(), torch.arange(4), 4, 0),
+             lambda: runtime.custom["pqx_moe_swiglu_clamp_fwd"][0](empty.float(), empty.float(), "separate", 0.0,
+                                                                   None, None, None, 0, ""),
+             lambda: runtime.custom["pqx_moe_weighted_reduce_bf16_fwd"][0](empty.float(), ids, None, None, True,
+                                                                           None, None, 0))
+    for call in calls:
+        with pytest.raises(ValueError, match="Invalid VLLM_PQX_MOE_FUSED=on"):
+            call()
+    monkeypatch.setenv("VLLM_PQX_MOE_FUSED", "force")
+    with pytest.raises(RuntimeError, match="force but pqx_ext cannot serve pqx_moe_bf16_prep"):
+        calls[1]()
+    monkeypatch.setattr(ops, "get_ext", lambda: (_ for _ in ()).throw(ImportError("no pqx_ext")))
+    monkeypatch.setenv("VLLM_PQX_MOE_FUSED", "auto")
+    assert ops.moe_fused_fn("pqx_moe_bf16_prep", torch.device("cpu")) is None
+
+
+def test_moe_fused_supported_needs_32_lane_rocm_waves(monkeypatch):
+    cuda = torch.device("cuda", 0)
+    for hip, lanes, want in ((False, 64, True), (True, 32, True), (True, 64, False)):
+        monkeypatch.setattr(ops, "ext_is_hip", lambda ext, hip=hip: hip)
+        monkeypatch.setattr(torch.cuda, "get_device_properties",
+                            lambda device, lanes=lanes: SimpleNamespace(warp_size=lanes))
+        assert ops.moe_fused_supported(object(), cuda) is want
+    assert ops.moe_fused_supported(object(), torch.device("cpu"))
+    kernels = ops.fused_moe_kernels(SimpleNamespace(pqx_moe_bf16_prep=len, pqx_moe_swiglu_clamp=3))
+    assert kernels == {"pqx_moe_bf16_prep": len, "pqx_moe_swiglu_clamp": None, "pqx_moe_weighted_reduce_bf16": None}
+
+
+def test_moe_bf16_prep_fallback_clamps_pads_and_maps():
+    x = torch.tensor([[1.5, 7e4, -1e38, float("nan")], [0.25, -0.5, 2.0, 65504.0]], dtype=torch.bfloat16)
+    ids = torch.tensor([[0, 3, -1], [5, 2, 1]], dtype=torch.int32)
+    w = torch.tensor([[0.5, 0.25, 1.0], [0.0, 1.0 / 3, 2.0]])
+    g2l = torch.tensor([1, -1, 0, 2, 7])
+    x16, sel, rw = ops.moe_bf16_prep(None, x, ids, w, g2l, 3)
+    assert x16.shape == (2, 128) and x16.dtype == torch.half and not x16[:, 4:].any()
+    want = x.float().clamp(-65504.0, 65504.0).half()
+    assert torch.equal(x16[:, :4].view(torch.int16), want.view(torch.int16))
+    assert sel.tolist() == [[1, 2, -1], [-1, 0, -1]] and torch.equal(rw, w.half())
+    buf = torch.empty(64, dtype=torch.int64)
+    with pytest.raises(ValueError, match="out_sel overlaps out_x16"):
+        ops.moe_bf16_prep(None, x, ids, w, g2l, 3, out_x16=buf.view(torch.half).view(2, 128), out_sel=buf[:6].view(2, 3))
+    with pytest.raises(ValueError, match="hi=100"):
+        ops.moe_bf16_prep(None, x, ids, w, g2l, 3, 100)
+    with pytest.raises(ValueError, match="local_e=6"):
+        ops.moe_bf16_prep(None, x, ids, w, g2l, 6)
+
+
+def test_moe_swiglu_clamp_fallback_is_pre_silu_and_keeps_nan():
+    g = torch.tensor([[20.0, float("nan"), 0.5], [3.0, -2.0, 30.0]])
+    u = torch.tensor([[9.875, 1.0, float("nan")], [-12.0, 0.5, 1.0]])
+    for limit in (10.0, 1.0):
+        gc, uc = torch.where(g > limit, limit, g), u.clamp(-limit, limit)
+        pre = (gc / (1 + torch.exp(-gc)) * uc).bfloat16()
+        post = (torch.minimum(g / (1 + torch.exp(-g)), torch.tensor(limit)) * uc).bfloat16()
+        assert not torch.equal(pre[0, :1], post[0, :1])
+        for layout, gate, up in (("separate", g, u), ("concat", torch.cat((g, u), 1), None),
+                                 ("interleave", torch.stack((g, u), 2).flatten(1), None)):
+            y = ops.moe_swiglu_clamp(None, gate, up, layout=layout, limit=limit, out_dtype="bfloat16")
+            assert y.shape == (2, 128) and y.dtype == torch.bfloat16 and not y[:, 3:].any()
+            assert torch.equal(y[:, :3].view(torch.int16), pre.view(torch.int16))
+    assert ops.moe_swiglu_clamp(None, g, u, limit=10.0, out_dtype="bfloat16")[0, 0].item() == 98.5
+    w = torch.tensor([2.0, 0.5], dtype=torch.bfloat16)
+    y = ops.moe_swiglu_clamp(None, g, u, slot_w=w, i_pad=256)
+    assert y.shape == (2, 256) and y.dtype == torch.half
+    want = (w.float()[:, None] * (g / (1 + torch.exp(-g)) * u)).half()
+    assert torch.equal(y[:, :3].view(torch.int16), want.view(torch.int16))
+    for limit in (-1.0, math.inf, math.nan, 1e-50, 1e39, True):
+        with pytest.raises(ValueError, match="limit="):
+            ops.moe_swiglu_clamp(None, g, u, limit=limit)
+    with pytest.raises(ValueError, match="refuses up"):
+        ops.moe_swiglu_clamp(None, g, u, layout="concat")
+    with pytest.raises(ValueError, match="sel and down_suh go together"):
+        ops.moe_swiglu_clamp(None, g, u, sel=torch.zeros(2, dtype=torch.long))
+    out = torch.empty((2, 128))
+    with pytest.raises(ValueError, match="out overlaps gate"):
+        ops.moe_swiglu_clamp(None, out.view(torch.half)[:, :3], u.half(), out=out.view(torch.half)[:, :128])
+
+
+def test_moe_weighted_reduce_bf16_fallback_matches_slot_order_sum():
+    torch.manual_seed(0)
+    m, topk, h = 3, 4, 100
+    eo = torch.randn(m * topk + 2, 128)
+    sel = torch.tensor([[0, 1, -1, 2], [3, 0, 1, 1], [-1, -1, 0, 2]])
+    rw = torch.tensor([[0.5, 0.25, 9.0, 0.0], [1.0, 0.5, 0.25, 0.125], [1.0, 1.0, 2.0, 0.5]], dtype=torch.half)
+    slot_map = torch.arange(m * topk).view(m, topk).flip(1).contiguous()
+    slot_map[2, 3] = 99
+    scale = torch.tensor([[2.0, 0.5], [1.0, 4.0], [1.0, 1.0]])
+    shared = torch.randn(m, h).bfloat16()
+    y = ops.moe_weighted_reduce_bf16(None, eo, sel, rw, slot_map=slot_map, scale=scale, shared=shared,
+                                     hidden_size=h)
+    want = torch.zeros(m, h)
+    for i in range(m):
+        for k in range(topk):
+            if sel[i, k] >= 0 and rw[i, k] != 0:
+                row = int(slot_map[i, k])
+                want[i] += rw[i, k].float() * (eo[row, :h] if row < len(eo) else math.nan)
+    want = (want * scale[:, :1]) * scale[:, 1:] + shared.float()
+    assert y.dtype == torch.bfloat16 and y.shape == (m, h)
+    assert torch.equal(y[:2].view(torch.int16), want[:2].bfloat16().view(torch.int16)) and y[2].isnan().all()
+    pre = ops.moe_weighted_reduce_bf16(None, eo, sel, pre_weighted=True, hidden_size=h)
+    want = torch.zeros(m, h)
+    for i in range(m):
+        for k in range(topk):
+            if sel[i, k] >= 0:
+                want[i] += eo[i * topk + k, :h]
+    assert torch.equal(pre.view(torch.int16), want.bfloat16().view(torch.int16))
+    with pytest.raises(ValueError, match="pre_weighted refuses rw"):
+        ops.moe_weighted_reduce_bf16(None, eo, sel, rw, pre_weighted=True)
+    with pytest.raises(ValueError, match="rw is required"):
+        ops.moe_weighted_reduce_bf16(None, eo, sel)
+    out = eo[:m, :h].clone().bfloat16()
+    with pytest.raises(ValueError, match="out overlaps shared"):
+        ops.moe_weighted_reduce_bf16(None, eo, sel, rw, shared=out, out=out)
+
+
+def test_moe_fused_ops_pass_outputs_to_native_kernels(monkeypatch, runtime):
+    seen = {}
+
+    def record(name):
+        def fn(*args):
+            seen[name] = args
+        return fn
+
+    _moe_runtime(monkeypatch, {n: record(n) for n in ops.MOE_FUSED_KERNELS})
+    ops.register_custom_ops()
+    x = torch.randn(2, 100).bfloat16()
+    ids = torch.tensor([[0, 1], [1, 0]])
+    x16, sel, rw = runtime.custom["pqx_moe_bf16_prep_fwd"][0](x, ids, ids.float(), torch.arange(2), 2, 0)
+    args = seen["pqx_moe_bf16_prep"]
+    assert args[5] == 128 and args[6] is x16 and args[7] is sel and args[8] is rw and x16.data_ptr() % 16 == 0
+    y = runtime.custom["pqx_moe_swiglu_clamp_fwd"][0](x.float(), x.float(), "separate", 10.0, None, None, None, 0,
+                                                      "bfloat16")
+    assert seen["pqx_moe_swiglu_clamp"][-1] is y and y.shape == (2, 128) and y.dtype == torch.bfloat16
+    z = runtime.custom["pqx_moe_weighted_reduce_bf16_fwd"][0](torch.randn(4, 128), ids, None, None, True, None,
+                                                              None, 100)
+    assert seen["pqx_moe_weighted_reduce_bf16"][-1] is z and z.shape == (2, 100)
+    seen.clear()
+    monkeypatch.setenv("VLLM_PQX_MOE_FUSED", "off")
+    x16, sel, _ = runtime.custom["pqx_moe_bf16_prep_fwd"][0](x, ids, ids.float(), torch.arange(2), 2, 0)
+    assert not seen and sel.tolist() == ids.tolist()

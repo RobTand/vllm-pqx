@@ -73,6 +73,7 @@ See [third-party notices](THIRD_PARTY_NOTICES.md).
 |---|---|
 | `PQX_BF16_INPUT_RESCALE` | Scale dense BF16 input by row (`auto`). Use `clamp` or `off` for diagnostics. |
 | `VLLM_PQX_EPILOGUE` | Stacked BF16 decode epilogue (`pqx_stacked_gemv_bf16` in `pqx_ext`) for 1 to 8 rows of 1 to 4 dense `mul1` leaves with both rotation sides, 1.5 to 6 bits and input width at most 16384. `auto` (default) selects it by layer geometry on CUDA and on ROCm, `force` uses it wherever it can serve, and `off` disables it. Other values stop the load. |
+| `VLLM_PQX_MOE_FUSED` | Fused MoE kernels of `pqx_ext` (`pqx_moe_bf16_prep`, `pqx_moe_swiglu_clamp`, `pqx_moe_weighted_reduce_bf16`; on ROCm, 32-lane waves only). `pqx_moe_swiglu_clamp` clamps before SiLU: `silu(min(g, limit)) * clamp(u, -limit, limit)`. `auto` (default) uses each kernel that `pqx_ext` exports and otherwise the PyTorch form of the same operations, `force` stops when a kernel is missing, and `off` uses the PyTorch form. Other values stop the call. |
 | `PQX_INT8_PREFILL` | Enable available INT8 prefill with a nonzero integer (default enabled). |
 | `PQX_INT8_PREFILL_MAX_K` | Maximum bits per weight for INT8 prefill, including explicit hints (default `5.0`). |
 | `PQX_INT8_GEMV` | Set the legacy kernel option at import if unset (default `0`). |
