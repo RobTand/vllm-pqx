@@ -14,7 +14,7 @@ from vllm_pqx import ops
 @pytest.fixture(autouse=True)
 def isolate_runtime_settings(monkeypatch):
     for key in tuple(os.environ):
-        if key.startswith(("PQX_", "EXL3_")) and key != "PQX_TEST_TRACKED_FILES":
+        if key.startswith(("PQX_", "EXL3_", "VLLM_PQX_EPILOGUE")) and key != "PQX_TEST_TRACKED_FILES":
             monkeypatch.delenv(key)
 
 

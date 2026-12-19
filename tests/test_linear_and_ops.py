@@ -2149,3 +2149,438 @@ def test_bf16_unscale_fullgraph_compile_rejects_bad_out(backend, bad):
         fn_warm(c, (first, second), out)
     assert torch.equal(c, c_before) and torch.equal(scale_buf, scale_before) and not buf.any()
     torch._dynamo.reset()
+
+
+EPILOGUE_NAMES = ("pqx_bf16_rescale_had128", "pqx_stacked_gemv_bf16", "pqx_stacked_gemv_bf16_workspace_bytes")
+
+
+def epilogue_ext(ext, multi=True):
+    """Add the fake kernels of fused_bf16_ext and fake stacked epilogue kernels with the native ABI to ext. The
+    stacked kernels make the native checks, refuse to allocate in capture and log each call in ext.epilogue. The
+    rescale writes the FP16 input times each suh to a_had. Leaf i of the stacked kernel computes what the per-leaf
+    kernel of its rate computes from that: exl3_gemm fills its columns with its bits per weight, and an extended
+    rate (k2 = 9 or 11) applies the ExtRatesPlan transform of rates_ext. The workspace needs no split-K buffer
+    unless a test replaces it before load."""
+    fused_bf16_ext(ext, multi=multi)
+    ext.epilogue = []
+
+    def pqx_bf16_rescale_had128(x_bf16, suhs, out_a_had, out_sa_part, suh_abs=None, suh_max=None, mode="auto",
+                                out_scale=None):
+        m, k = x_bf16.shape
+        count, auto = len(suhs), mode == "auto"
+        assert 1 <= m <= 8 and 0 < k <= 16384 and k % 128 == 0 and 1 <= count <= 4 and mode in ops.RESCALE_MODES
+        assert (suh_abs is not None and suh_max is not None) == auto and (auto or out_scale is None)
+        read = [span(x_bf16, "x_bf16", torch.bfloat16, (m, k), 2)]
+        read += [span(u, f"suhs[{j}]", torch.half, (k,), 8) for j, u in enumerate(suhs)]
+        written = [span(out_a_had, "out_a_had", torch.float32, (count, m, k), 16),
+                   span(out_sa_part, "out_sa_part", torch.float32, (count, m, k // 128), 4)]
+        scale = None
+        if auto:
+            read += [span(suh_abs, "suh_abs", torch.float32, (k,), 4),
+                     span(suh_max, "suh_max", torch.float32, (1,) * suh_max.dim(), 4)]
+            if out_scale is None and ops._capturing(x_bf16):
+                raise RuntimeError("mode auto needs a preallocated out_scale under graph capture")
+            scale = torch.empty((m, 2)) if out_scale is None else out_scale
+            written.append(span(scale, "out_scale", torch.float32, (m, 2), 4))
+        disjoint(written, read)
+        ext.epilogue.append(("rescale", mode, m, count, out_scale is not None))
+        x16, factors = ops.bf16_safe_rescale(x_bf16, suh_abs, suh_max, mode)
+        out_a_had.copy_(torch.stack([x16.float() * u.float() for u in suhs]))
+        out_sa_part.copy_(out_a_had.unflatten(-1, (-1, 128)).sum(-1))
+        if scale is not None:
+            scale.copy_(torch.cat(factors, 1))
+        return scale
+
+    def pqx_stacked_gemv_bf16(a_had, sa_part, trellises, svhs, widths, col_offsets, a_had_idx, out_bf16, scale=None,
+                              biases=None, splitk_buf=None, ksplit=0):
+        count = len(trellises)
+        assert 1 <= count <= 4 and all(len(t) == count for t in (svhs, widths, col_offsets, a_had_idx))
+        assert biases is None or len(biases) == count
+        read = [span(a_had, "a_had", torch.float32, (-1, -1, -1), 16)]
+        suh_count, m, k = a_had.shape
+        read.append(span(sa_part, "sa_part", torch.float32, (suh_count, m, k // 128), 4))
+        written = [span(out_bf16, "out_bf16", torch.bfloat16, (m, sum(widths)), 2)]
+        if scale is not None:
+            read.append(span(scale, "scale", torch.float32, (m, 2), 4))
+        assert list(col_offsets) == list(itertools.accumulate(widths, initial=0))[:-1]
+        n_pads, k2s = [v.numel() for v in svhs], [b.shape[2] // 8 for b in trellises]
+        for i, (b, v, n, j) in enumerate(zip(trellises, svhs, widths, a_had_idx)):
+            read += [span(b, f"trellises[{i}]", torch.int16, (k // 16, v.numel() // 16, -1), 16),
+                     span(v, f"svhs[{i}]", torch.half, (-1,), 8)]
+            assert b.shape[2] % 8 == 0 and 3 <= b.shape[2] // 8 <= 12 and 0 < n <= v.numel() and 0 <= j < suh_count
+            if biases is not None:
+                read.append(span(biases[i], f"biases[{i}]", torch.bfloat16, (n,), 2))
+        need = ext.pqx_stacked_gemv_bf16_workspace_bytes(m, k, n_pads, k2s, 0, ksplit)
+        if need and splitk_buf is None and ops._capturing(a_had):
+            raise RuntimeError("needs splitk_buf under graph capture")
+        if need and splitk_buf is not None:
+            written.append(span(splitk_buf, "splitk_buf", torch.float32, (-1,) * splitk_buf.dim(), 16))
+            assert splitk_buf.numel() * 4 >= need
+        disjoint(written, read)
+        ext.epilogue.append(("stacked", m, tuple(widths), tuple(col_offsets), tuple(a_had_idx), tuple(n_pads),
+                             tuple(k2s), scale is not None, biases is not None, splitk_buf is not None, ksplit))
+        for i, (b, v, n, c, j, k2) in enumerate(zip(trellises, svhs, widths, col_offsets, a_had_idx, k2s)):
+            if k2 in (9, 11):
+                inner = torch.diag(ext.diag).roll(1, dims=1).float()
+                y = (a_had[j].flip(1) @ inner).flip(1).repeat(1, v.numel() // 128) * v
+            else:
+                y = torch.full((m, v.numel()), b.shape[2] / 16)
+            view = out_bf16[:, c:c + n]
+            ops.bf16_unscale(y[:, :n], None if scale is None else (scale[:, :1], scale[:, 1:]), out=view)
+            if biases is not None:
+                view.copy_((view.float() + biases[i].float()).bfloat16())
+
+    ext.pqx_bf16_rescale_had128, ext.pqx_stacked_gemv_bf16 = pqx_bf16_rescale_had128, pqx_stacked_gemv_bf16
+    ext.pqx_stacked_gemv_bf16_workspace_bytes = lambda m, k, n_pads, k2s, device=0, ksplit=0, num_sms=0: 0
+    return ext
+
+
+def bf16_op(method, x, mode="auto", bias=None):
+    """Call the registered BF16 projection op directly with the bound leaves of method."""
+    return ops.pqx_bf16_linear_fwd(x, *method._bf16_leaves, method._suh_abs, method._suh_max, method._suh_norm, mode,
+                                   bias, method._plan_ids)
+
+
+def test_epilogue_fits_and_auto():
+    fits, auto = ops.epilogue_fits, ops.epilogue_auto
+    # Every k2 of 1.5 to 6 bits, and none of 1, 6.5, 7 or 8 bits.
+    assert [k2 for k2 in range(1, 17) if fits(128, (128,), (k2,), (100,))] == list(range(3, 13))
+    # K is positive, a multiple of 128 and at most 16384. 1 to 4 leaves, each with 1 <= width <= n_pad.
+    assert [k for k in (0, 64, 128, 16384, 16512) if fits(k, (128,), (6,), (128,))] == [128, 16384]
+    assert fits(128, (128,) * 4, (6,) * 4, (128,) * 4) and not fits(128, (128,) * 5, (6,) * 5, (128,) * 5)
+    assert not any(fits(128, (n_pad,), (6,), (n,)) for n_pad, n in ((128, 0), (128, 129), (100, 100), (0, 0)))
+    # int32 bounds: the trellis words of one leaf, and 8 rows of every output column.
+    assert fits(16384, (699008,), (12,), (1,)) and not fits(16384, (699136,), (12,), (1,))
+    assert fits(128, (2**28 - 128,), (3,), (2**28 - 128,)) and not fits(128, (2**28,), (3,), (2**28,))
+    half, whole = 5, 6  # the k2 of 2.5 and 3 bits; 4.5 and 5.5 bits (9 and 11) are half-bit too
+    cuda_on = [(4096, (half, whole, whole), 4096), (4096, (9, 11, whole), 4096), (4096, (half,) * 4, 4096),
+               (2048, (whole,) * 4, 1024)]
+    cuda_off = [(4096, (half,), 4096), (4096, (half,), 262144), (2048, (half, half), 1024),
+                (2048, (whole,) * 3, 1024), (4224, (half,) * 3, 4096), (4096, (half,) * 3, 4224),
+                (2176, (whole,) * 4, 1024), (2048, (whole,) * 4, 1152)]
+    rocm_on = [(2048, (whole,) * 3, 8192), (2048, (half,) * 4, 131072), (4096, (half,), 65536),
+               (4096, (whole, 11), 65536)]
+    rocm_off = [(4096, (whole,), 262144), (4096, (half,), 65408), (2048, (half, half), 4096),
+                (2176, (whole,) * 3, 4096), (4096, (half,) * 4, 65408)]
+    for hip, on, off in ((False, cuda_on, cuda_off), (True, rocm_on, rocm_off)):
+        assert all(auto(hip, k, k2s, cols) for k, k2s, cols in on)
+        assert not any(auto(hip, k, k2s, cols) for k, k2s, cols in off)
+
+
+def test_epilogue_mode(runtime, ext, monkeypatch):
+    assert ops.epilogue_mode() == "auto"
+    for mode, want in (("off", [False, False]), ("auto", [False, True]), ("force", [True, True])):
+        monkeypatch.setenv("VLLM_PQX_EPILOGUE", mode)
+        assert ops.epilogue_mode() == mode and [ops.epilogue_enabled(auto) for auto in (False, True)] == want
+    epilogue_ext(ext)
+    layer, method = bf16_layer(runtime, monkeypatch, 3)
+    method._is_cuda = True
+    for bad in ("", "on", "AUTO", "1"):
+        monkeypatch.setenv("VLLM_PQX_EPILOGUE", bad)
+        # Refused at each call, by the eager path and the registered op, and at load.
+        for run in (ops.epilogue_mode, lambda: method.apply(layer, bf16_input(2)),
+                    lambda: bf16_op(method, bf16_input(2)), lambda: bf16_layer(runtime, monkeypatch, 1)):
+            with pytest.raises(ValueError, match="VLLM_PQX_EPILOGUE"):
+                run()
+    assert not ext.epilogue
+
+
+def test_epilogue_plan_rocm_waves(monkeypatch):
+    b, v = torch.zeros(8, 8, 48, dtype=torch.int16), torch.ones(128, dtype=torch.half)
+    cpu, gpu = torch.device("cpu"), torch.device("cuda", 0)
+    rocm_ext, cuda_ext = (SimpleNamespace(info=lambda hip=hip: {"C": {"is_hip": hip}}) for hip in (1, 0))
+    seen, warp = [], [64]
+
+    def props(device):
+        seen.append(device)
+        return SimpleNamespace(warp_size=warp[0])
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", props)
+    want = ((128,), (6,), False)
+    assert ops.epilogue_plan(rocm_ext, gpu, 128, [b], [v], [100]) is None
+    warp[0] = 32
+    assert ops.epilogue_plan(rocm_ext, gpu, 128, [b], [v], [100]) == want and seen == [gpu, gpu]
+    # A CUDA build, and a ROCm build with a CPU device, never read the wave size.
+    warp[0] = 64
+    assert ops.epilogue_plan(cuda_ext, gpu, 128, [b], [v], [100]) == want
+    assert ops.epilogue_plan(rocm_ext, cpu, 128, [b], [v], [100]) == want and seen == [gpu, gpu]
+    for flagged in (SimpleNamespace(info=lambda: {"is_hip": 1}),
+                    SimpleNamespace(_C=SimpleNamespace(info=lambda: {"is_hip": True}))):
+        assert ops.ext_is_hip(flagged)
+    assert not ops.ext_is_hip(SimpleNamespace()) and not ops.ext_is_hip(cuda_ext)
+    # Each trellis is (k / 16, n_pad / 16, 8 * k2), with one svh for each trellis.
+    for planes in (([b[:4]], [v]), ([b[..., :44]], [v]), ([b], [v[:64]]), ([b, b], [v])):
+        assert ops.epilogue_plan(cuda_ext, cpu, 128, *planes, [100] * len(planes[0])) is None
+    # ROCm "auto" takes 3 leaves with K <= 2048.
+    assert ops.epilogue_plan(rocm_ext, cpu, 128, [b] * 3, [v] * 3, [128] * 3) == ((128,) * 3, (6,) * 3, True)
+
+
+def test_epilogue_suh_dedup():
+    a = torch.tensor([1.0, -0.0, 2.0], dtype=torch.half)
+    b = a.clone()
+    b[0] = 3
+    zero = a.clone()
+    zero[1] = 0.0
+    nan = torch.tensor([0x7E00, 0x7E01], dtype=torch.int16).view(torch.half)
+    for suhs, count, index in (([a, a.clone(), a.clone()], 1, [0, 0, 0]), ([a, b, a.clone()], 2, [0, 1, 0]),
+                               ([a, zero, zero.clone()], 2, [0, 1, 1]),
+                               ([nan[:1].clone(), nan[:1].clone(), nan[1:].clone()], 2, [0, 0, 1])):
+        canonical = ops.canonical_suhs(suhs)
+        unique, got = ops.dedup_suhs(canonical)
+        assert len(unique) == count and got == index
+        # Each canonical tensor is the first one of the same bits: +0.0 and -0.0, and two NaN payloads, differ.
+        assert all(c is suhs[next(i for i, u in enumerate(suhs) if u.view(torch.int16).equal(t.view(torch.int16)))]
+                   for c, t in zip(canonical, suhs))
+        assert all(unique[i] is c for i, c in zip(got, canonical))
+    # At run time only the address, shape and strides count: two views of the same bytes share one Hadamard.
+    base = torch.ones(256, dtype=torch.half)
+    unique, index = ops.dedup_suhs([base[:128], base[:128], base[128:]])
+    assert len(unique) == 2 and index == [0, 0, 1]
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 4])
+@pytest.mark.parametrize("mode", ["auto", "clamp", "off"])
+def test_epilogue_eager(runtime, ext, monkeypatch, mode, count):
+    epilogue_ext(ext)
+    monkeypatch.setenv("VLLM_PQX_EPILOGUE", "force")
+    layer, method = bf16_layer(runtime, monkeypatch, count, mode)
+    widths, n_pads, k2s = (100, 128, 128, 256)[:count], (128, 128, 128, 256)[:count], (6, 5, 8, 7)[:count]
+    cols = tuple(itertools.accumulate(widths[:-1], initial=0))
+    fns, suhs, index, *rest = method._epilogue
+    assert fns == tuple(getattr(ext, name) for name in EPILOGUE_NAMES) and tuple(rest) == (cols, n_pads, k2s)
+    # load() gives every leaf equal suh values in its own tensor, so the input Hadamard runs once for all leaves.
+    assert len(suhs) == 1 and index == (0,) * count and all(u is suhs[0] for u in method._bf16_leaves[1])
+    assert all(torch.equal(suhs[0].view(torch.int16), p.u.view(torch.int16)) for p in method.plan)
+    assert method._multi_gemv_fn is ext.pqx_multi_gemv_bf16 and method._plan_ids is None
+    bias = bf16_bias(sum(widths))
+    cases = {m: bf16_input(m, m) for m in (1, 8, 9)}
+    want = {(m, b is None): method.apply(layer, x, b) for m, x in cases.items() for b in (None, bias)}
+    method._is_cuda = True
+    for m, x in cases.items():
+        for b in (None, bias):
+            ext.epilogue.clear()
+            ext.fused.clear()
+            assert torch.equal(method.apply(layer, x, b), want[m, b is None])
+            if m > ops.EPILOGUE_MAX_ROWS:
+                assert not ext.epilogue and [call[0] for call in ext.fused] == ["multi"]
+                continue
+            # Two launches, with a scale only for "auto", and the bias of each leaf.
+            calls = [("rescale", mode, m, 1, mode == "auto"),
+                     ("stacked", m, widths, cols, (0,) * count, n_pads, k2s, mode == "auto", b is not None, False, 0)]
+            assert ext.epilogue == calls and not ext.fused
+            ext.epilogue.clear()
+            assert torch.equal(bf16_op(method, x, mode, b), want[m, b is None]) and ext.epilogue == calls
+
+
+@pytest.mark.parametrize("hip", [0, 1])
+@pytest.mark.parametrize("count", [2, 3])
+def test_epilogue_auto_layers(runtime, ext, monkeypatch, hip, count):
+    epilogue_ext(ext)
+    ext.info = lambda: {"C": {"is_hip": hip}}
+    layer, method = bf16_layer(runtime, monkeypatch, count)
+    # K = 128: 3 leaves with a 2.5-bit leaf take the epilogue on CUDA, and 3 leaves on ROCm.
+    assert method._epilogue is not None and method._epilogue_auto == (count == 3)
+    x = bf16_input(2)
+    want = method.apply(layer, x)
+    method._is_cuda = True
+    for epilogue, used in (("auto", count == 3), ("force", True), ("off", False)):
+        monkeypatch.setenv("VLLM_PQX_EPILOGUE", epilogue)
+        for run in (lambda: method.apply(layer, x), lambda: bf16_op(method, x)):
+            ext.epilogue.clear()
+            ext.fused.clear()
+            assert torch.equal(run(), want)
+            assert len(ext.epilogue) == 2 * used and [call[0] for call in ext.fused] == ([] if used else ["multi"])
+
+
+@pytest.mark.parametrize("case", ["one_bit", "eight_bit", "five", "missing", "rows"])
+def test_epilogue_fallback(runtime, ext, monkeypatch, case):
+    epilogue_ext(ext)
+    monkeypatch.setenv("VLLM_PQX_EPILOGUE", "force")
+    if case == "missing":
+        del ext.pqx_stacked_gemv_bf16_workspace_bytes
+    if case.endswith("_bit"):
+        specs = [leaf(3), leaf(1 if case == "one_bit" else 8)]
+        layer = runtime.linear.MergedColumnParallelLinear()
+        method = create(runtime, layer, specs, dtype=torch.bfloat16)
+        for i, s in enumerate(specs):
+            load(layer, s, i)
+        method.process_weights_after_loading(layer)
+    else:
+        layer, method = bf16_layer(runtime, monkeypatch, 5 if case == "five" else 3)
+    # Only the 9 rows of a layer that the epilogue serves leave it.
+    assert (method._epilogue is None) == (case != "rows")
+    x = bf16_input(9 if case == "rows" else 2)
+    want = method.apply(layer, x)
+    method._is_cuda = True
+    ext.fused.clear()
+    assert torch.equal(method.apply(layer, x), want) and not ext.epilogue
+    # pqx_multi_gemv_bf16, or for 5 leaves one rescale and the unscale of each leaf.
+    assert [call[0] for call in ext.fused] == (["rescale"] + ["unscale"] * 5 if case == "five" else ["multi"])
+    if method._bf16_linear:
+        ext.fused.clear()
+        assert torch.equal(bf16_op(method, x), want) and not ext.epilogue
+        assert [call[0] for call in ext.fused] == ["multi"]
+
+
+def test_epilogue_scratch_and_capture(monkeypatch):
+    for name in ("_GEMM_SCRATCH", "_BF16_SCRATCH", "_EPILOGUE_WORKSPACE"):
+        monkeypatch.setattr(ops, name, {})
+    monkeypatch.setattr(ops, "_GEMM_SCRATCH_RETIRED", [])
+    calls, sizes = [], {1: 0, 2: 1024, 3: 2048, 4: 4096, 5: 512, 6: 512, 7: 1024, 8: 2048}
+
+    def workspace(m, k, n_pads, k2s, device, ksplit):
+        # Not monotonic in m: the rows of one block step at m = 5, which lowers the split.
+        calls.append((m, k, n_pads, k2s, device, ksplit))
+        return sizes[m]
+
+    cpu, x = torch.device("cpu"), torch.zeros(8, 256, dtype=torch.bfloat16)
+    planes = (2, workspace, (128, 256), (6, 5))
+    live = ops.epilogue_scratch(x[:2], *planes, "auto")
+    # One query of each row count, with the padded widths, the k2 and automatic split-K.
+    assert calls == [(m, 256, [128, 256], [6, 5], 0, 0) for m in range(1, 9)]
+    assert [t.shape for t in live] == [(2, 2, 256), (2, 2, 2), (2, 2), (256,)]
+    assert all(t.dtype == torch.float32 and t.is_contiguous() and t.storage_offset() == 0 for t in live)
+    assert len({t.untyped_storage().data_ptr() for t in live}) == 4
+    # Each buffer holds 8 rows, and splitk_buf the largest workspace of any 1 to 8 rows (at m = 4).
+    pool = ops._BF16_SCRATCH
+    assert {key[0]: buf.numel() for key, buf in pool.items()} == {
+        "a_had": 2 * 8 * 256, "sa_part": 2 * 8 * 2, "splitk": 4096 // 4, "scale": ops.MAX_DECODE_ROWS * 2}
+    assert ops.epilogue_scratch(x[:1], *planes, "clamp")[2:] == (None, None)
+    # In capture, every row count reuses the same buffers at offset 0, and nothing allocates.
+    ids = {key: id(buf) for key, buf in pool.items()}
+    monkeypatch.setattr(ops, "_capturing", lambda x: True)
+    monkeypatch.setattr(torch, "empty", lambda *args, **kwargs: pytest.fail("allocated in capture"))
+    names = ("a_had", "sa_part", "scale", "splitk")
+    for m in range(1, 9):
+        got = ops.epilogue_scratch(x[:m], *planes, "auto")
+        assert (got[3] is None) == (m == 1)
+        assert [t.data_ptr() for t in got if t is not None] == [pool[n, cpu, 0].data_ptr() for n in names][:3 + (m > 1)]
+    assert {key: id(buf) for key, buf in pool.items()} == ids and len(calls) == 8
+    # 8 rows of a wider input, or of more suh tensors, need more a_had and sa_part than exist: refuse, and
+    # allocate nothing.
+    for args in ((torch.zeros(8, 384, dtype=torch.bfloat16), *planes), (x, 3, *planes[1:])):
+        with pytest.raises(RuntimeError, match="not preallocated before graph capture"):
+            ops.epilogue_scratch(*args, "auto")
+
+    def bigger(m, k, n_pads, k2s, device, ksplit):
+        return 8192
+
+    # A larger workspace, or no scale buffer, gives None: the kernel then refuses rather than allocates.
+    assert ops.epilogue_scratch(x[:2], 2, bigger, (128, 256), (6, 5), "auto")[3] is None
+    del pool["scale", cpu, 0]
+    seen = []
+    fns = (lambda *args: seen.append(args[7]), lambda *args: seen.append((args[8], args[10])), bigger)
+    out = ops.epilogue_gemv_bf16(fns, x[:2], ["b0", "b1"], ["u0", "u1"], [0, 1], ["v0", "v1"], [100, 256], [0, 100],
+                                 (128, 256), (6, 5), "suh_abs", "suh_max", "auto", None)
+    assert out.shape == (2, 356) and out.dtype == torch.bfloat16 and seen == [None, (None, None)]
+    assert {key: id(buf) for key, buf in pool.items()} == {key: ids[key] for key in pool}
+    assert not ops._GEMM_SCRATCH_RETIRED
+
+
+def test_epilogue_warmup(runtime, ext, monkeypatch):
+    for name in ("_GEMM_SCRATCH", "_BF16_SCRATCH", "_EPILOGUE_WORKSPACE"):
+        monkeypatch.setattr(ops, name, {})
+    monkeypatch.setattr(ops, "_GEMM_SCRATCH_RETIRED", [])
+    epilogue_ext(ext)
+    calls, sizes = [], {1: 0, 2: 1024, 3: 2048, 4: 4096, 5: 512, 6: 512, 7: 1024, 8: 2048}
+    ext.pqx_stacked_gemv_bf16_workspace_bytes = (
+        lambda m, k, n_pads, k2s, device=0, ksplit=0, num_sms=0: calls.append(m) or sizes[m])
+    monkeypatch.setenv("VLLM_PQX_EPILOGUE", "force")
+    layer, method = bf16_layer(runtime, monkeypatch, 3)
+    keys = set()
+    method.warmup(layer, (1, 2, 2, 0, 8, 9, 16, 144, 145), keys)
+    method.warmup(layer, (2, 1), keys)
+    # The epilogue warms each size it serves once, and pqx_multi_gemv_bf16 still warms every decode size.
+    assert [call[2] for call in ext.epilogue if call[0] == "rescale"] == [1, 2, 8]
+    assert [call[2] for call in ext.fused] == [1, 2, 8, 9, 16, 144]
+    # The first epilogue call sized its scratch for 8 rows and for the largest workspace of 1 to 8 rows.
+    cpu, pool = torch.device("cpu"), ops._BF16_SCRATCH
+    assert calls[:8] == list(range(1, 9)) and pool["splitk", cpu, 0].numel() == 4096 // 4
+    assert pool["a_had", cpu, 0].numel() == 8 * 128 and pool["sa_part", cpu, 0].numel() == 8
+    monkeypatch.setenv("VLLM_PQX_EPILOGUE", "off")
+    ext.epilogue.clear()
+    method.warmup(layer, (1, 4), set())
+    assert not ext.epilogue and [call[2] for call in ext.fused][-2:] == [1, 4]
+
+
+@pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+def test_compiled_epilogue_is_one_op(runtime, ext, vllm_ops, monkeypatch, backend):
+    epilogue_ext(ext)
+    monkeypatch.setenv("VLLM_PQX_EPILOGUE", "force")
+    layer, method = bf16_layer(runtime, monkeypatch, 3)
+    assert method._epilogue is not None
+    widths, flags = (100, 128, 128), (True,) * 3
+    bias = bf16_bias(sum(widths))
+    inputs = [bf16_input(m, m) for m in (2, 8, 9, ops.MAX_DECODE_ROWS + 1)]
+    want = [method.apply(layer, x, bias) for x in inputs]
+    method._is_cuda = True
+    traced, graphs = compile_apply(method, layer)
+    compiled = torch.compile(lambda x, b: method.apply(layer, x, b), backend=backend, fullgraph=True)
+    for fn in (traced, compiled):
+        for x, expected in zip(inputs, want):
+            ext.epilogue.clear()
+            ext.fused.clear()
+            assert torch.equal(fn(x, bias), expected)
+            # The epilogue for 1 to 8 rows, pqx_multi_gemv_bf16 for other decode rows, and the leaves for prefill.
+            small = len(x) <= ops.EPILOGUE_MAX_ROWS
+            assert len(ext.epilogue) == 2 * small
+            assert ext.fused == ([] if small else fused_log("auto", len(x), widths, flags, True, True))
+    graph, = graphs
+    names = called(graph)
+    assert names.count("pqx_bf16_linear_fwd") == 1, names
+    assert set(names) <= {"pqx_bf16_linear_fwd", "reshape", "view", "size", "sym_size", "getitem"}, names
+
+
+@pytest.mark.parametrize("case", ["mixed", "rates", "in_only", "k2_13"])
+def test_epilogue_extended_rates(runtime, rates_ext, vllm_ops, monkeypatch, case):
+    epilogue_ext(rates_ext)
+    monkeypatch.setenv("VLLM_PQX_EPILOGUE", "force")
+    tail = {"mixed": [extended_leaf(4.5), extended_leaf(5.5)], "rates": [extended_leaf(4.5), extended_leaf(5.5)],
+            "in_only": [extended_leaf(4.5, sides="in_only")], "k2_13": [extended_leaf(6.5)]}[case]
+    specs = tail if case == "rates" else [leaf(3), *tail]
+    layer = runtime.linear.MergedColumnParallelLinear()
+    method = create(runtime, layer, specs, dtype=torch.bfloat16)
+    for i, s in enumerate(specs):
+        load(layer, s, i)
+    method.process_weights_after_loading(layer)
+    # Only in_out leaves of 1.5 to 6 bits: 4.5 and 5.5 bits, not 6.5 bits, and not an in_only rotation.
+    serves = case in ("mixed", "rates")
+    assert (method._epilogue is not None) == serves == method._bf16_linear
+    bias = bf16_bias(method._total_out)
+    inputs = [bf16_input(m, m) for m in (2, 9)]
+    want = [method.apply(layer, x, bias) for x in inputs]
+    method._is_cuda = True
+    def eager(x):
+        # Eager rows that the epilogue does not take keep the direct path of each leaf, not the registered op.
+        with monkeypatch.context() as patch:
+            patch.setattr(ops, "pqx_bf16_linear_fwd", lambda *args: pytest.fail("eager call of the registered op"))
+            return method.apply(layer, x, bias)
+
+    runs = [eager]
+    if serves:
+        k2s = tuple(int(2 * s.bits_per_weight) for s in specs)
+        ids = tuple(p.ext_handle.plan_id if p.rates else 0 for p in method.plan)
+        assert method._plan_ids == ids and all(ids[-2:]) and method._multi_gemv_fn is None
+        assert method._epilogue[4:] == ((128,) * len(specs), k2s)
+        fn, graphs = compile_apply(method, layer)
+        runs.append(lambda x: fn(x, bias))
+    for run in runs:
+        for x, expected in zip(inputs, want):
+            rates_ext.epilogue.clear()
+            assert torch.equal(run(x), expected)
+            # Two launches for rows that the epilogue serves; else each ExtRatesPlan serves its own leaf.
+            assert len(rates_ext.epilogue) == 2 * (serves and len(x) <= ops.EPILOGUE_MAX_ROWS)
+    if serves:
+        graph, = graphs
+        assert called(graph).count("pqx_bf16_linear_fwd") == 1
+    if case == "mixed":
+        rates_ext.calls.clear()
+        rates_ext.epilogue.clear()
+        for plan in rates_ext.plans:
+            plan.calls.clear()
+        method.warmup(layer, (1, 8, 16), set())
+        # With no pqx_multi_gemv_bf16, exl3_gemm warms every decode size, and one row warms the stream's
+        # ExtRatesPlan scratch for both same-shape plans.
+        assert [call[2] for call in rates_ext.calls] == [1, 8, 16]
+        assert [[call[:2] for call in plan.calls] for plan in rates_ext.plans] == [[("gemv", 1)], []]
+        assert [call[2] for call in rates_ext.epilogue if call[0] == "rescale"] == [1, 8]
