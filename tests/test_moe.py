@@ -270,7 +270,7 @@ def kernels(monkeypatch):
         def run(self, x, sel, rw, out, mode):
             assert x.dtype == rw.dtype == torch.half and sel.dtype == torch.long
             assert out.dtype == torch.float32 and out.shape == x.shape
-            calls.runs.append((sel, mode))
+            calls.runs.append((sel, mode, out))
             out.copy_(x)
 
     monkeypatch.setitem(sys.modules, "pqx_ext", SimpleNamespace(
@@ -837,3 +837,59 @@ def test_slab_chunks(runtime, kernels, monkeypatch):
     # The final slab holds only the planned remainder.
     assert slabs[-1].numel() - 256 == sum(aligned(e - s) for s, e, _ in owners[len(slabs) - 1])
     check_tables(method)
+
+
+def test_bf16_input_clamp(runtime, kernels):
+    layer = runtime.experts()
+    method = make_method(layer)
+    load(layer, method)
+    # Every BF16 bit pattern, in decode batches of 32 rows.
+    bits = (torch.arange(65536, dtype=torch.int32) - 32768).short().view(torch.bfloat16).view(-1, 32, 128)
+    before = bits.view(torch.int16).clone()
+    ids, rw = torch.tensor([[0, 1]]).expand(32, -1), torch.ones(32, 2)
+    for x in bits:
+        method.apply(layer, x, rw, ids)
+    got = torch.cat([call[0] for call in kernels.coop]).flatten()
+    want = bits.flatten().float().clamp(-65504.0, 65504.0).half()
+    same = (got.view(torch.int16) == want.view(torch.int16)) | (got.isnan() & want.isnan())
+    assert got.dtype == torch.half and bool(same.all())
+    assert torch.equal(bits.view(torch.int16), before)
+    x = torch.ones(32, 128, dtype=torch.half)
+    method.apply(layer, x, rw, ids)
+    assert kernels.coop[-1][0] is x
+    method.apply(layer, torch._neg_view(x), rw, ids)
+    assert not kernels.coop[-1][0].is_neg() and (kernels.coop[-1][0] == -1).all()
+
+
+def test_identity_routing(runtime, kernels):
+    layer = runtime.experts()
+    method = make_method(layer)
+    load(layer, method)
+    assert method._is_identity_g2l
+    ids = torch.tensor([[0, 2], [-1, 1], [-5, 7]], dtype=torch.int32)
+    method.apply(layer, torch.ones(3, 128, dtype=torch.half), torch.ones(3, 2), ids)
+    assert kernels.coop[0][1].tolist() == [[0, -1], [-1, 1], [-1, -1]]
+
+
+@pytest.mark.parametrize("rates", [UNIFORM, MIXED])
+def test_decode_capture_safe(runtime, kernels, monkeypatch, rates):
+    from vllm_pqx import ops
+
+    layer = runtime.experts()
+    method = make_method(layer, rates)
+    load(layer, method, rates)
+    limit = method.decode_max_b if method.is_mixed else method.bsz_max
+    x = torch.ones(limit + 1, 128, dtype=torch.bfloat16)
+    ids, rw = torch.tensor([[0, 1]]).expand(limit + 1, -1), torch.ones(limit + 1, 2)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(ops, "get_ext", lambda: pytest.fail("extension lookup per step"))
+    monkeypatch.setattr(torch, "tensor", lambda *a, **k: pytest.fail("tensor built per step"))
+    for bsz in (1, limit):
+        assert method.apply(layer, x[:bsz], rw[:bsz], ids[:bsz]).shape == (bsz, 128)
+    with pytest.raises(RuntimeError, match="graph capture"):
+        method.apply(layer, x, rw, ids)
+    if method.is_mixed:
+        assert [run[2].data_ptr() for run in kernels.runs] == [method._mixed_out.data_ptr()] * 2
+    else:
+        assert len(kernels.coop) == 2

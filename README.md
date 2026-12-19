@@ -39,7 +39,9 @@ See [third-party notices](THIRD_PARTY_NOTICES.md).
   `warmup` only on the load stream. Wait for all replays to finish before
   growing the buffer or freeing the last plan. Capture graphs again after
   growth. Do not replay two graphs captured on the same stream, or one of them
-  and eager calls on that stream, at the same time.
+  and eager calls on that stream, at the same time. Fused dense decode also
+  shares one `exl3_gemm` scratch buffer per `(device, stream)`, with the same
+  rules. That buffer grows only outside capture and is never freed.
   See the [source status](docs/PQX_SPEC_v1.0.md#runtime-support).
 - The plugin delegates native FP8 and FP4 linears to vLLM. Rotated layers
   apply the transforms on the specified sides. Packed native projections

@@ -16,6 +16,7 @@ from .tp_spans import require_tp
 _ACTIVATIONS = {"silu": (0, "silu", True), "gelu_tanh": (1, "gelu", True),
                 "relu2_no_mul": (2, "relu2", False)}
 _PLANES = ("trellis", "suh", "svh")
+_INPUT_DTYPES = (torch.half, torch.bfloat16)
 MTILE_T1, MTILE_T2, FUSED_ROWS = 16, 32, 256
 _MOE_SLAB_BYTES, _MOE_SLAB_ALIGN = 128 * 1024 * 1024, 256
 
@@ -59,6 +60,15 @@ class _MoESlabArena:
         return raw.view(dtype).view(shape)
 
 
+def _half(t):
+    """Return t as contiguous FP16 without a lazy negation bit. Copy only when needed."""
+    if t.dtype != torch.half:
+        t = t.half()
+    elif t.is_neg():
+        t = t.resolve_neg()
+    return t if t.is_contiguous() else t.contiguous()
+
+
 def _outside_capture(message="PQX MoE plan creation requires execution outside CUDA graph capture"):
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
         raise RuntimeError(message)
@@ -80,6 +90,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
             raise NotImplementedError(f"{prefix} unsupported activation {activation}")
         self.act_id, self.act_name, self.gated = _ACTIVATIONS[activation]
         self.bsz_max = min(32, 256 // self.topk)
+        self._ready = False
 
     def get_fused_moe_quant_config(self, layer):
         return None
@@ -251,11 +262,13 @@ class PqxMoEMethod(FusedMoEMethodBase):
             raise NotImplementedError("rdna_moe kernel dispatch is not yet implemented; set PQX_MOE_BACKEND=stock_coop")
         if self.is_mixed:
             _outside_capture()
-        device = layer.w2_trellis.device
+        device = self._device = layer.w2_trellis.device
         g2l = [_local_id(layer, e) for e in range(self.global_num_experts)]
         if sorted(i for i in g2l if i != -1) != list(local):
             raise ValueError(f"{self.prefix} invalid global to local expert map")
-        _keep(layer, "g2l", torch.tensor(g2l, dtype=torch.long, device=device))
+        self._g2l = _keep(layer, "g2l", torch.tensor(g2l, dtype=torch.long, device=device))
+        self._is_identity_g2l = g2l == list(range(self.global_num_experts))
+        self._neg1 = _keep(layer, "neg1", torch.tensor(-1, dtype=torch.long, device=device))
         rates = [rate for i, rate in sorted(zip(g2l, self.rates)) if i != -1]
         tables = {}
         for role in self.roles:
@@ -267,16 +280,21 @@ class PqxMoEMethod(FusedMoEMethodBase):
         order = ("w1", "w3" if self.gated else "w1", "w2")
         self.ptrs = {f"{p}_{k}": _keep(layer, f"{p}_{k}", tables[r, k])
                      for p, r in zip("gud", order) for k in _PLANES}
+        self._ptr_tuple = tuple(self.ptrs.values())
         self._prefill = _SingleSortPrefill(self, device, rates)
         if self.is_mixed:
-            self._mixed_plan(device, rates)
+            self._mixed_plan(layer, device, rates)
         else:
             self.k_gu, self.k_d = (k / 2 for k in rates[0])
+            self._coop_fn = (ext or ops.get_ext()).exl3_moe_coop
             self._prepare_coop(layer, device)
-        layer._pqx_ready = True
+        self._ready = layer._pqx_ready = True
 
-    def _mixed_plan(self, device, rates):
+    def _mixed_plan(self, layer, device, rates):
         self.mixed_moe_mode = env_with_fallback("PQX_MOE_MODE", "EXL3_MOE_OPTIONB_MODE", "auto")
+        # Decode writes rows [:bsz] of one FP32 buffer per layer; apply() copies them out.
+        self._mixed_out = _keep(layer, "mixed_out", torch.empty((self.decode_max_b, self.hidden_size),
+                                                                dtype=torch.float32, device=device))
         gu, down = (torch.tensor(col, dtype=torch.uint8, device=device) for col in zip(*rates))
         plan = getattr(self.mixed_moe_ext, "MixedRateMoEPlan", None) or self.mixed_moe_ext.OptionBMoePlan
         self.mixed_moe_plan = plan(
@@ -284,6 +302,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
             E=self.local_num_experts, topk_max=self.topk, max_bsz=self.decode_max_b, **self.ptrs,
             k2_gate=gu, k2_up=gu, k2_down=down, g_bias=None, u_bias=None, d_bias=None,
             act=self.act_name, act_limit=0.0, act_limit2=0.0, gated=self.gated)
+        self._mixed_run = self.mixed_moe_plan.run
 
     def _prepare_coop(self, layer, device):
         rows, slots = self.bsz_max, self.bsz_max * self.topk
@@ -296,6 +315,9 @@ class PqxMoEMethod(FusedMoEMethodBase):
                      scratch("d_out", self.hi, torch.float32),
                      _keep(layer, "coop_ctr", torch.zeros(length, dtype=torch.int32, device=device)),
                      scratch("out_buf", self.hi, torch.float32, rows))
+        self._coop_args = (0, self.local_num_experts, self.hi, *self._ptr_tuple, None, None, None,
+                           self.k_gu, self.k_gu, self.k_d, False, True, self.act_id, 0.0, 0.0, self.gated,
+                           *self.work, None, None)
         if device.type == "cuda":
             seen = self.config._warm_moe_keys if self.config else set()
             for m in ops.CAPTURE_SIZES:
@@ -308,36 +330,36 @@ class PqxMoEMethod(FusedMoEMethodBase):
                     seen.add(key)
 
     def _coop(self, x, sel, rw):
-        ops.get_ext().exl3_moe_coop(
-            x, sel, rw, 0, self.local_num_experts, self.hi, *self.ptrs.values(), None, None, None,
-            self.k_gu, self.k_gu, self.k_d, False, True, self.act_id, 0.0, 0.0, self.gated,
-            *self.work, None, None)
+        self._coop_fn(x, sel, rw, *self._coop_args)
         return self.work[-1][:len(x), :self.hidden_size]
 
     def apply(self, layer, x, topk_weights, topk_ids, shared_experts=None, shared_experts_input=None):
-        if not getattr(layer, "_pqx_ready", False):
+        # Decode allocates no scratch, builds no tensor from Python data and never syncs, so CUDA graphs
+        # can capture it. Prefill refuses capture.
+        if not self._ready or not layer._pqx_ready:
             raise ValueError(f"{self.prefix} weights are not ready")
-        if x.ndim != 2 or x.shape[1] != self.hidden_size or x.dtype not in (torch.half, torch.bfloat16):
+        if x.ndim != 2 or x.shape[1] != self.hidden_size or x.dtype not in _INPUT_DTYPES:
             raise ValueError(f"{self.prefix} expected FP16 or BF16 input of width {self.hidden_size}")
         bsz = x.shape[0]
         if not bsz:
             return x.new_empty((0, self.hidden_size))
         if (topk_ids.shape != (bsz, self.topk) or topk_weights.shape != topk_ids.shape
-                or not (x.device == topk_ids.device == topk_weights.device == layer._pqx_moe_g2l.device)):
+                or not (x.device == topk_ids.device == topk_weights.device == self._device)):
             raise ValueError(f"{self.prefix} expected routing tensors of shape {(bsz, self.topk)} on {x.device}")
-        # A nonlinear expert cannot undo a scale applied to its input.
-        x16 = x.float().clamp(-65504.0, 65504.0).half() if x.dtype == torch.bfloat16 else x
-        x16 = x16.resolve_neg().contiguous()
+        # A nonlinear expert cannot undo a scale applied to its input. Each BF16 value above 65504 becomes
+        # inf in FP16, so clamping after the cast is bit-exact with clamping in FP32 first.
+        x16 = _half(x.half().clamp_(-65504.0, 65504.0) if x.dtype == torch.bfloat16 else x)
         if x16.data_ptr() % 8:
             x16 = x16.clone()
         sel = topk_ids.long()
         valid = (sel >= 0) & (sel < self.global_num_experts)
-        local = layer._pqx_moe_g2l[sel.clamp(0, self.global_num_experts - 1)]
-        sel = torch.where(valid, local, -1).contiguous()
-        rw = topk_weights.half().resolve_neg().contiguous()
+        if not self._is_identity_g2l:
+            sel = self._g2l[sel.clamp(0, self.global_num_experts - 1)]
+        sel = torch.where(valid, sel, self._neg1).contiguous()
+        rw = _half(topk_weights)
         if self.is_mixed and bsz <= self.decode_max_b:
-            out = x.new_empty((bsz, self.hidden_size), dtype=torch.float32)
-            self.mixed_moe_plan.run(x16, sel, rw, out, self.mixed_moe_mode)
+            out = self._mixed_out[:bsz]
+            self._mixed_run(x16, sel, rw, out, self.mixed_moe_mode)
         elif not self.is_mixed and bsz <= self.bsz_max:
             out = self._coop(x16, sel, rw)
         else:
@@ -366,7 +388,7 @@ class _SingleSortPrefill:
         for (gu, down), ids in sorted(groups.items()):
             for j, i in enumerate(ids, start):
                 perm[i] = j
-            tables = tuple(method.ptrs.values())
+            tables = method._ptr_tuple
             if len(groups) > 1:
                 index = torch.tensor(ids, dtype=torch.long, device=device)
                 if not method.gated:

@@ -13,6 +13,16 @@ EMBED_GROUP_DIM = 256
 DEDUP_MIN_TOKENS = 16
 PLE_MIN_DIM = 16
 PLE_MAX_DIM = 256
+_TORCH = None
+
+
+def _get_torch():
+    """Import torch on first use, so importing this module stays torch-free."""
+    global _TORCH
+    if _TORCH is None:
+        import torch
+        _TORCH = torch
+    return _TORCH
 
 
 def _positive(n):
@@ -135,9 +145,8 @@ def inspect_ple_sidecar(path, *, require_strict_format=False):
     return inspect_ple_sidecar_with_tensors(path, require_strict_format=require_strict_format)[0]
 
 
-def _decode(packed, k, heads, aux, dim, rotate, dtype, ext):
-    import torch
-
+def _decode(packed, k, heads, aux, dim, rotate, dtype, dequant, *, validate_heads=True):
+    torch = _get_torch()
     require(packed.ndim == 2 and packed.size(1) == 1 + dim * k // TILE and packed.dtype == torch.int16,
             "invalid packed rows")
     require(aux.ndim == 2 and aux.size(1) == dim and aux.size(0) > 0 and aux.dtype == torch.half,
@@ -147,24 +156,42 @@ def _decode(packed, k, heads, aux, dim, rotate, dtype, ext):
     if heads is not None:
         require(heads.shape == (packed.size(0),) and heads.dtype in (torch.int, torch.long)
                 and heads.device == packed.device and not heads.is_neg(), "invalid head_ids")
-        # Synchronizes the device; call outside CUDA-graph capture.
-        require(((heads >= 0) & (heads < aux.size(0))).all(), "head_ids out of range")
+        if validate_heads:
+            if heads.is_cuda and torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("PLE head_ids validation synchronizes the device and cannot run inside CUDA "
+                                   "graph capture; check the ids outside capture and pass validate_heads=False")
+            require(((heads >= 0) & (heads < aux.size(0))).all(), "head_ids out of range")
         heads = heads.int().contiguous()
     for t in (packed, aux):
         require(t.device == packed.device and t.is_contiguous() and not t.is_neg(),
                 "ring tensors must be contiguous and on one device")
-    if ext is None:
+    if dequant is None:
         require(packed.is_cuda, "ngram_dequant requires CUDA")
-        ext = get_ext()
+        dequant = get_ext().ngram_dequant
     out = packed.new_empty((packed.size(0), dim), dtype=torch.float if dtype == torch.float else torch.half)
-    ext.ngram_dequant(packed, k, heads, aux, out, rotate)
+    dequant(packed, k, heads, aux, out, rotate)
     return out.to(dtype)
+
+
+def _embedding_forward(trellis, signs, input_, hidden, k, dtype, dequant):
+    torch = _get_torch()
+    ids, inverse = input_.reshape(-1), None
+    if ids.numel() > DEDUP_MIN_TOKENS and not (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()):
+        ids, inverse = torch.unique(ids, return_inverse=True)
+    groups = signs.size(0)
+    rows = trellis.index_select(0, ids)
+    rings = rows.reshape(ids.numel() * groups, 1 + TILE * k)
+    result = _decode(rings, k, None, signs, EMBED_GROUP_DIM, True, dtype, dequant)
+    result = result.reshape(ids.numel(), groups * EMBED_GROUP_DIM)[:, :hidden]
+    if inverse is not None:
+        result = result.index_select(0, inverse)
+    return result.reshape(*input_.shape, hidden)
 
 
 class PleRingAdapter:
     def __init__(self, spec, head_bias, head_offsets, head_vocab_sizes, layer_multipliers):
-        import torch
-
+        torch = _get_torch()
         require(isinstance(spec, PleSidecarSpec), "expected PleSidecarSpec")
         require(head_bias.dtype == torch.half and head_bias.shape == (spec.num_heads, spec.row_dim),
                 "invalid head_bias")
@@ -187,9 +214,11 @@ class PleRingAdapter:
             pairs.append((spec.shard_names[i], local))
         return pairs
 
-    def decode_rows(self, packed_rows, head_ids=None, *, ext=None, out_dtype=None):
-        return _decode(packed_rows, self.spec.k, head_ids, self.head_bias, self.spec.row_dim,
-                       False, out_dtype or self.head_bias.dtype, ext)
+    def decode_rows(self, packed_rows, head_ids=None, *, ext=None, out_dtype=None, validate_heads=True):
+        """validate_heads=False skips the synchronizing range check; pass it only for ids checked before."""
+        return _decode(packed_rows, self.spec.k, head_ids, self.head_bias, self.spec.row_dim, False,
+                       out_dtype or self.head_bias.dtype, None if ext is None else ext.ngram_dequant,
+                       validate_heads=validate_heads)
 
 
 class PqxRingEmbeddingMethod:
@@ -199,11 +228,11 @@ class PqxRingEmbeddingMethod:
         self.on_load = on_load
         require(isinstance(spec, EmbedRingSpec), "expected EmbedRingSpec")
         self.spec, self.ext = spec, ext
+        self._dequant = None if ext is None else getattr(ext, "ngram_dequant", None)
 
     def create_weights(self, layer, input_size_per_partition, output_partition_sizes,
                        input_size, output_size, params_dtype, **attrs):
-        import torch
-
+        torch = _get_torch()
         s = self.spec
         require(input_size == input_size_per_partition == s.hidden_size, "ring hidden_size")
         require(getattr(layer, "org_vocab_size", s.vocab_size) == s.vocab_size, "ring vocab_size")
@@ -239,22 +268,11 @@ class PqxRingEmbeddingMethod:
     def process_weights_after_loading(self, layer):
         missing = {"trellis", "signs"} - self._loaded
         require(not missing, f"missing ring tensors {sorted(missing)}")
+        self._dequant = None if self.ext is None else self.ext.ngram_dequant
 
     def embedding(self, layer, input_):
-        import torch
-
-        s = self.spec
-        ids, inverse = input_.reshape(-1), None
-        if ids.numel() > DEDUP_MIN_TOKENS and not (
-                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()):
-            ids, inverse = torch.unique(ids, return_inverse=True)
-        rows = layer.trellis.index_select(0, ids)
-        rings = rows.reshape(ids.numel() * s.groups, 1 + TILE * s.k)
-        result = _decode(rings, s.k, None, layer.signs, EMBED_GROUP_DIM, True, self.params_dtype, self.ext)
-        result = result.reshape(ids.numel(), s.groups * EMBED_GROUP_DIM)[:, :s.hidden_size]
-        if inverse is not None:
-            result = result.index_select(0, inverse)
-        return result.reshape(*input_.shape, s.hidden_size)
+        return _embedding_forward(layer.trellis, layer.signs, input_, self.spec.hidden_size, self.spec.k,
+                                  self.params_dtype, self._dequant)
 
     apply = embedding
 
@@ -268,11 +286,9 @@ def _embedding_type():
 
     class RingEmbedding(PqxRingEmbeddingMethod, QuantizeMethodBase):
         def embedding(self, layer, input_):
-            import torch
-
             if self.ext is not None:
                 return super().embedding(layer, input_)
-            return torch.ops.vllm.pqx_ring_embedding(input_, layer.trellis, layer.signs,
+            return _get_torch().ops.vllm.pqx_ring_embedding(input_, layer.trellis, layer.signs,
                                                      self.spec.hidden_size, self.spec.k, self.params_dtype)
 
         apply = embedding

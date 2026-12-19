@@ -772,6 +772,20 @@ def test_ple_adapter(tmp_path):
     assert len(ext.calls) == 2
 
 
+def test_ple_head_validation(monkeypatch):
+    adapter = ple_adapter(ring.validate_ple_sidecar_header(*sidecar()))
+    ext, rows, heads = RingExt(), torch.zeros(2, 5, dtype=torch.int16), torch.tensor([1, 0])
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "all", lambda *a, **k: pytest.fail("synchronizing head check"))
+        adapter.decode_rows(rows, heads, ext=ext, validate_heads=False)
+        patch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        patch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+        with pytest.raises(RuntimeError, match="validate_heads=False"):
+            adapter.decode_rows(rows, heads, ext=ext)
+        adapter.decode_rows(rows, heads, ext=ext, validate_heads=False)
+    assert len(ext.calls) == 2 and ext.calls[0][1].tolist() == [1, 0]
+
+
 def test_single_ple_table(tmp_path):
     meta, tensors = sidecar()
     del tensors[SHARD0], tensors[SHARD1]
@@ -949,9 +963,10 @@ def test_ring_dispatch(runtime, tmp_path, monkeypatch):
     decode = ring._decode
 
     def with_ext(*args):
-        return decode(*args[:-1], ext)
+        return decode(*args[:-1], ext.ngram_dequant)
 
     monkeypatch.setattr(ring, "_decode", with_ext)
+    monkeypatch.setattr(ring.EmbedRingSpec, "__post_init__", lambda self: pytest.fail("spec built per call"))
     ids = torch.tensor([[1, 1, 2]] * 8)
     result = method.embedding(layer, ids)
     assert result.shape == (8, 3, 128) and torch.equal(result[..., 0], ids.half())
