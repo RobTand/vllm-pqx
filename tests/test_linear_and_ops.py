@@ -187,8 +187,12 @@ def load(layer, spec, sid=None, implicit=False, varying_signs=False, scales=None
     send("mul1", torch.tensor(-2082680531, dtype=torch.int32))
 
 
+def no_cat(*args, **kwargs):
+    pytest.fail("eager stacked projection called torch.cat")
+
+
 @pytest.mark.parametrize("qkv", [True, False])
-def test_packed(runtime, ext, qkv):
+def test_packed(runtime, ext, monkeypatch, qkv):
     layer = runtime.linear.QKVParallelLinear() if qkv else runtime.linear.MergedColumnParallelLinear()
     rates, ids = ([3, 3.5, 4], ["q", "k", "v"]) if qkv else ([2.5, 3.5], [0, 1])
     specs = [leaf(k) for k in rates]
@@ -199,7 +203,9 @@ def test_packed(runtime, ext, qkv):
     for suffix in ("trellis", "suh", "svh", "mul1"):
         assert layer.loaded_shard_ids[suffix] == set(ids)
     method.process_weights_after_loading(layer)
-    out = method.apply(layer, torch.ones(1, 2, 128, dtype=torch.half))
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "cat", no_cat)
+        out = method.apply(layer, torch.ones(1, 2, 128, dtype=torch.half))
     assert out.shape == (1, 2, 128 * len(ids))
     assert out[0, 0, ::128].tolist() == rates
     assert [entry[1] for entry in ext.calls] == rates
@@ -1414,3 +1420,235 @@ def test_linear_enforces_params_dtype(runtime, ext):
         with pytest.raises(ValueError, match="input width"):
             method.apply(layer, torch.ones(16, 128, dtype=wrong_dtype))
         assert not ext.calls
+
+
+def reference_rescale(x_2d, suh_abs, suh_max, mode="auto", suh_norm=None):
+    """bf16_safe_rescale as it was before the in-place rewrite: the bit-exact contract."""
+    if mode == "off":
+        return x_2d.half().contiguous(), None
+    x = x_2d.float()
+    if mode == "clamp":
+        return x.clamp(-65504.0, 65504.0).half().contiguous(), None
+    ax = x.abs()
+    peak = ax.amax(-1, keepdim=True).clamp(min=1.0)
+    norm = (ax / peak) * (suh_abs / suh_max if suh_norm is None else suh_norm)
+    bound = norm.unflatten(-1, (-1, 128)).mean(-1).amax(-1, keepdim=True) * math.sqrt(128)
+    ratio = (suh_max * torch.maximum(norm.amax(-1, keepdim=True), bound)).clamp(min=1.0) / 49152.0
+    s = (peak.double() * ratio.double()).clamp(min=1.0)
+    first = s.sqrt().float()
+    second = (s / first.double()).float()
+    return ((x / first) / second).half().contiguous(), (first, second)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("mode", ["auto", "clamp", "off"])
+def test_rescale_bit_exact(dtype, mode):
+    g = torch.Generator().manual_seed(1)
+    big = torch.finfo(torch.bfloat16).max
+    # Normal, unit, subnormal, zero, full-range and tiny rows.
+    x = torch.stack([torch.randn(256, generator=g) * 2.**20, torch.randn(256, generator=g),
+                     torch.full((256,), 2.**-130), torch.zeros(256), torch.linspace(-1.0, 1.0, 256) * big,
+                     torch.randn(256, generator=g) * 2.**-20]).to(dtype)
+    before = x.clone()
+    su = torch.rand(256, generator=g) * 100 + 0.01
+    top = su.amax().clamp(min=1.0)
+    for norm in (None, su / top):
+        y, scale = ops.bf16_safe_rescale(x, su, top, mode, suh_norm=norm)
+        want, want_scale = reference_rescale(x, su, top, mode, norm)
+        assert y.dtype == torch.half and y.is_contiguous()
+        assert torch.equal(y.view(torch.int16), want.view(torch.int16))
+        if want_scale is None:
+            assert scale is None
+        else:
+            assert all(torch.equal(a.view(torch.int32), b.view(torch.int32)) for a, b in zip(scale, want_scale))
+    bits = torch.int16 if dtype == torch.bfloat16 else torch.int32
+    assert torch.equal(x.view(bits), before.view(bits))
+
+
+def test_unscale_writes_only_when_asked():
+    g = torch.Generator().manual_seed(2)
+    c = torch.randn(3, 256, generator=g) * 2.**100
+    scale = torch.tensor([[1.], [2.**30], [3.]]), torch.tensor([[1.], [2.**30], [0.5]])
+    big = torch.finfo(torch.bfloat16).max
+    product = (c * scale[0] * scale[1]).clamp(-big, big)
+    before = c.clone()
+    assert torch.equal(ops.bf16_unscale(c, scale), product.bfloat16()) and torch.equal(c, before)
+    out = torch.zeros(3, 512, dtype=torch.bfloat16)
+    assert ops.bf16_unscale(c, scale, out=out[:, 256:]).data_ptr() == out[:, 256:].data_ptr()
+    assert torch.equal(out[:, 256:], product.bfloat16()) and not out[:, :256].any()
+    assert torch.equal(c, before)
+    assert torch.equal(ops.bf16_unscale(c, scale, inplace=True), product.bfloat16()) and torch.equal(c, product)
+    assert torch.equal(ops.bf16_unscale(before, None), before.bfloat16())
+    assert torch.equal(ops.bf16_unscale(before, None, out=out[:, :256]), before.bfloat16())
+
+
+def rtq1_leaf(k, n=128):
+    s = LeafSpec("unit", "rtq1", k, 128, n, trellis_suffix="ext.trellis", has_mul1=True)
+    s.rotation["scale_dtype"] = "bf16"
+    return s
+
+
+def test_stacked_output_without_cat(runtime, ext, monkeypatch):
+    # An exl3_gemm leaf, a leaf with gain, a zero leaf and a wide-range leaf, plus a bias.
+    layer = runtime.linear.MergedColumnParallelLinear()
+    specs = [leaf(3), rtq1_leaf(2.5), rtq1_leaf(4), rtq1_leaf(6)]
+    method = create(runtime, layer, specs)
+    ones = torch.ones(128, dtype=torch.bfloat16)
+    tiny = ones.clone()
+    tiny[1] = 2.**-60
+    for i, (s, scales) in enumerate(zip(specs, (None, (ones * 2, ones * 3), (ones, ones * 0), (tiny, ones)))):
+        load(layer, s, i, scales=scales)
+    method.process_weights_after_loading(layer)
+    assert [(p.path, p.has_gain) for p in method.plan] == [
+        ("fused", False), ("fused", True), ("zero", False), ("fp32_fallback", False)]
+    assert [(p.out_start, p.out_end) for p in method.plan] == [(0, 128), (128, 256), (256, 384), (384, 512)]
+    monkeypatch.setattr(ops, "pqx_reconstruct_fwd", lambda a, *rest: torch.full((len(a), 128), 7.0))
+    gain = method.plan[1].gain
+    bias = torch.arange(512, dtype=torch.half)
+    for m in (0, 2, 145):
+        values = (3.0, 2.5 * gain, 0.0, 7.0)
+        want = torch.cat([torch.full((m, 128), v, dtype=torch.float64) for v in values], 1).half() + bias
+        with monkeypatch.context() as patch:
+            patch.setattr(torch, "cat", no_cat)
+            y = method.apply(layer, torch.ones(m, 128, dtype=torch.half), bias)
+        assert y.dtype == torch.half and torch.equal(y, want)
+
+
+def fused_bf16_ext(ext):
+    """Add fake fused BF16 kernels that check the ABI and compute the PyTorch result."""
+    ext.fused = []
+
+    def rescale(x, suh_abs, suh_max, suh_norm, out, first, second):
+        m, d = x.shape
+        assert x.dtype == torch.bfloat16 and x.is_contiguous() and not x.is_neg() and x.data_ptr() % 16 == 0
+        assert suh_abs.dtype == suh_max.dtype == suh_norm.dtype == torch.float32
+        assert suh_abs.shape == suh_norm.shape == (d,) and suh_max.shape == ()
+        assert out.dtype == torch.half and out.shape == (m, d) and out.is_contiguous()
+        assert all(t.dtype == torch.float32 and t.shape == (m, 1) and t.is_contiguous() for t in (first, second))
+        ext.fused.append(("rescale", m))
+        y, (a, b) = ops.bf16_safe_rescale(x, suh_abs, suh_max, suh_norm=suh_norm)
+        out.copy_(y)
+        first.copy_(a)
+        second.copy_(b)
+
+    def unscale(c, first, second, out):
+        m, n = c.shape
+        assert c.dtype == torch.float32 and c.is_contiguous() and first.shape == second.shape == (m, 1)
+        assert out.dtype == torch.bfloat16 and out.shape == (m, n) and out.stride(1) == 1 and out.stride(0) >= n
+        ext.fused.append(("unscale", m, out.stride(0)))
+        ops.bf16_unscale(c, (first, second), out=out)
+
+    ext.bf16_rescale_to_fp16, ext.fp32_unscale_to_bf16_into = rescale, unscale
+    return ext
+
+
+def zeros_op(x, *args):
+    return torch.zeros(len(x), args[-1])
+
+
+@pytest.mark.parametrize("stacked", [False, True])
+@pytest.mark.parametrize("kernels", [True, False])
+def test_fused_bf16_decode(runtime, ext, monkeypatch, stacked, kernels):
+    if kernels:
+        fused_bf16_ext(ext)
+    layer = runtime.linear.MergedColumnParallelLinear() if stacked else runtime.linear.ReplicatedLinear()
+    specs = [leaf(3), leaf(2.5)] if stacked else [leaf(3)]
+    method = create(runtime, layer, specs, dtype=torch.bfloat16)
+    for i, s in enumerate(specs):
+        load(layer, s, i if stacked else None)
+    method.process_weights_after_loading(layer)
+    if kernels:
+        assert method._rescale_fn is ext.bf16_rescale_to_fp16
+        assert method._unscale_fn is ext.fp32_unscale_to_bf16_into
+    else:
+        assert method._rescale_fn is method._unscale_fn is None
+    assert method._multi_gemv_fn is None
+    base = (torch.arange(8 * 128).reshape(8, 128).remainder(13) - 6).bfloat16() * 2.**18
+    want = method.apply(layer, base)
+    fused = getattr(ext, "fused", [])
+    assert not fused
+    # Eager CUDA decode, selected on the fakes: a negative view and a misaligned input reach the kernels
+    # resolved and aligned.
+    method._is_cuda = True
+    misaligned = torch.empty(base.numel() + 1, dtype=torch.bfloat16)[1:].view_as(base).copy_(base)
+    width = 128 * len(specs)
+    for x in (base, torch._neg_view(-base), misaligned):
+        fused.clear()
+        assert torch.equal(method.apply(layer, x), want)
+        assert fused == ([("rescale", 8)] + [("unscale", 8, width)] * len(specs) if kernels else [])
+    # torch.compile traces only the registered ops.
+    fused.clear()
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    monkeypatch.setattr(torch.ops, "vllm", SimpleNamespace(
+        pqx_gemm_fwd=zeros_op, pqx_int8_prefill=zeros_op, pqx_fp16_prefill=zeros_op), raising=False)
+    assert torch.equal(method.apply(layer, base), torch.zeros(8, width, dtype=torch.bfloat16)) and not fused
+
+
+def test_multi_gemv_bf16(runtime, ext, monkeypatch):
+    calls = []
+
+    def multi(x, trellises, suhs, svhs, widths, suh_abs, suh_max, suh_norm, scratch, out, mode):
+        m = x.shape[0]
+        assert x.dtype == torch.bfloat16 and x.is_contiguous() and not x.is_neg() and x.data_ptr() % 16 == 0
+        assert scratch.dtype == torch.half and scratch.shape == x.shape and scratch.is_contiguous()
+        assert out.dtype == torch.bfloat16 and out.shape == (m, sum(widths)) and out.is_contiguous()
+        assert suh_abs.dtype == suh_max.dtype == suh_norm.dtype == torch.float32 and mode == "auto"
+        calls.append((x.clone(), trellises, suhs, svhs, widths))
+        start = 0
+        for i, n in enumerate(widths):
+            out[:, start:start + n] = i + 1
+            start += n
+
+    ext.pqx_multi_gemv_bf16 = multi
+    layer = runtime.linear.MergedColumnParallelLinear()
+    specs = [leaf(3), leaf(2.5, n=256)]
+    method = create(runtime, layer, specs, dtype=torch.bfloat16)
+    for i, s in enumerate(specs):
+        load(layer, s, i)
+    method.process_weights_after_loading(layer)
+    assert method._multi_gemv_fn is multi
+    trellises, suhs, svhs, widths = method._multi_gemv_args
+    assert widths == (128, 256)
+    for i in range(2):
+        assert trellises[i] is getattr(layer, f"_pqx_trellis_{i}")
+        assert suhs[i] is getattr(layer, f"_pqx_suh_{i}") and svhs[i] is getattr(layer, f"_pqx_svh_{i}")
+    method._is_cuda = True
+    base = torch.arange(2 * 128).reshape(2, 128).remainder(7).bfloat16()
+    misaligned = torch.empty(base.numel() + 1, dtype=torch.bfloat16)[1:].view_as(base).copy_(base)
+    want = torch.cat([torch.ones(2, 128), torch.full((2, 256), 2.0)], 1).bfloat16()
+    for x in (base, torch._neg_view(-base), misaligned):
+        assert torch.equal(method.apply(layer, x), want) and torch.equal(calls[-1][0], base)
+    assert len(calls) == 3 and not ext.calls
+    # Prefill rows and torch.compile take the per-leaf registered ops.
+    monkeypatch.setattr(torch.ops, "vllm", SimpleNamespace(
+        pqx_gemm_fwd=zeros_op, pqx_int8_prefill=zeros_op, pqx_fp16_prefill=zeros_op), raising=False)
+    assert not method.apply(layer, torch.ones(145, 128, dtype=torch.bfloat16)).any()
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.compiler, "is_compiling", lambda: True)
+        assert not method.apply(layer, base).any()
+    assert len(calls) == 3
+    keys = set()
+    method.warmup(layer, (1, 2, 2, 0, 145), keys)
+    method.warmup(layer, (2, 1), keys)
+    assert [len(c[0]) for c in calls[3:]] == [1, 2]
+
+
+@pytest.mark.parametrize("case", ["fp16", "single", "gain", "rates", "fp16_out"])
+def test_multi_gemv_ineligible(runtime, rates_ext, monkeypatch, case):
+    calls = []
+    rates_ext.pqx_multi_gemv_bf16 = lambda *args: calls.append(args)
+    if case == "fp16_out":
+        monkeypatch.setenv("PQX_BF16_INPUT_RESCALE", "off")
+    dtype = torch.half if case == "fp16" else torch.bfloat16
+    second = {"single": None, "gain": rtq1_leaf(3), "rates": extended_leaf()}.get(case, leaf(2.5))
+    specs = [leaf(3)] + ([second] if second else [])
+    layer = runtime.linear.MergedColumnParallelLinear() if second else runtime.linear.ReplicatedLinear()
+    method = create(runtime, layer, specs, dtype=dtype)
+    for i, s in enumerate(specs):
+        bf16 = s.rotation["scale_dtype"] == "bf16"
+        load(layer, s, i if second else None, scales=(torch.ones(128, dtype=torch.bfloat16),) * 2 if bf16 else None)
+    method.process_weights_after_loading(layer)
+    assert method._multi_gemv_fn is None and method._multi_gemv_args is None
+    method._is_cuda = True
+    assert method.apply(layer, torch.ones(2, 128, dtype=dtype)).shape == (2, 128 * len(specs))
+    assert not calls

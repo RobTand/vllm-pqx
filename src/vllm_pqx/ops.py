@@ -395,31 +395,94 @@ def register_custom_ops():
 
 
 def bf16_safe_rescale(x_2d, suh_abs, suh_max, mode="auto", *, suh_norm=None):
-    """suh_norm, when given, is the precomputed suh_abs / suh_max."""
+    """Return FP16 rows and the FP32 (first, second) factors, or None, for bf16_unscale.
+
+    suh_norm, when given, is the precomputed suh_abs / suh_max. x_2d is never written: the (m, d)
+    work happens in place on one private FP32 copy, in the same IEEE operations and order as
+    ((x / first) / second) and (|x| / peak) * suh_norm, so the result is bit-exact with them."""
     if mode not in RESCALE_MODES:
         raise ValueError(f"unknown BF16 rescale mode {mode}")
     if mode == "off":
         return x_2d.half().contiguous(), None
-    x = x_2d.float()
+    x = x_2d.to(torch.float32, copy=True)
     if mode == "clamp":
-        return x.clamp(-65504.0, 65504.0).half().contiguous(), None
+        return x.clamp_(-65504.0, 65504.0).half().contiguous(), None
     ax = x.abs()
-    peak = ax.amax(-1, keepdim=True).clamp(min=1.0)
-    norm = (ax / peak) * (suh_abs / suh_max if suh_norm is None else suh_norm)
+    peak = ax.amax(-1, keepdim=True).clamp_(min=1.0)
+    norm = ax.div_(peak).mul_(suh_abs / suh_max if suh_norm is None else suh_norm)
     blocks = norm.unflatten(-1, (-1, PAD_TO)).mean(-1)
     bound = blocks.amax(-1, keepdim=True) * _SQRT_PAD_TO
     ratio = (suh_max * torch.maximum(norm.amax(-1, keepdim=True), bound)).clamp(min=1.0) / 49152.0
     s = (peak.double() * ratio.double()).clamp(min=1.0)
     first = s.sqrt().float()
     second = (s / first.double()).float()
-    return ((x / first) / second).half().contiguous(), (first, second)
+    return x.div_(first).div_(second).half().contiguous(), (first, second)
 
 
-def bf16_unscale(c, scale):
-    if scale is None:
-        return c.bfloat16()
-    first, second = scale
-    return c.float().mul_(first).mul_(second).clamp_(-_BF16_MAX, _BF16_MAX).bfloat16()
+def bf16_unscale(c, scale, *, inplace=False, out=None):
+    """Return c * first * second, clamped to the BF16 range, as BF16.
+
+    inplace=True lets an FP32 c hold the FP32 product; otherwise c is never written. out, when given,
+    is an (m, n) BF16 tensor that receives the result, and the call returns it."""
+    if scale is not None:
+        first, second = scale
+        c = c.float().mul_(first) if inplace or c.dtype != torch.float32 else c * first
+        c = c.mul_(second).clamp_(-_BF16_MAX, _BF16_MAX)
+    return c.bfloat16() if out is None else out.copy_(c)
+
+
+# Optional fused BF16 decode kernels of the native extension. PqxLinearMethod binds them once at load,
+# from the extension that serves its leaves, and calls them only on eager CUDA decode: never while
+# torch.compile traces, which sees only the registered torch.ops.vllm ops. Each one replaces a chain of
+# small PyTorch launches and must be bit-exact with it. The wrappers below are the only callers, so each
+# ABI is stated once, there.
+FUSED_BF16_KERNELS = ("bf16_rescale_to_fp16", "fp32_unscale_to_bf16_into", "pqx_multi_gemv_bf16")
+
+
+def fused_bf16_kernels(ext):
+    """Return each fused BF16 kernel that ext exports, by name. A missing kernel maps to None."""
+    return {name: fn if callable(fn := getattr(ext, name, None)) else None for name in FUSED_BF16_KERNELS}
+
+
+def bf16_safe_rescale_fused(fn, x_2d, suh_abs, suh_max, suh_norm):
+    """Run fn = bf16_rescale_to_fp16 in place of bf16_safe_rescale(x_2d, ..., "auto", suh_norm=suh_norm).
+
+    ABI: fn(x_bf16, suh_abs, suh_max, suh_norm, out_fp16, scale_first, scale_second) -> None.
+    x_bf16 is the contiguous, 16 B aligned (m, in_pad) BF16 input without a negative bit. suh_abs and
+    suh_norm are (in_pad,) FP32 and suh_max is a 0-dim FP32 tensor. fn writes the contiguous
+    (m, in_pad) FP16 out_fp16 and the contiguous (m, 1) FP32 scale_first and scale_second."""
+    m, d = x_2d.shape
+    out = torch.empty((m, d), dtype=torch.float16, device=x_2d.device)
+    first, second = torch.empty((2, m, 1), dtype=torch.float32, device=x_2d.device)
+    fn(x_2d, suh_abs, suh_max, suh_norm, out, first, second)
+    return out, (first, second)
+
+
+def bf16_unscale_fused(fn, c, scale, out):
+    """Run fn = fp32_unscale_to_bf16_into in place of bf16_unscale(c, scale, out=out). Return out.
+
+    ABI: fn(c_fp32, scale_first, scale_second, out_bf16) -> None. c_fp32 is a contiguous (m, n) FP32
+    tensor and scale_first and scale_second are the (m, 1) FP32 factors of bf16_safe_rescale. out_bf16
+    is an (m, n) BF16 tensor with stride(1) == 1 and stride(0) >= n: either contiguous or the column
+    slice out[:, start:end] of a stacked output, so fn must use stride(0) as the row pitch."""
+    fn(c, *scale, out)
+    return out
+
+
+def multi_gemv_bf16(fn, x, leaves, total, suh_abs, suh_max, suh_norm, rescale_mode):
+    """Run fn = pqx_multi_gemv_bf16: every leaf of a stacked BF16 decode projection in one launch.
+
+    ABI: fn(x_bf16, trellises, suhs, svhs, widths, suh_abs, suh_max, suh_norm, scratch, out_bf16,
+    rescale_mode) -> None. x_bf16 is the contiguous, 16 B aligned (m, in_pad) BF16 input without a
+    negative bit, with 1 <= m <= MAX_DECODE_ROWS. trellises, suhs, svhs and widths are tuples with the
+    packed planes and output width of each leaf, in output order. Each leaf is an exl3_gemm leaf with
+    no gain and an FP32 output. suh_abs, suh_max and suh_norm are as for bf16_rescale_to_fp16, and
+    rescale_mode is "auto", "clamp" or "off". scratch is gemm_scratch(x_bf16), the (m, in_pad) FP16
+    Hadamard scratch of the stream. fn writes the contiguous (m, sum(widths)) BF16 out_bf16,
+    bit-exact with the per-leaf path: rescale, exl3_gemm and bf16_unscale for each leaf."""
+    out = x.new_empty((x.shape[0], total))
+    fn(x, *leaves, suh_abs, suh_max, suh_norm, gemm_scratch(x), out, rescale_mode)
+    return out
 
 
 def m_bucket(m):
