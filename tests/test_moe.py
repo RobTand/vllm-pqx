@@ -1133,7 +1133,8 @@ def test_rdna_reprepare_resets_backend(runtime, kernels, rdna, monkeypatch):
     assert method2.rdna_bsz_max == 0 and not method2._ready and not layer2._pqx_ready
 
 
-@pytest.mark.parametrize("value", [0, -1.0, True, False, math.nan, math.inf, 1e-45, 1e40, "10.0", "conflict"])
+@pytest.mark.parametrize("value", [0, -1.0, True, False, math.nan, math.inf, 1e-45, 1e-10, 1e-5, 65520.0, 1e5, 1e40,
+                                   "10.0", [10.0], "conflict"])
 def test_invalid_swiglu_limit(runtime, tmp_path, value):
     cfg = configured(runtime, write(tmp_path, expert_data()))
     layer = runtime.experts()
@@ -1231,3 +1232,32 @@ def test_swiglu_limit(runtime, kernels, rdna, gated, monkeypatch, owner, path):
     gate = torch.linspace(-30, 30, 60001, dtype=torch.float64)
     gap = (nn.functional.silu(gate).clamp(max=10) - nn.functional.silu(gate.clamp(max=10))).abs().max()
     assert gap <= 10.0 / (1.0 + math.exp(10.0)) + 1e-6
+
+
+def test_swiglu_limit_fp16_range_and_pre_silu_contract(runtime):
+    # Exact FP16 normal boundaries are accepted; non-exact FP32 values round to the FP16 kernel threshold.
+    for raw, expected in ((2.0**-14, 2.0**-14), (10.0001, 10.0), (65504.0, 65504.0)):
+        layer = runtime.experts()
+        layer.swiglu_limit = raw
+        method = make_method(layer)
+        method.bind(layer)
+        assert method.swiglu_limit == expected and method.act_limit == expected
+    # Values that underflow to 0 or overflow to inf in FP16 (rdna_moe / prefill) are refused.
+    for bad in (1e-10, 1e-5, 65520.0, 1e5):
+        layer = runtime.experts()
+        layer.swiglu_limit = bad
+        with pytest.raises(ValueError, match="invalid swiglu_limit"):
+            make_method(layer).bind(layer)
+    # Explicitly pin the documented post-SiLU vs pre-SiLU contract (exact for g <= L; 1 BF16 ULP at L=10; large at L=1).
+    g10 = torch.linspace(-30, 30, 60001, dtype=torch.float64)
+    post10 = nn.functional.silu(g10).clamp(max=10.0)
+    pre10 = nn.functional.silu(g10.clamp(max=10.0))
+    assert torch.equal(post10[g10 <= 10.0], pre10[g10 <= 10.0])
+    assert (post10 - pre10).min().item() >= 0.0
+    assert (post10 - pre10).max().item() <= 10.0 / (1.0 + math.exp(10.0)) + 1e-12
+    g_edge, u_edge = torch.tensor(20.0), torch.tensor(9.875)
+    post_bf16 = (nn.functional.silu(g_edge).clamp(max=10.0) * u_edge.clamp(-10.0, 10.0)).bfloat16().item()
+    pre_bf16 = (nn.functional.silu(g_edge.clamp(max=10.0)) * u_edge.clamp(-10.0, 10.0)).bfloat16().item()
+    assert post_bf16 == 99.0 and pre_bf16 == 98.5
+    gap1 = (nn.functional.silu(torch.tensor(20.0)).clamp(max=1.0) - nn.functional.silu(torch.tensor(1.0))).item()
+    assert gap1 > 0.26

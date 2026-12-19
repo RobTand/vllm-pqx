@@ -22,7 +22,7 @@ _INPUT_DTYPES = (torch.half, torch.bfloat16)
 MTILE_T1, MTILE_T2, FUSED_ROWS = 16, 32, 256
 _MOE_SLAB_BYTES, _MOE_SLAB_ALIGN = 128 * 1024 * 1024, 256
 _OFF = ("0", "false", "no", "off")
-_F32_MIN, _F32_MAX = torch.finfo(torch.float32).tiny, torch.finfo(torch.float32).max
+_F16_MIN, _F16_MAX = torch.finfo(torch.float16).tiny, torch.finfo(torch.float16).max
 
 
 def _local_id(layer, expert_id):
@@ -90,19 +90,27 @@ def _half(t):
 
 
 def _swiglu_limit(prefix, value):
-    """Return a swiglu_limit as the FP32 act_limit of the native kernels, or refuse it.
+    """Return a swiglu_limit as the FP16-representable float act_limit of the native kernels, or refuse it.
 
-    Each kernel computes min(silu(g), limit) * clamp(u, -limit, limit). A limit that rounds to 0 or a subnormal
-    in FP32 would turn the clamp off or make it meaningless, and one that rounds to inf would clamp nothing.
-    Models that clamp g before the SiLU get gate values that differ by at most limit / (1 + exp(limit)):
-    4.5e-4 at limit 10, below 1/16 of the FP16 and BF16 ULP at 10."""
-    try:
-        f32 = struct.unpack("<f", struct.pack("<f", value))[0]
-    except (OverflowError, struct.error):
-        f32 = math.nan
-    if type(value) not in (int, float) or not _F32_MIN <= f32 <= _F32_MAX:
+    All four native MoE kernels (exl3_moe_coop, rdna_moe, MixedRateMoEPlan/OptionBMoePlan, and exl3_moe prefill)
+    apply a post-SiLU clamp: min(silu(g), limit) * clamp(u, -limit, limit). Because rdna_moe and exl3_moe prefill
+    cast act_limit to FP16, requiring a normal finite positive FP16 value ensures no kernel silently underflows
+    act_limit to 0 (disabling clamping) or overflows it to inf, and keeps decode and prefill thresholds identical.
+
+    Pre-SiLU qualification: models that clamp before SiLU compute silu(min(g, limit)) * clamp(u, -limit, limit).
+    For g <= limit the two agree exactly; for g > limit, 0 <= min(silu(g), limit) - silu(min(g, limit))
+    <= limit / (1 + exp(limit)) (at limit=10.0, <= 4.54e-4 on the gate, which can move gate * up by 1 BF16 ULP,
+    e.g. 99.0 vs 98.5 at g=20, u=9.875). At small limits (e.g. limit=1.0, gap ~0.269) the two diverge substantially;
+    models requiring exact pre-SiLU clamping there need a pre-SiLU native kernel."""
+    if type(value) not in (int, float):
         raise ValueError(f"{prefix} invalid swiglu_limit {value!r}")
-    return f32
+    try:
+        f16 = struct.unpack("<e", struct.pack("<e", value))[0]
+    except OverflowError:
+        f16 = math.nan
+    if not _F16_MIN <= f16 <= _F16_MAX:
+        raise ValueError(f"{prefix} invalid swiglu_limit {value!r}")
+    return f16
 
 
 def _outside_capture(message="PQX MoE plan creation requires execution outside CUDA graph capture"):

@@ -53,6 +53,13 @@ See [third-party notices](THIRD_PARTY_NOTICES.md).
   one GPU architecture each. Multi-architecture, ROCm and Metal builds
   for mixed-rate MoE are unavailable. The plugin reports
   `get_min_capability() == 80`. MPS does not support `.double()`.
+  `PqxMoEMethod` supports `swiglu_limit` for normal finite positive FP16
+  values (`2**-14` to `65504.0`), matching the FP16 cast in `rdna_moe` and
+  prefill. All four native MoE kernels apply a post-SiLU clamp
+  (`min(silu(g), L) * clamp(u, -L, L)`), which matches pre-SiLU clamping
+  exactly for `g <= L` and differs by at most `L / (1 + exp(L))` on the gate
+  for `g > L` (`<= 4.54e-4` at `L = 10`, up to 1 BF16 ULP in `gate * up`,
+  larger at small `L`).
 - The reader rejects `rtq2`, `period16_mask`, `arbitrary_period16_mask` and
   `split_gate_up_k` capability requests. Call
   `config.verify_complete_consumption(model)` after loading to check model
