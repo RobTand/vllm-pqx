@@ -1,5 +1,7 @@
 """PQX routed experts for vLLM. The router supplies global expert IDs."""
 
+import math
+
 import torch
 from torch import nn
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import FusedMoEMethodBase
@@ -7,7 +9,7 @@ from vllm.model_executor.utils import set_weight_attrs
 
 from . import ops
 from ._runtime import env_with_fallback, recommend_moe_backend
-from .spec_ext import DEFAULT_TRELLIS_ROTATION, PAD_TO, QUANT_FORMAT_EXL3, QUANT_FORMAT_MUL1
+from .spec_ext import DEFAULT_TRELLIS_ROTATION, PAD_TO, QUANT_FORMAT_EXL3, QUANT_FORMAT_MUL1, TILE
 from .tp_spans import require_tp
 
 # Both native MoE kernels implement tanh-approximate GELU (not exact erf GELU).
@@ -15,6 +17,7 @@ _ACTIVATIONS = {"silu": (0, "silu", True), "gelu_tanh": (1, "gelu", True),
                 "relu2_no_mul": (2, "relu2", False)}
 _PLANES = ("trellis", "suh", "svh")
 MTILE_T1, MTILE_T2, FUSED_ROWS = 16, 32, 256
+_MOE_SLAB_BYTES, _MOE_SLAB_ALIGN = 128 * 1024 * 1024, 256
 
 
 def _local_id(layer, expert_id):
@@ -25,6 +28,35 @@ def _local_id(layer, expert_id):
 def _keep(layer, name, tensor):
     layer.register_buffer("_pqx_moe_" + name, tensor, persistent=False)
     return tensor
+
+
+def _align_up(nbytes):
+    return -(-nbytes // _MOE_SLAB_ALIGN) * _MOE_SLAB_ALIGN
+
+
+class _MoESlabArena:
+    """Carve 256 B aligned expert planes from a few device slabs instead of one tensor per plane.
+
+    A slab holds at most _MOE_SLAB_BYTES unless one plane needs more. The last slab holds only
+    the planned remainder. The layer keeps each slab as a non-persistent buffer."""
+
+    def __init__(self, layer, planned_bytes):
+        self.layer, self.remaining, self.slabs, self.offset, self.end = layer, planned_bytes, [], 0, 0
+
+    def __call__(self, shape, dtype, device):
+        nbytes = math.prod(shape) * dtype.itemsize
+        need = _align_up(nbytes)
+        if not self.slabs or self.slabs[-1].device != device or self.offset + need > self.end:
+            cap = max(min(self.remaining, _MOE_SLAB_BYTES), need)
+            slab = torch.empty(cap + _MOE_SLAB_ALIGN, dtype=torch.uint8, device=device)
+            self.offset = -slab.data_ptr() % _MOE_SLAB_ALIGN
+            self.end = self.offset + cap
+            self.layer.register_buffer(f"_pqx_moe_slab_{len(self.slabs)}", slab, persistent=False)
+            self.slabs.append(slab)
+        raw = self.slabs[-1][self.offset:self.offset + nbytes]
+        self.offset += need
+        self.remaining -= need
+        return raw.view(dtype).view(shape)
 
 
 def _outside_capture(message="PQX MoE plan creation requires execution outside CUDA graph capture"):
@@ -153,11 +185,22 @@ class PqxMoEMethod(FusedMoEMethodBase):
             for kind in kinds:
                 params[group, kind] = ops.WIRE_DTYPES[kind]
         layer._pqx_ready = False
-        self.loaded = set()
+        self.loaded, self._plane_views = set(), {}
+        planned = sum(_align_up(math.prod(self._plane_shape(role, plane, e)) * ops.WIRE_DTYPES[plane].itemsize)
+                      for e in range(self.global_num_experts) if _local_id(layer, e) != -1
+                      for role in self.roles for plane in _PLANES)
+        self._arena = _MoESlabArena(layer, planned)
         for (group, kind), dtype in params.items():
             param = nn.Parameter(torch.empty(0, dtype=dtype), requires_grad=False)
             set_weight_attrs(param, {"weight_loader": self._loader(layer, group, kind)})
             layer.register_parameter(f"{group}_{kind}", param)
+
+    def _plane_shape(self, role, plane, expert):
+        """Local (TP-sliced) shape of one normalized expert plane."""
+        d, n = (self.inter, self.hi) if role == "w2" else (self.hi, self.inter)
+        if plane == "trellis":
+            return d // TILE, n // TILE, int(TILE * self.shards[role, expert][0].bits_per_weight)
+        return (d,) if plane == "suh" else (n,)
 
     def _loader(self, layer, group, kind):
         def weight_loader(param, loaded_weight, weight_name="", shard_id=None, expert_id=None, return_success=False):
@@ -180,11 +223,14 @@ class PqxMoEMethod(FusedMoEMethodBase):
                 ops.validate_mul1(loaded_weight, s.name)
             else:
                 dim = 0 if group == "w2" else 1
-                t = ops.load_shard(param, loaded_weight, s, kind, norm, dim, ((self.first, self.first + self.inter),))
+                t = ops.load_shard(param, loaded_weight, s, kind, norm, dim, ((self.first, self.first + self.inter),),
+                                   alloc=self._arena)
             if self.config:
                 self.config._record_shard(s, kind, f"{self.prefix}.{group}_{kind}", shard_id)
             if kind != "mul1":
-                _keep(layer, f"{shard_id}_{norm}_{local}", t)
+                # A plain attribute: the slab buffer owns the storage, so state_dict and named_buffers skip it.
+                self._plane_views[key] = t
+                setattr(layer, f"_pqx_moe_{shard_id}_{norm}_{local}", t)
             self.loaded.add(key)
             return True if return_success else None
         return weight_loader
@@ -214,10 +260,10 @@ class PqxMoEMethod(FusedMoEMethodBase):
         tables = {}
         for role in self.roles:
             for kind in _PLANES:
-                buffers = [getattr(layer, f"_pqx_moe_{role}_{kind}_{i}") for i in local]
-                if any(t.device != device for t in buffers):
+                views = [self._plane_views[role, kind, i] for i in local]
+                if any(t.device != device for t in views):
                     raise ValueError(f"{self.prefix} {role}_{kind} must be on {device}")
-                tables[role, kind] = torch.tensor([t.data_ptr() for t in buffers], dtype=torch.long, device=device)
+                tables[role, kind] = torch.tensor([t.data_ptr() for t in views], dtype=torch.long, device=device)
         order = ("w1", "w3" if self.gated else "w1", "w2")
         self.ptrs = {f"{p}_{k}": _keep(layer, f"{p}_{k}", tables[r, k])
                      for p, r in zip("gud", order) for k in _PLANES}

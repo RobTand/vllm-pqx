@@ -86,7 +86,8 @@ def validate_mul1(t, name):
         raise ValueError(f"{name}.mul1 invalid marker")
 
 
-def load_shard(param, t, s, kind, norm, dim, ranges):
+def load_shard(param, t, s, kind, norm, dim, ranges, *, alloc=None):
+    """Check, slice and normalize one wire shard. With alloc(shape, dtype, device), copy it into that storage."""
     def select(axis, unit):
         if len(ranges) == 1 and ranges[0] == (0, t.size(axis) * unit):
             return t
@@ -112,6 +113,8 @@ def load_shard(param, t, s, kind, norm, dim, ranges):
             t = select(0, unit)
         if unit == TILE:
             t = unpack_bitfield_signs(t)
+    if alloc is not None and kind != "mul1":
+        return alloc(t.shape, t.dtype, param.device).copy_(t)
     if t.device != param.device:
         t = t.to(device=param.device)
     if not t.is_contiguous():

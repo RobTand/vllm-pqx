@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import struct
 import sys
 from types import SimpleNamespace
@@ -740,3 +741,99 @@ def test_expert_writes(runtime, tmp_path, kernels):
     load(layer, method)
     assert cfg.written_keys.keys() == expert_data().keys()
     cfg.verify_complete_consumption(layer, require_writes=True)
+
+
+SLAB = "_pqx_moe_slab_"
+PLANES = ("trellis", "suh", "svh")
+
+
+def aligned(nbytes):
+    return -(-nbytes // 256) * 256
+
+
+def slab_owners(layer, method):
+    """Map each slab index to the (start, end, key) byte spans of the planes it holds."""
+    slabs = [b for name, b in layer.named_buffers() if name.startswith(SLAB)]
+    owners = {}
+    for key, view in method._plane_views.items():
+        start = view.data_ptr()
+        end = start + view.numel() * view.element_size()
+        hits = [i for i, b in enumerate(slabs) if b.data_ptr() <= start and end <= b.data_ptr() + b.numel()]
+        assert len(hits) == 1 and start % 256 == 0 and view.is_contiguous(), key
+        assert view.untyped_storage().data_ptr() == slabs[hits[0]].untyped_storage().data_ptr()
+        assert getattr(layer, "_pqx_moe_{}_{}_{}".format(*key)) is view
+        owners.setdefault(hits[0], []).append((start, end, key))
+    for spans in owners.values():
+        spans.sort()
+        assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:]))
+    names = {name for name, _ in layer.named_buffers(remove_duplicate=False)} | layer.state_dict().keys()
+    assert not any(re.fullmatch(r"_pqx_moe_w[123]_(trellis|suh|svh)_[0-9]+", name) for name in names)
+    assert not any(name.startswith(SLAB) for name in layer.state_dict())
+    return slabs, owners
+
+
+def check_tables(method):
+    order = ("w1", "w3" if method.gated else "w1", "w2")
+    for prefix, role in zip("gud", order):
+        for plane in PLANES:
+            views = [method._plane_views[role, plane, i] for i in range(method.local_num_experts)]
+            assert method.ptrs[f"{prefix}_{plane}"].tolist() == [v.data_ptr() for v in views]
+
+
+@pytest.mark.parametrize("case", ["uniform", "mixed", "tp", "ep", "gateless"])
+def test_slab_arena(runtime, kernels, case):
+    layer = runtime.experts(4, expert_map=[1, -1, 0, -1]) if case == "ep" else runtime.experts()
+    rates = MIXED if case == "mixed" else UNIFORM * (2 if case == "ep" else 1)
+    names, legacy = DEFAULT, case == "gateless"
+    if case == "tp":
+        layer.moe_config.tp_size, layer.moe_config.tp_rank = 2, 1
+    if legacy:
+        layer.moe_config.activation = SimpleNamespace(value="relu2_no_mul")
+        layer.moe_config.is_act_and_mul = False
+        names = ("up_proj", None, "down_proj")
+    method = make_method(layer, rates, names, legacy=legacy)
+    load(layer, method, rates, legacy=legacy)
+    roles = ("w1", "w2") if legacy else ("w1", "w3", "w2")
+    assert method._plane_views.keys() == {(r, p, i) for r in roles for p in PLANES for i in range(2)}
+    slabs, owners = slab_owners(layer, method)
+    # One slab sized to the planned bytes, with no tail beyond the alignment pad.
+    assert len(slabs) == 1 and slabs[0].numel() == 256 + sum(aligned(e - s) for s, e, _ in owners[0])
+    check_tables(method)
+
+
+def test_slab_buffer_count(runtime, kernels):
+    layer = runtime.experts(32)
+    rates = UNIFORM * 16
+    method = make_method(layer, rates)
+    load(layer, method, rates)
+    slabs, owners = slab_owners(layer, method)
+    assert len(slabs) == 1 and len(owners[0]) == len(method._plane_views) == 32 * 3 * len(PLANES)
+    check_tables(method)
+    small = runtime.experts()
+    load(small, make_method(small))
+    # The buffer count does not grow with the expert count.
+    assert len(dict(layer.named_buffers())) == len(dict(small.named_buffers()))
+
+
+def test_slab_chunks(runtime, kernels, monkeypatch):
+    from vllm_pqx import moe
+
+    monkeypatch.setattr(moe, "_MOE_SLAB_BYTES", 4096)
+    layer = runtime.experts()
+    method = make_method(layer)
+    load(layer, method)
+    slabs, owners = slab_owners(layer, method)
+    assert len(slabs) > 1 and sorted(owners) == list(range(len(slabs)))
+    trellis = torch.arange(3072, dtype=torch.int32).short().view(8, 8, 48)
+    scale = torch.arange(129, dtype=torch.half)[1:]
+    for i, spans in owners.items():
+        cap, used = slabs[i].numel() - 256, sum(aligned(e - s) for s, e, _ in spans)
+        assert used <= cap <= max(4096, used)
+        if any(key[1] == "trellis" for _, _, key in spans):
+            # A 6144 B plane exceeds the slab size and gets a dedicated slab of its exact size.
+            assert len(spans) == 1 and cap == used == 6144
+        for _, _, key in spans:
+            assert torch.equal(method._plane_views[key], trellis if key[1] == "trellis" else scale)
+    # The final slab holds only the planned remainder.
+    assert slabs[-1].numel() - 256 == sum(aligned(e - s) for s, e, _ in owners[len(slabs) - 1])
+    check_tables(method)
