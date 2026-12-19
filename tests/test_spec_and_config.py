@@ -1489,6 +1489,28 @@ def test_json_large_integers(fast_json):
     assert obj == json.loads(text) and type(obj["a"]) is int and type(obj["b"]) is int
 
 
+@pytest.mark.parametrize("encode", ["str", "utf-8"])
+def test_json_duplicate_before_deep_nesting(fast_json, encode):
+    depth = sys.getrecursionlimit() + 50
+    while depth <= 65536:
+        deep = "[" * depth + "]" * depth
+        try:
+            json.loads(deep)
+        except RecursionError:
+            break
+        depth *= 2
+    else:
+        pytest.fail("json.loads did not hit RecursionError")
+    dup = '{"a": {"k": 1, "k": 2}, "b": ' + deep + "}"
+    only_deep = '{"b": ' + deep + "}"
+    if encode != "str":
+        dup, only_deep = dup.encode(encode), only_deep.encode(encode)
+    with pytest.raises(ValueError, match=r"^duplicate key k$"):
+        spec_ext._json(dup)
+    with pytest.raises(RecursionError):
+        spec_ext._json(only_deep)
+
+
 def test_valid_shape():
     assert spec_ext.valid_shape([]) and spec_ext.valid_shape([0, 3])
     for bad in ((1, 2), [1, -1], [1, True], [1.0], None, "12"):
@@ -1604,3 +1626,38 @@ def test_expert_index(runtime, tmp_path):
     assert cfg._expert_index is index and list(cfg._expert_group("model.layers.0.mlp.experts")) == names[:3]
     cfg.apply_vllm_mapper(runtime.mapper(orig_to_new_prefix={"model.": "language_model.model."}))
     assert check() is not index and not cfg._expert_group("model.layers.0.mlp.experts")
+
+
+def test_expert_index_linear_memory(runtime, tmp_path):
+    deep = "a" + ".0" * 500 + ".p"
+    # Non-lexicographic checkpoint order (10 before 2 before 1) plus "/" and "-" boundary siblings.
+    names = ["a.0.10.p", "a.0.2.p", "a.0.1.p", "a-1.0.p", "a/0.p", "a..0.p", deep]
+    data = {}
+    for name in names:
+        data |= dense(name)
+    cfg = configured(runtime, write(tmp_path, data))
+    leaves = cfg.checkpoint.leaves
+    assert list(cfg._expert_group("a")) == ["a.0.10.p", "a.0.2.p", "a.0.1.p", deep]
+    assert list(cfg._expert_group("a.0")) == ["a.0.10.p", "a.0.2.p", "a.0.1.p", deep]
+    assert list(cfg._expert_group("a" + ".0" * 250)) == [deep]
+    assert cfg._expert_group("a" + ".0" * 500) == {}
+    assert cfg._expert_group("a-") == {}
+    assert cfg._expert_group("a/") == {}
+    for prefix in ("a", "a.0", "a.", "a" + ".0" * 250, "a" + ".0" * 500, "a-", "a/"):
+        assert list(cfg._expert_group(prefix).items()) == list(scan_experts(leaves, prefix).items()), prefix
+
+    # The cached index must retain O(total leaf chars) string storage, not O(components^2) prefix copies.
+    seen, retained, stack = set(), 0, [cfg._expert_index[1:]]
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, str):
+            retained += len(cur)
+        elif isinstance(cur, dict):
+            stack.extend(cur.keys())
+            stack.extend(cur.values())
+        elif isinstance(cur, (list, tuple, set, frozenset)):
+            stack.extend(cur)
+    assert retained <= sum(map(len, leaves))

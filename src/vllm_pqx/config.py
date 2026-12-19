@@ -1,5 +1,6 @@
 """Resolve individual checkpoint leaves before vLLM stacks their weights."""
 
+import bisect
 import os
 from dataclasses import dataclass, replace
 
@@ -470,17 +471,25 @@ class PqxConfig(QuantizationConfig):
         """Return the expert leaves of prefix in checkpoint order: each leaf below prefix if its last
         component is experts, else each leaf whose next component after prefix is a number.
 
-        One pass indexes every leaf under each prefix that matches it, so each MoE layer costs a lookup,
-        not a scan of all leaves. A renamed checkpoint has a new leaves dict, which rebuilds the index."""
+        A sorted list of the existing leaf names keeps index memory O(len(leaves)) with no copied
+        prefix strings, and bisect narrows each lookup to names starting with prefix + '.'. A renamed
+        checkpoint has a new leaves dict, which rebuilds the index."""
         leaves = self.checkpoint.leaves
         if self._expert_index is None or self._expert_index[0] is not leaves:
-            index = {}
-            for n in leaves:
-                start, dot = 0, n.find(".")
-                while dot != -1:  # n[:dot] is a candidate prefix and n[start:dot] its last component.
-                    end = n.find(".", dot + 1)
-                    if n[start:dot] == "experts" or n[dot + 1:end if end != -1 else None].isdigit():
-                        index.setdefault(n[:dot], []).append(n)
-                    start, dot = dot + 1, end
-            self._expert_index = leaves, index
-        return {n: leaves[n] for n in self._expert_index[1].get(prefix, ())}
+            self._expert_index = leaves, sorted(leaves), {n: i for i, n in enumerate(leaves)}
+        _, names, order = self._expert_index
+        base = prefix + "."
+        lo = bisect.bisect_left(names, base)
+        hi = bisect.bisect_left(names, prefix + "/")  # ord("/") == ord(".") + 1: exact startswith(base) range.
+        if lo == hi:
+            return {}
+        if prefix.rsplit(".", 1)[-1] == "experts":
+            matched = names[lo:hi]
+        else:
+            start = len(base)
+            matched = [n for n in names[lo:hi]
+                       if n[start:None if (dot := n.find(".", start)) < 0 else dot].isdigit()]
+            if not matched:
+                return {}
+        matched.sort(key=order.__getitem__)
+        return {n: leaves[n] for n in matched}

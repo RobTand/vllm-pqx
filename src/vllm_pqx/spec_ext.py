@@ -123,7 +123,7 @@ def _fast_loads(data):
         _ORJSON = loads
     try:
         return json.loads(data, parse_constant=_reject_constant) if _ORJSON is None else _ORJSON(data)
-    except ValueError:
+    except (ValueError, RecursionError):
         return _UNSET
 
 
