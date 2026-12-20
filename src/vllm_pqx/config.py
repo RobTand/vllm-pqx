@@ -135,6 +135,7 @@ class PqxConfig(QuantizationConfig):
         self._claimed_modules = set()
         self._warm_keys = set()
         self._warm_moe_keys = set()
+        self._warm_rdna_devices = set()
         self._checked = self._tied = False
 
     @staticmethod

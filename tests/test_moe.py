@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import struct
 import sys
 from types import SimpleNamespace
@@ -269,7 +270,7 @@ def kernels(monkeypatch):
         def run(self, x, sel, rw, out, mode):
             assert x.dtype == rw.dtype == torch.half and sel.dtype == torch.long
             assert out.dtype == torch.float32 and out.shape == x.shape
-            calls.runs.append((sel, mode))
+            calls.runs.append((sel, mode, out))
             out.copy_(x)
 
     monkeypatch.setitem(sys.modules, "pqx_ext", SimpleNamespace(
@@ -285,6 +286,10 @@ def test_backend_recommendations():
     ext = SimpleNamespace(recommend_moe_backend=lambda mixed: "optionb" if mixed else "rdna_moe")
     assert recommend_moe_backend(False, ext=ext) == "stock_coop"
     ext.rdna_moe = object
+    assert recommend_moe_backend(False, ext=ext) == "stock_coop"
+    ext.rdna_moe_fits = ext.rdna_moe_prewarm = object
+    assert recommend_moe_backend(False, ext=ext) == "rdna_moe"
+    ext.rdna_moe_prewarm = True
     assert recommend_moe_backend(False, ext=ext) == "stock_coop"
     assert recommend_moe_backend(True, ext=ext) == "optionb"
     ext.recommend_moe_backend = lambda mixed: "optionb"
@@ -302,7 +307,8 @@ def test_backend_recommendations():
 @pytest.mark.parametrize("backend,mixed", [("stock_coop", False), ("rdna_moe", False), ("optionb", True)])
 def test_backend_override(monkeypatch, backend, mixed):
     monkeypatch.setenv("PQX_MOE_BACKEND", backend)
-    ext = SimpleNamespace(rdna_moe=object, recommend_moe_backend=lambda mixed: pytest.fail("override ignored"))
+    ext = SimpleNamespace(rdna_moe=object, rdna_moe_fits=object, rdna_moe_prewarm=object,
+                          recommend_moe_backend=lambda mixed: pytest.fail("override ignored"))
     assert recommend_moe_backend(mixed, ext=ext) == backend
     with pytest.raises(NotImplementedError if mixed else ValueError, match=backend):
         recommend_moe_backend(not mixed, ext=ext)
@@ -313,19 +319,26 @@ def test_backend_refusals(runtime, kernels, monkeypatch):
     with pytest.raises(ValueError, match="PQX_MOE_BACKEND"):
         recommend_moe_backend(False)
     monkeypatch.setenv("PQX_MOE_BACKEND", "rdna_moe")
-    with pytest.raises(NotImplementedError, match="callable rdna_moe"):
+    with pytest.raises(NotImplementedError, match="callable rdna_moe, rdna_moe_fits, rdna_moe_prewarm"):
         recommend_moe_backend(False, ext=SimpleNamespace(rdna_moe=True))
-    sys.modules["pqx_ext"].rdna_moe = object
-    sys.modules["pqx_ext"].recommend_moe_backend = lambda mixed: "optionb" if mixed else "rdna_moe"
+    ext = sys.modules["pqx_ext"]
+    ext.rdna_moe = object
+    ext.recommend_moe_backend = lambda mixed: "optionb" if mixed else "rdna_moe"
+    # A CUDA build exports no rdna_moe_fits or rdna_moe_prewarm, so the explicit request fails closed.
     layer = runtime.experts()
-    with pytest.raises(NotImplementedError, match="set PQX_MOE_BACKEND=stock_coop"):
+    with pytest.raises(NotImplementedError, match="callable rdna_moe_fits, rdna_moe_prewarm"):
+        load(layer, make_method(layer))
+    assert not layer._pqx_ready and not kernels.coop
+    ext.rdna_moe_fits, ext.rdna_moe_prewarm = (lambda *args: False), (lambda device: None)
+    layer = runtime.experts()
+    with pytest.raises(ValueError, match="cannot serve this layer: rdna_moe_fits rejects every batch"):
         load(layer, make_method(layer))
     assert not layer._pqx_ready and not kernels.coop
     monkeypatch.delenv("PQX_MOE_BACKEND")
     auto_layer = runtime.experts()
     auto_method = make_method(auto_layer)
     load(auto_layer, auto_method)
-    assert auto_layer._pqx_ready and auto_method.moe_backend == "stock_coop"
+    assert auto_layer._pqx_ready and auto_method.moe_backend == "stock_coop" and not auto_method.rdna_bsz_max
 
 
 @pytest.mark.parametrize("fmt", ["rtq1", "mul1"])
@@ -707,7 +720,7 @@ def test_invalid_shapes(runtime):
     with pytest.raises(ValueError, match="shape"):
         create(layer, make_method(layer))
     layer = runtime.experts(expert_map=[0, 0])
-    with pytest.raises(ValueError, match="duplicate"):
+    with pytest.raises(ValueError, match="expert map"):
         load(layer, make_method(layer))
 
 
@@ -740,3 +753,362 @@ def test_expert_writes(runtime, tmp_path, kernels):
     load(layer, method)
     assert cfg.written_keys.keys() == expert_data().keys()
     cfg.verify_complete_consumption(layer, require_writes=True)
+
+
+SLAB = "_pqx_moe_slab_"
+PLANES = ("trellis", "suh", "svh")
+
+
+def aligned(nbytes):
+    return -(-nbytes // 256) * 256
+
+
+def slab_owners(layer, method):
+    """Map each slab index to the (start, end, key) byte spans of the planes it holds."""
+    slabs = [b for name, b in layer.named_buffers() if name.startswith(SLAB)]
+    owners = {}
+    for key, view in method._plane_views.items():
+        start = view.data_ptr()
+        end = start + view.numel() * view.element_size()
+        hits = [i for i, b in enumerate(slabs) if b.data_ptr() <= start and end <= b.data_ptr() + b.numel()]
+        assert len(hits) == 1 and start % 256 == 0 and view.is_contiguous(), key
+        assert view.untyped_storage().data_ptr() == slabs[hits[0]].untyped_storage().data_ptr()
+        assert getattr(layer, "_pqx_moe_{}_{}_{}".format(*key)) is view
+        owners.setdefault(hits[0], []).append((start, end, key))
+    for spans in owners.values():
+        spans.sort()
+        assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:]))
+    names = {name for name, _ in layer.named_buffers(remove_duplicate=False)} | layer.state_dict().keys()
+    assert not any(re.fullmatch(r"_pqx_moe_w[123]_(trellis|suh|svh)_[0-9]+", name) for name in names)
+    assert not any(name.startswith(SLAB) for name in layer.state_dict())
+    return slabs, owners
+
+
+def check_tables(method):
+    order = ("w1", "w3" if method.gated else "w1", "w2")
+    for prefix, role in zip("gud", order):
+        for plane in PLANES:
+            views = [method._plane_views[role, plane, i] for i in range(method.local_num_experts)]
+            assert method.ptrs[f"{prefix}_{plane}"].tolist() == [v.data_ptr() for v in views]
+
+
+@pytest.mark.parametrize("case", ["uniform", "mixed", "tp", "ep", "gateless"])
+def test_slab_arena(runtime, kernels, case):
+    layer = runtime.experts(4, expert_map=[1, -1, 0, -1]) if case == "ep" else runtime.experts()
+    rates = MIXED if case == "mixed" else UNIFORM * (2 if case == "ep" else 1)
+    names, legacy = DEFAULT, case == "gateless"
+    if case == "tp":
+        layer.moe_config.tp_size, layer.moe_config.tp_rank = 2, 1
+    if legacy:
+        layer.moe_config.activation = SimpleNamespace(value="relu2_no_mul")
+        layer.moe_config.is_act_and_mul = False
+        names = ("up_proj", None, "down_proj")
+    method = make_method(layer, rates, names, legacy=legacy)
+    load(layer, method, rates, legacy=legacy)
+    roles = ("w1", "w2") if legacy else ("w1", "w3", "w2")
+    assert method._plane_views.keys() == {(r, p, i) for r in roles for p in PLANES for i in range(2)}
+    slabs, owners = slab_owners(layer, method)
+    # One slab sized to the planned bytes, with no tail beyond the alignment pad.
+    assert len(slabs) == 1 and slabs[0].numel() == 256 + sum(aligned(e - s) for s, e, _ in owners[0])
+    check_tables(method)
+
+
+def test_slab_buffer_count(runtime, kernels):
+    layer = runtime.experts(32)
+    rates = UNIFORM * 16
+    method = make_method(layer, rates)
+    load(layer, method, rates)
+    slabs, owners = slab_owners(layer, method)
+    assert len(slabs) == 1 and len(owners[0]) == len(method._plane_views) == 32 * 3 * len(PLANES)
+    check_tables(method)
+    small = runtime.experts()
+    load(small, make_method(small))
+    # The buffer count does not grow with the expert count.
+    assert len(dict(layer.named_buffers())) == len(dict(small.named_buffers()))
+
+
+def test_slab_chunks(runtime, kernels, monkeypatch):
+    from vllm_pqx import moe
+
+    monkeypatch.setattr(moe, "_MOE_SLAB_BYTES", 4096)
+    layer = runtime.experts()
+    method = make_method(layer)
+    load(layer, method)
+    slabs, owners = slab_owners(layer, method)
+    assert len(slabs) > 1 and sorted(owners) == list(range(len(slabs)))
+    trellis = torch.arange(3072, dtype=torch.int32).short().view(8, 8, 48)
+    scale = torch.arange(129, dtype=torch.half)[1:]
+    for i, spans in owners.items():
+        cap, used = slabs[i].numel() - 256, sum(aligned(e - s) for s, e, _ in spans)
+        assert used <= cap <= max(4096, used)
+        if any(key[1] == "trellis" for _, _, key in spans):
+            # A 6144 B plane exceeds the slab size and gets a dedicated slab of its exact size.
+            assert len(spans) == 1 and cap == used == 6144
+        for _, _, key in spans:
+            assert torch.equal(method._plane_views[key], trellis if key[1] == "trellis" else scale)
+    # The final slab holds only the planned remainder.
+    assert slabs[-1].numel() - 256 == sum(aligned(e - s) for s, e, _ in owners[len(slabs) - 1])
+    check_tables(method)
+
+
+def test_bf16_input_clamp(runtime, kernels):
+    layer = runtime.experts()
+    method = make_method(layer)
+    load(layer, method)
+    # Every BF16 bit pattern, in decode batches of 32 rows.
+    bits = (torch.arange(65536, dtype=torch.int32) - 32768).short().view(torch.bfloat16).view(-1, 32, 128)
+    before = bits.view(torch.int16).clone()
+    ids, rw = torch.tensor([[0, 1]]).expand(32, -1), torch.ones(32, 2)
+    for x in bits:
+        method.apply(layer, x, rw, ids)
+    got = torch.cat([call[0] for call in kernels.coop]).flatten()
+    want = bits.flatten().float().clamp(-65504.0, 65504.0).half()
+    same = (got.view(torch.int16) == want.view(torch.int16)) | (got.isnan() & want.isnan())
+    assert got.dtype == torch.half and bool(same.all())
+    assert torch.equal(bits.view(torch.int16), before)
+    x = torch.ones(32, 128, dtype=torch.half)
+    method.apply(layer, x, rw, ids)
+    assert kernels.coop[-1][0] is x
+    method.apply(layer, torch._neg_view(x), rw, ids)
+    assert not kernels.coop[-1][0].is_neg() and (kernels.coop[-1][0] == -1).all()
+
+
+def test_identity_routing(runtime, kernels):
+    layer = runtime.experts()
+    method = make_method(layer)
+    load(layer, method)
+    assert method._is_identity_g2l
+    ids = torch.tensor([[0, 2], [-1, 1], [-5, 7]], dtype=torch.int32)
+    method.apply(layer, torch.ones(3, 128, dtype=torch.half), torch.ones(3, 2), ids)
+    assert kernels.coop[0][1].tolist() == [[0, -1], [-1, 1], [-1, -1]]
+
+
+@pytest.mark.parametrize("rates", [UNIFORM, MIXED])
+def test_decode_capture_safe(runtime, kernels, monkeypatch, rates):
+    from vllm_pqx import ops
+
+    layer = runtime.experts()
+    method = make_method(layer, rates)
+    load(layer, method, rates)
+    limit = method.decode_max_b if method.is_mixed else method.bsz_max
+    x = torch.ones(limit + 1, 128, dtype=torch.bfloat16)
+    ids, rw = torch.tensor([[0, 1]]).expand(limit + 1, -1), torch.ones(limit + 1, 2)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(ops, "get_ext", lambda: pytest.fail("extension lookup per step"))
+    monkeypatch.setattr(torch, "tensor", lambda *a, **k: pytest.fail("tensor built per step"))
+    for bsz in (1, limit):
+        assert method.apply(layer, x[:bsz], rw[:bsz], ids[:bsz]).shape == (bsz, 128)
+    with pytest.raises(RuntimeError, match="graph capture"):
+        method.apply(layer, x, rw, ids)
+    if method.is_mixed:
+        assert [run[2].data_ptr() for run in kernels.runs] == [method._mixed_out.data_ptr()] * 2
+    else:
+        assert len(kernels.coop) == 2
+
+
+@pytest.fixture
+def rdna(kernels):
+    """Add the three-symbol rdna_moe ABI to the fake extension. fits() accepts S <= calls.limit."""
+    calls = SimpleNamespace(runs=[], fits=[], prewarm=[], limit=64)
+
+    def fits(S, Hi, I, Ho, K_gu, cb_gu, K_d, cb_d, gated):
+        calls.fits.append((S, Hi, I, Ho, K_gu, cb_gu, K_d, cb_d, gated))
+        return S <= calls.limit
+
+    def rdna_moe(y, sel, weights, gu_trellis, gu_suh, gu_svh, d_trellis, d_suh, d_svh, g_bias, u_bias, d_bias,
+                 yh, gu, a_had, out, out_dst, K_gu, cb_gu, K_d, cb_d, act, gated, act_limit, act_limit2,
+                 min_expert, max_expert):
+        n_proj, slots, experts = 2 if gated else 1, sel.numel(), len(d_trellis)
+        assert y.dtype == weights.dtype == yh.dtype == gu.dtype == a_had.dtype == torch.half
+        assert sel.dtype == torch.long and out.dtype == out_dst.dtype == torch.float32
+        assert (g_bias, u_bias, d_bias, cb_gu, cb_d, act_limit, act_limit2) == (None, None, None, 2, 2, 0.0, 0.0)
+        assert (min_expert, max_expert) == (0, experts) and sel.shape == weights.shape == (len(y), sel.shape[1])
+        for tables, count in (((gu_trellis, gu_suh, gu_svh), n_proj * experts), ((d_trellis, d_suh, d_svh), experts)):
+            for t in tables:
+                assert t.dtype == torch.long and t.is_contiguous() and len(t) == count
+                assert all(p and p % 256 == 0 for p in t.tolist())
+        assert len(yh) >= n_proj * slots and len(gu) >= n_proj * slots and min(len(a_had), len(out)) >= slots
+        assert yh.shape[1] == out.shape[1] and gu.shape[1] == a_had.shape[1] and y.shape[1] <= yh.shape[1]
+        assert out_dst.shape == y.shape and out_dst.data_ptr() % 16 == 0
+        assert all(t.is_contiguous() for t in (y, sel, weights, yh, gu, a_had, out, out_dst))
+        spans = [(t.data_ptr(), t.data_ptr() + t.numel() * t.element_size()) for t in (y, yh, gu, a_had, out, out_dst)]
+        assert all(a[1] <= b[0] or b[1] <= a[0] for i, a in enumerate(spans) for b in spans[i + 1:])
+        calls.runs.append(SimpleNamespace(y=y, sel=sel, gate_up=(gu_trellis, gu_suh, gu_svh),
+                                          down=(d_trellis, d_suh, d_svh), yh=yh, gu=gu, out_dst=out_dst,
+                                          codes=(K_gu, K_d), act=act, gated=gated))
+        out_dst.fill_(-len(calls.runs))
+
+    ext = sys.modules["pqx_ext"]
+    ext.rdna_moe, ext.rdna_moe_fits, ext.rdna_moe_prewarm = rdna_moe, fits, calls.prewarm.append
+    ext.recommend_moe_backend = lambda mixed: "optionb" if mixed else "rdna_moe"
+    return calls
+
+
+def test_rdna_rate_codes(runtime):
+    from vllm_pqx.moe import _encode_rdna_rate
+
+    rates = (*range(1, 9), 1.5, 2.5, 3.5, 0.5, 4.5, 9)
+    assert [_encode_rdna_rate(k) for k in rates] == [*range(1, 9), 17, 18, 19, None, None, None]
+
+
+@pytest.mark.parametrize("gated", [True, False])
+@pytest.mark.parametrize("pair,codes", [((3, 3), (3, 3)), ((1.5, 2.5), (17, 18)), ((3.5, 8), (19, 8))])
+def test_rdna_moe(runtime, kernels, rdna, gated, pair, codes):
+    layer = runtime.experts()
+    names = DEFAULT
+    if not gated:
+        layer.moe_config.activation = SimpleNamespace(value="relu2_no_mul")
+        layer.moe_config.is_act_and_mul = False
+        names = ("up_proj", None, "down_proj")
+    rates = [pair] * 2
+    method = make_method(layer, rates, names, legacy=not gated)
+    load(layer, method, rates, legacy=not gated)
+    assert method.moe_backend == "rdna_moe" and method.rdna_bsz_max == method.bsz_max == 32
+    assert rdna.fits == [(64, 128, 128, 128, codes[0], 2, codes[1], 2, gated)] and rdna.prewarm == [0]
+    x = torch.ones(3, 128, dtype=torch.half)
+    out = method.apply(layer, x, torch.ones(3, 2), torch.tensor([[0, 1], [1, -1], [5, 0]]))
+    run, = rdna.runs
+    assert out.dtype == x.dtype and (out == -1).all() and not kernels.coop
+    assert run.codes == codes and run.act == method.act_id and run.gated is gated
+    assert run.sel.tolist() == [[0, 1], [1, -1], [-1, 0]]
+    gate_up = ("w1", "w3") if gated else ("w1",)
+    for table, plane in zip(run.gate_up, PLANES):
+        assert table.tolist() == [method._plane_views[r, plane, i].data_ptr() for r in gate_up for i in range(2)]
+        assert gated or table is method.ptrs["u_" + plane]
+    for table, plane in zip(run.down, PLANES):
+        assert table is method.ptrs["d_" + plane]
+    # yh and gu reuse the coop gate and up scratch, so rdna_moe adds no scratch bytes.
+    had_g, had_u, gu_g, gu_u = method.work[:4]
+    assert (run.yh.data_ptr(), run.gu.data_ptr()) == (had_g.data_ptr(), gu_g.data_ptr())
+    assert (len(run.yh), len(run.gu)) == ((2 if gated else 1) * len(had_g), (2 if gated else 1) * len(gu_g))
+    assert had_u.data_ptr() == had_g.data_ptr() + had_g.nbytes and gu_u.data_ptr() == gu_g.data_ptr() + gu_g.nbytes
+    assert run.out_dst.data_ptr() == method.work[-1].data_ptr()
+
+
+def test_rdna_tiers(runtime, kernels, rdna):
+    rdna.limit = 16
+    layer = runtime.experts()
+    method = make_method(layer)
+    load(layer, method)
+    assert (method.rdna_bsz_max, method.bsz_max) == (8, 32)
+    x = torch.ones(40, 128, dtype=torch.half)
+    ids, rw = torch.tensor([[0, 1]]).expand(40, -1), torch.ones(40, 2)
+    for bsz in (1, 8, 9, 32, 33):
+        assert method.apply(layer, x[:bsz], rw[:bsz], ids[:bsz]).shape == (bsz, 128)
+    assert [len(run.y) for run in rdna.runs] == [1, 8]
+    assert [len(call[0]) for call in kernels.coop] == [9, 32] and len(kernels.gather) == 1
+    # CUDA warm-up runs the tier that serves each capture size.
+    from vllm_pqx import ops
+    method._warm(torch.device("cpu"))
+    sizes = [m for m in ops.CAPTURE_SIZES if m <= method.bsz_max]
+    assert [len(run.y) for run in rdna.runs[2:]] == [m for m in sizes if m <= 8]
+    assert [len(call[0]) for call in kernels.coop[2:]] == [m for m in sizes if m > 8]
+
+
+def test_rdna_narrow_hidden(runtime, kernels, rdna):
+    layer = runtime.experts()
+    layer.moe_config.hidden_dim = 124
+    method = make_method(layer)
+    load(layer, method)
+    x = torch.ones(5, 124, dtype=torch.half)
+    out = method.apply(layer, x, torch.ones(5, 2), torch.tensor([[0, 1]] * 5))
+    run, = rdna.runs
+    assert out.shape == run.out_dst.shape == (5, 124) and run.out_dst.is_contiguous() and run.yh.shape[1] == 128
+    assert run.out_dst.data_ptr() == method.work[-1].data_ptr()
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_rdna_half_gemv_off(runtime, kernels, rdna, monkeypatch, explicit):
+    monkeypatch.setenv("EXL3_ROCM_HALF_GEMV", " Off ")
+    if explicit:
+        monkeypatch.setenv("PQX_MOE_BACKEND", "rdna_moe")
+    rates = [(2.5, 3)] * 2
+    layer = runtime.experts()
+    if explicit:
+        with pytest.raises(ValueError, match="EXL3_ROCM_HALF_GEMV"):
+            load(layer, make_method(layer, rates), rates)
+        assert not layer._pqx_ready
+    else:
+        method = make_method(layer, rates)
+        load(layer, method, rates)
+        assert (method.moe_backend, method.rdna_bsz_max) == ("stock_coop", 0)
+        method.apply(layer, torch.ones(1, 128, dtype=torch.half), torch.ones(1, 2), torch.tensor([[0, 1]]))
+        assert len(kernels.coop) == 1 and not rdna.runs
+    assert not rdna.fits and not rdna.prewarm
+    # Integer rates do not use the half-rate GEMV.
+    layer = runtime.experts()
+    method = make_method(layer)
+    load(layer, method)
+    assert method.moe_backend == "rdna_moe" and rdna.prewarm == [0]
+
+
+def test_rdna_prewarm(runtime, kernels, rdna, monkeypatch):
+    config = SimpleNamespace(_warm_rdna_devices=set(), _record_shard=lambda *args: None,
+                             verify_complete_consumption=lambda: None)
+    for _ in range(2):
+        layer = runtime.experts()
+        load(layer, make_method(layer, config=config))
+    assert rdna.prewarm == [0] and config._warm_rdna_devices == {0}
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    layer = runtime.experts()
+    with pytest.raises(RuntimeError, match="rdna_moe prewarm requires execution outside CUDA graph capture"):
+        load(layer, make_method(layer))
+    assert rdna.prewarm == [0] and not layer._pqx_ready
+
+
+def test_expert_map_mutation_rejected(runtime, kernels):
+    # Post-load permutation: experts loaded under [0, 1], then map swapped to [1, 0] before finalization.
+    layer = runtime.experts(2, expert_map=[0, 1])
+    method = make_method(layer, MIXED)
+    create(layer, method)
+    for e, (gu, down) in enumerate(MIXED):
+        for role, k in (("w1", gu), ("w3", gu), ("w2", down)):
+            send(layer, e, role, "trellis", torch.zeros(8, 8, int(16 * k), dtype=torch.int16))
+            send(layer, e, role, "suh", torch.ones(128, dtype=torch.half))
+            send(layer, e, role, "svh", torch.ones(128, dtype=torch.half))
+            send(layer, e, role, "mul1", torch.tensor(-2082680531, dtype=torch.int32))
+    layer.expert_map = [1, 0]
+    with pytest.raises(ValueError, match="expert map"):
+        method.process_weights_after_loading(layer)
+    assert not layer._pqx_ready and not method._ready
+    # Mid-load mutation must also fail closed.
+    layer2 = runtime.experts(2, expert_map=[0, 1])
+    method2 = make_method(layer2, MIXED)
+    create(layer2, method2)
+    layer2.expert_map = [1, 0]
+    with pytest.raises(ValueError, match="expert map"):
+        send(layer2, 0, "w1", "mul1", torch.tensor(-2082680531, dtype=torch.int32))
+
+
+def test_rdna_reprepare_resets_backend(runtime, kernels, rdna, monkeypatch):
+    # Prepare eligible layer with rdna_moe, then re-prepare with stock_coop.
+    layer = runtime.experts()
+    method = make_method(layer)
+    load(layer, method)
+    assert method.moe_backend == "rdna_moe" and method.rdna_bsz_max == 32
+    monkeypatch.setenv("PQX_MOE_BACKEND", "stock_coop")
+    method.process_weights_after_loading(layer)
+    assert method.moe_backend == "stock_coop" and method.rdna_bsz_max == 0
+    x = torch.ones(1, 128, dtype=torch.half)
+    ids, rw = torch.tensor([[0, 1]]), torch.ones(1, 2)
+    method.apply(layer, x, rw, ids)
+    assert len(kernels.coop) == 1 and not rdna.runs
+    # Re-prepare a 2.5-bit layer after disabling EXL3_ROCM_HALF_GEMV.
+    monkeypatch.delenv("PQX_MOE_BACKEND")
+    rates = [(2.5, 3)] * 2
+    layer2 = runtime.experts()
+    method2 = make_method(layer2, rates)
+    load(layer2, method2, rates)
+    assert method2.moe_backend == "rdna_moe" and method2.rdna_bsz_max == 32
+    monkeypatch.setenv("EXL3_ROCM_HALF_GEMV", "0")
+    method2.process_weights_after_loading(layer2)
+    assert method2.moe_backend == "stock_coop" and method2.rdna_bsz_max == 0
+    method2.apply(layer2, x, rw, ids)
+    assert len(kernels.coop) == 2 and not rdna.runs
+    # Explicit rdna_moe failure leaves layer unready and rdna_bsz_max == 0.
+    monkeypatch.setenv("PQX_MOE_BACKEND", "rdna_moe")
+    with pytest.raises(ValueError, match="EXL3_ROCM_HALF_GEMV"):
+        method2.process_weights_after_loading(layer2)
+    assert method2.rdna_bsz_max == 0 and not method2._ready and not layer2._pqx_ready

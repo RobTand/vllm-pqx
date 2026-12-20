@@ -772,6 +772,20 @@ def test_ple_adapter(tmp_path):
     assert len(ext.calls) == 2
 
 
+def test_ple_head_validation(monkeypatch):
+    adapter = ple_adapter(ring.validate_ple_sidecar_header(*sidecar()))
+    ext, rows, heads = RingExt(), torch.zeros(2, 5, dtype=torch.int16), torch.tensor([1, 0])
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "all", lambda *a, **k: pytest.fail("synchronizing head check"))
+        adapter.decode_rows(rows, heads, ext=ext, validate_heads=False)
+        patch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        patch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+        with pytest.raises(RuntimeError, match="validate_heads=False"):
+            adapter.decode_rows(rows, heads, ext=ext)
+        adapter.decode_rows(rows, heads, ext=ext, validate_heads=False)
+    assert len(ext.calls) == 2 and ext.calls[0][1].tolist() == [1, 0]
+
+
 def test_single_ple_table(tmp_path):
     meta, tensors = sidecar()
     del tensors[SHARD0], tensors[SHARD1]
@@ -949,9 +963,10 @@ def test_ring_dispatch(runtime, tmp_path, monkeypatch):
     decode = ring._decode
 
     def with_ext(*args):
-        return decode(*args[:-1], ext)
+        return decode(*args[:-1], ext.ngram_dequant)
 
     monkeypatch.setattr(ring, "_decode", with_ext)
+    monkeypatch.setattr(ring.EmbedRingSpec, "__post_init__", lambda self: pytest.fail("spec built per call"))
     ids = torch.tensor([[1, 1, 2]] * 8)
     result = method.embedding(layer, ids)
     assert result.shape == (8, 3, 128) and torch.equal(result[..., 0], ids.half())
@@ -992,3 +1007,26 @@ def test_ring_method_preserves_injected_extension(runtime):
     load_param(layer, "signs", torch.ones((1, 256), dtype=torch.half))
     method.process_weights_after_loading(layer)
     assert torch.equal(method.embedding(layer, torch.tensor([0])), layer.signs)
+
+
+def test_ring_custom_op_validates_dims(monkeypatch):
+    from vllm_pqx import ops
+
+    ext = RingExt()
+    decode = ring._decode
+    monkeypatch.setattr(ring, "_decode", lambda *args: decode(*args[:-1], ext.ngram_dequant))
+    ids = torch.tensor([0])
+    # hidden=256 requires 1 group, not 2; width=66 matches 2 groups at k=2 and must be rejected.
+    with pytest.raises(ValueError, match="mul1_ring"):
+        ops.pqx_ring_embedding(ids, torch.zeros((4, 66), dtype=torch.int16),
+                               torch.ones((2, 256), dtype=torch.half), 256, 2, torch.half)
+    for trellis, signs, hidden, k in (
+        (torch.zeros((4, 33), dtype=torch.int16), torch.ones((1, 256), dtype=torch.half), 256, 0),
+        (torch.zeros((4, 145), dtype=torch.int16), torch.ones((1, 256), dtype=torch.half), 256, 9),
+        (torch.zeros((4, 33), dtype=torch.int16), torch.ones((1, 256), dtype=torch.half), 0, 2),
+        (torch.zeros((4, 32), dtype=torch.int16), torch.ones((1, 256), dtype=torch.half), 256, 2),
+        (torch.zeros((33,), dtype=torch.int16), torch.ones((1, 256), dtype=torch.half), 256, 2),
+    ):
+        with pytest.raises(ValueError, match="mul1_ring"):
+            ops.pqx_ring_embedding(ids, trellis, signs, hidden, k, torch.half)
+    assert not ext.calls

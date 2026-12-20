@@ -1255,3 +1255,121 @@ def test_invalid_column_groups(runtime):
     layer.tp_size, layer.output_sizes = 4, (256, 256, 512, 512)
     with pytest.raises(ValueError, match="block_size=128"):
         create(runtime, layer, [leaf(n=1024), leaf(n=512)], widths=(64, 64, 128, 128))
+
+
+def test_rescale_norm():
+    g = torch.Generator().manual_seed(0)
+    x = (torch.randn(4, 256, generator=g) * 2.**20).bfloat16()
+    su = torch.rand(256, generator=g) * 100
+    top = su.amax().clamp(min=1.0)
+    y, scale = ops.bf16_safe_rescale(x, su, top)
+    y2, scale2 = ops.bf16_safe_rescale(x, su, top, suh_norm=su / top)
+    assert torch.equal(y, y2) and all(map(torch.equal, scale, scale2))
+
+
+def test_direct_decode(runtime, rates_ext, monkeypatch):
+    layer = runtime.linear.MergedColumnParallelLinear()
+    specs = [leaf(3), extended_leaf()]
+    method = create(runtime, layer, specs)
+    u, v = (torch.arange(128).remainder(mod).half() + 1 for mod in (3, 5))
+    gemm, seen = rates_ext.exl3_gemm, []
+
+    def record(x, b, c, su, scratch, sv, *rest):
+        seen.append((x.data_ptr() % 16, scratch.data_ptr()))
+        gemm(x, b, c, su, scratch, sv, *rest)
+
+    monkeypatch.setattr(rates_ext, "exl3_gemm", record)
+    load(layer, specs[0], 0)
+    load(layer, specs[1], 1, scales=(u, v))
+    method.process_weights_after_loading(layer)
+    # The CPU suite cannot reach the CUDA branch, so select it on the fakes.
+    method._is_cuda = True
+    for name in ("pqx_gemm_fwd", "pqx_ext_rates_fwd", "get_ext"):
+        monkeypatch.setattr(ops, name, lambda *a: pytest.fail("dispatch on the direct path"))
+    base = torch.arange(144 * 128).reshape(144, 128).remainder(7).half()
+    misaligned = torch.empty(144 * 128 + 1, dtype=torch.half)[1:].view(144, 128).copy_(base)
+    for x in (base[:2], torch._neg_view(-base[:8]), misaligned):
+        y = method.apply(layer, x)
+        assert y.dtype == torch.half and (y[:, :128] == 3).all()
+        assert torch.equal(y[:, 128:], extended_expected(rates_ext, base[:len(x)], u, v))
+    assert {offset for offset, _ in seen} == {0}
+    assert {ptr for _, ptr in seen} == {ops._GEMM_SCRATCH[torch.device("cpu"), 0].data_ptr()}
+    assert rates_ext.plans[-1].calls == [("gemv", 2, torch.half), ("gemv", 8, torch.half)] + [
+        ("mma", 16, torch.half)] * 9
+
+
+def test_compiled_decode_uses_registered_ops(runtime, rates_ext, monkeypatch):
+    layer = runtime.linear.MergedColumnParallelLinear()
+    specs = [leaf(3), extended_leaf()]
+    method = create(runtime, layer, specs)
+    load(layer, specs[0], 0)
+    load(layer, specs[1], 1)
+    method.process_weights_after_loading(layer)
+    method._is_cuda = True
+    calls = []
+
+    def op(name):
+        def run(x, *args):
+            calls.append(name)
+            return torch.zeros(len(x), 128, dtype=torch.half)
+        return run
+
+    names = ("pqx_gemm_fwd", "pqx_int8_prefill", "pqx_fp16_prefill", "pqx_ext_rates_fwd")
+    monkeypatch.setattr(torch.ops, "vllm", SimpleNamespace(**{n: op(n) for n in names}), raising=False)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+
+    class Unread:
+        """A row limit that fails when compared: tracing must not guard the batch size."""
+        def __ge__(self, other):
+            pytest.fail("batch size compared while compiling")
+        __le__ = __gt__ = __lt__ = __ge__
+
+    monkeypatch.setattr(ops, "MAX_DECODE_ROWS", Unread())
+    assert method.apply(layer, torch.ones(2, 128, dtype=torch.half)).shape == (2, 256)
+    prefill = "pqx_int8_prefill" if method.plan[0].prefill == "int8" else "pqx_fp16_prefill"
+    assert calls == [prefill, "pqx_ext_rates_fwd"]
+    assert not rates_ext.calls and not rates_ext.plans[-1].calls
+
+
+def test_ext_rates_handle_args(rates_ext):
+    b = torch.zeros(8, 8, 72, dtype=torch.int16)
+    u = torch.ones(128, dtype=torch.half)
+    handle = ops.prepare_ext_rates(b, u, u, 4.5, 128, 111, sides="in_out")
+    assert (handle.gemv_limit, handle.rotate_in, handle.rotate_out, handle.out_pad) == (8, True, True, 128)
+    x = torch.ones(2, 128, dtype=torch.half)
+    for out_n, sides, wide in ((128, "in_out", False), (111, "in_only", False), (111, "in_out", True)):
+        with pytest.raises(ValueError, match="serves"):
+            ops.pqx_ext_rates_fwd(x, u, u, out_n, sides, False, wide, handle.plan_id)
+    assert not rates_ext.plans[-1].calls
+
+
+def test_direct_decode_rejects_wrong_device(runtime, rates_ext):
+    layer = runtime.linear.MergedColumnParallelLinear()
+    specs = [leaf(3), extended_leaf()]
+    method = create(runtime, layer, specs)
+    load(layer, specs[0], 0)
+    load(layer, specs[1], 1)
+    method.process_weights_after_loading(layer)
+    method._is_cuda = True
+    wrong = torch.empty(2, 128, dtype=torch.half, device="meta")
+    with pytest.raises(ValueError, match="device|cpu"):
+        method.apply(layer, wrong)
+    assert not rates_ext.calls and not rates_ext.plans[-1].calls
+    plan_id = method.plan[1].ext_handle.plan_id
+    with pytest.raises(ValueError, match="device|cpu"):
+        ops.pqx_ext_rates_fwd(wrong, method.plan[1].u, method.plan[1].v, 128, "in_out", False, False, plan_id)
+    assert not rates_ext.plans[-1].calls
+
+
+def test_linear_enforces_params_dtype(runtime, ext):
+    with pytest.raises(ValueError, match="params_dtype"):
+        create(runtime, runtime.linear.ReplicatedLinear(), [leaf()], dtype=torch.float32)
+    for configured_dtype, wrong_dtype in ((torch.half, torch.bfloat16), (torch.bfloat16, torch.half)):
+        layer = runtime.linear.ReplicatedLinear()
+        s = leaf(3, compute_hint={"out_dtype": "fp16"})
+        method = create(runtime, layer, [s], dtype=configured_dtype)
+        load(layer, s)
+        method.process_weights_after_loading(layer)
+        with pytest.raises(ValueError, match="input width"):
+            method.apply(layer, torch.ones(16, 128, dtype=wrong_dtype))
+        assert not ext.calls

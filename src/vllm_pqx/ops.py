@@ -4,13 +4,12 @@ import itertools
 import math
 import threading
 import weakref
-from types import SimpleNamespace
 
 import torch
 from torch import Tensor
 
 from ._runtime import get_ext, get_ext_rates_ext, get_mixed_moe_ext
-from .ring import EmbedRingSpec, PqxRingEmbeddingMethod
+from .ring import _embedding_forward
 from .spec_ext import (DEFAULT_TRELLIS_ROTATION, EXTENDED_HALF_RATES, HALF_MASK, LEAF_TRELLIS_FORMATS,
                        MUL1_MULTIPLIER, PAD_TO, QUANT_FORMAT_RTQ1, QUANT_FORMAT_RTQ2, SIDES, STRICT_RATES,
                        TILE, reconstruct_rotated_forward, require, rotation_tokens)
@@ -26,23 +25,48 @@ CAPTURE_SIZES = (1, 2, 3, 4, 8, 16, 32, 48, 64, 80, 96, 112, 128)
 RESCALE_MODES = ("auto", "clamp", "off")
 WIRE_DTYPES = dict(trellis=torch.int16, suh=torch.half, svh=torch.half,
                    su=torch.int16, sv=torch.int16, mul1=torch.int32)
+_STRICT_WORDS = frozenset(int(k * TILE) for k in STRICT_RATES)
+_SQRT_PAD_TO = math.sqrt(PAD_TO)
+_BF16_MAX = torch.finfo(torch.bfloat16).max
 _REGISTERED = False
+# One flat FP16 exl3_gemm scratch per (device, stream), shared by every layer on that stream.
+# A captured graph can hold the address of a buffer that later grows, so a replaced buffer stays alive.
+_GEMM_SCRATCH, _GEMM_SCRATCH_RETIRED = {}, []
 
 
 class _ExtRatesHandle:
-    __slots__ = ("plan_id", "plan", "ext", "has_mma", "max_rows", "__weakref__")
+    __slots__ = ("plan_id", "plan", "ext", "has_mma", "max_rows", "sides", "out_n", "wide", "out_pad",
+                 "rotate_in", "rotate_out", "gemv_limit", "gemv_fn", "mma_fn", "__weakref__")
 
-    def __init__(self, plan_id, plan, ext, has_mma, max_rows):
-        self.plan_id = plan_id
-        self.plan = plan
-        self.ext = ext
-        self.has_mma = has_mma
-        self.max_rows = max_rows
+    def __init__(self, plan_id, plan, ext, has_mma, max_rows, sides, out_n, wide):
+        self.plan_id, self.plan, self.ext, self.has_mma, self.max_rows = plan_id, plan, ext, has_mma, max_rows
+        self.sides, self.out_n, self.wide, self.out_pad = sides, out_n, wide, pad_128(out_n)
+        self.rotate_in, self.rotate_out = sides in ("in_out", "in_only"), sides in ("in_out", "out_only")
+        self.gemv_limit = min(EXT_RATES_GEMV_MAX_ROWS, max_rows)
+        self.gemv_fn, self.mma_fn = getattr(plan, "gemv", None), getattr(plan, "mma", None)
 
 
 _EXT_RATES_LOCK = threading.Lock()
 _EXT_RATES_PLANS = weakref.WeakValueDictionary()
 _NEXT_EXT_RATES_ID = itertools.count(1)
+
+
+def stream_id(device):
+    return torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else 0
+
+
+def gemm_scratch(x):
+    """Return an (m, k) view of the exl3_gemm Hadamard scratch for x's stream. Grow it only outside capture."""
+    m, k = x.shape
+    key = (x.device, stream_id(x.device))
+    buf = _GEMM_SCRATCH.get(key)
+    if buf is None or buf.numel() < m * k:
+        if x.is_cuda and torch.cuda.is_current_stream_capturing():
+            return torch.empty_like(x)
+        if buf is not None:
+            _GEMM_SCRATCH_RETIRED.append(buf)
+        buf = _GEMM_SCRATCH[key] = x.new_empty(max(m, MAX_DECODE_ROWS) * k)
+    return buf[:m * k].view(m, k)
 
 
 def unpack_bitfield_signs(tensor):
@@ -86,7 +110,8 @@ def validate_mul1(t, name):
         raise ValueError(f"{name}.mul1 invalid marker")
 
 
-def load_shard(param, t, s, kind, norm, dim, ranges):
+def load_shard(param, t, s, kind, norm, dim, ranges, *, alloc=None):
+    """Check, slice and normalize one wire shard. With alloc(shape, dtype, device), copy it into that storage."""
     def select(axis, unit):
         if len(ranges) == 1 and ranges[0] == (0, t.size(axis) * unit):
             return t
@@ -112,6 +137,8 @@ def load_shard(param, t, s, kind, norm, dim, ranges):
             t = select(0, unit)
         if unit == TILE:
             t = unpack_bitfield_signs(t)
+    if alloc is not None and kind != "mul1":
+        return alloc(t.shape, t.dtype, param.device).copy_(t)
     if t.device != param.device:
         t = t.to(device=param.device)
     if not t.is_contiguous():
@@ -131,7 +158,7 @@ def _operands(x, trellis, suh, svh, out_n, k=None):
     rows, cols, words = trellis.shape
     d, n = rows * TILE, cols * TILE
     if (not d or d % PAD_TO or n % PAD_TO or not 0 < out_n <= n
-            or words / TILE not in STRICT_RATES or (k is not None and words != k * TILE)):
+            or words not in _STRICT_WORDS or (k is not None and words != k * TILE)):
         raise ValueError("invalid PQX dimensions or bits_per_weight")
     _check(x, "x", x, torch.half, (x.size(0), d))
     _check(trellis, "trellis", x, torch.int16, (rows, cols, words))
@@ -196,38 +223,39 @@ def prepare_ext_rates(trellis, suh, svh, k, in_pad, out_n, *, sides, wide=False)
     has_mma = ext_rates_has_mma(ext, plan)
     with _EXT_RATES_LOCK:
         plan_id = next(_NEXT_EXT_RATES_ID)
-        handle = _ExtRatesHandle(plan_id, plan, ext, has_mma, max_rows)
+        handle = _ExtRatesHandle(plan_id, plan, ext, has_mma, max_rows, sides, out_n, wide)
         _EXT_RATES_PLANS[plan_id] = handle
     return handle
 
 
-def ext_rates_forward(x, ext_plan, suh, svh, out_n, *, sides, fp32, has_mma, max_rows, ext, wide=False):
+def ext_rates_forward(x, handle, suh, svh, out_n, *, sides, fp32, wide=False):
     require(sides in SIDES, f"Invalid rotation sides {sides}")
+    require((sides, out_n, wide) == (handle.sides, handle.out_n, handle.wide),
+            f"ExtRatesPlan {handle.plan_id} serves sides={handle.sides}, out_n={handle.out_n}, wide={handle.wide}")
+    require(x.device == suh.device, f"PQX x requires device {suh.device}")
     m, in_pad = x.shape
-    out_pad = pad_128(out_n)
     out_dtype = torch.float32 if fp32 or wide else torch.half
     if not m:
         return x.new_empty((0, out_n), dtype=out_dtype)
-    rotate_in = sides in ("in_out", "in_only")
-    rotate_out = sides in ("in_out", "out_only")
+    rotate_in, rotate_out, ext = handle.rotate_in, handle.rotate_out, handle.ext
     if not wide and rotate_in:
-        if m <= min(EXT_RATES_GEMV_MAX_ROWS, max_rows):
+        if m <= handle.gemv_limit:
             out = x.new_empty((m, out_n), dtype=out_dtype)
-            ext_plan.gemv(x, out)
+            handle.gemv_fn(x, out)
             return out
-        if has_mma:
+        if handle.has_mma:
             out = x.new_empty((m, out_n), dtype=out_dtype)
-            for start in range(0, m, max_rows):
-                end = min(m, start + max_rows)
-                ext_plan.mma(x[start:end], out[start:end])
+            step = handle.max_rows
+            for start in range(0, m, step):
+                handle.mma_fn(x[start:start + step], out[start:start + step])
             return out
 
     # The raw input reaches had_r_128 directly on this path.
     if rotate_in and not wide:
         _check(x, "x", suh, torch.half, (m, suh.numel()))
     # reconstruct writes W_inner without rotations or scales.
-    w = x.new_empty((in_pad, out_pad), dtype=torch.half)
-    ext_plan.reconstruct(w, 0, None, False)
+    w = x.new_empty((in_pad, handle.out_pad), dtype=torch.half)
+    handle.plan.reconstruct(w, 0, None, False)
 
     def had(t, pre=None, post=None):
         result = torch.empty_like(t)
@@ -240,11 +268,11 @@ def ext_rates_forward(x, ext_plan, suh, svh, out_n, *, sides, fp32, has_mma, max
         y = (had(y) if rotate_out else y) * svh.float()
     else:
         xh = had(x, pre=suh) if rotate_in else x * suh
-        y = x.new_empty((m, out_pad), dtype=torch.float32)
+        y = x.new_empty((m, handle.out_pad), dtype=torch.float32)
         ext.hgemm_recon(xh, w, y)
         y = had(y, post=svh) if rotate_out else y * svh.float()
     del w
-    if out_n < out_pad:
+    if out_n < handle.out_pad:
         y = y[:, :out_n]
     return y.to(dtype=out_dtype, memory_format=torch.contiguous_format).contiguous()
 
@@ -255,18 +283,25 @@ def pqx_ext_rates_fwd(x: Tensor, suh: Tensor, svh: Tensor, out_n: int, sides: st
         handle = _EXT_RATES_PLANS.get(plan_id) if type(plan_id) is int else None
     if handle is None:
         raise ValueError(f"Unknown or expired ExtRatesPlan handle {plan_id!r}")
-    return ext_rates_forward(x, handle.plan, suh, svh, out_n, sides=sides, fp32=out_fp32,
-                             has_mma=handle.has_mma, max_rows=handle.max_rows, ext=handle.ext, wide=wide)
+    return ext_rates_forward(x, handle, suh, svh, out_n, sides=sides, fp32=out_fp32, wide=wide)
+
+
+def gemm_unchecked(gemm, x, trellis, suh, svh, out_fp32, out_n):
+    """Run exl3_gemm on operands that _operands already accepted, with x non-empty."""
+    if x.device != trellis.device:
+        raise ValueError(f"PQX x requires device {trellis.device}")
+    n = svh.numel()
+    c = _output(x, n, out_fp32)
+    gemm(x, trellis, c, suh, gemm_scratch(x), svh, -1, False, True, 0)
+    return c[:, :out_n].contiguous() if out_n < n else c
 
 
 def pqx_gemm_fwd(x: Tensor, trellis: Tensor, suh: Tensor, svh: Tensor,
                   out_fp32: bool, out_n: int) -> Tensor:
-    n = _operands(x, trellis, suh, svh, out_n)
+    _operands(x, trellis, suh, svh, out_n)
     if not x.size(0):
         return _output(x, out_n, out_fp32)
-    c = _output(x, n, out_fp32)
-    get_ext().exl3_gemm(x, trellis, c, suh, torch.empty_like(x), svh, -1, False, True, 0)
-    return c[:, :out_n].contiguous() if out_n < n else c
+    return gemm_unchecked(get_ext().exl3_gemm, x, trellis, suh, svh, out_fp32, out_n)
 
 
 def _prefill(x, trellis, suh, svh, k, out_fp32, out_n, int8):
@@ -313,10 +348,7 @@ def pqx_reconstruct_fwd(x: Tensor, trellis: Tensor, suh: Tensor, svh: Tensor, si
 
 def pqx_ring_embedding(ids: Tensor, trellis: Tensor, signs: Tensor,
                        hidden: int, k: int, params_dtype: torch.dtype) -> Tensor:
-    spec = EmbedRingSpec(trellis.size(0), hidden, signs.size(0), k)
-    method = PqxRingEmbeddingMethod(spec)
-    method.params_dtype = params_dtype
-    return method.embedding(SimpleNamespace(trellis=trellis, signs=signs), ids)
+    return _embedding_forward(trellis, signs, ids, hidden, k, params_dtype, None)
 
 
 def _dispatch(prefill):
@@ -358,7 +390,8 @@ def register_custom_ops():
     _REGISTERED = True
 
 
-def bf16_safe_rescale(x_2d, suh_abs, suh_max, mode="auto"):
+def bf16_safe_rescale(x_2d, suh_abs, suh_max, mode="auto", *, suh_norm=None):
+    """suh_norm, when given, is the precomputed suh_abs / suh_max."""
     if mode not in RESCALE_MODES:
         raise ValueError(f"unknown BF16 rescale mode {mode}")
     if mode == "off":
@@ -366,10 +399,11 @@ def bf16_safe_rescale(x_2d, suh_abs, suh_max, mode="auto"):
     x = x_2d.float()
     if mode == "clamp":
         return x.clamp(-65504.0, 65504.0).half().contiguous(), None
-    peak = x.abs().amax(-1, keepdim=True).clamp(min=1.0)
-    norm = (x.abs() / peak) * (suh_abs / suh_max)
+    ax = x.abs()
+    peak = ax.amax(-1, keepdim=True).clamp(min=1.0)
+    norm = (ax / peak) * (suh_abs / suh_max if suh_norm is None else suh_norm)
     blocks = norm.unflatten(-1, (-1, PAD_TO)).mean(-1)
-    bound = blocks.amax(-1, keepdim=True) * math.sqrt(PAD_TO)
+    bound = blocks.amax(-1, keepdim=True) * _SQRT_PAD_TO
     ratio = (suh_max * torch.maximum(norm.amax(-1, keepdim=True), bound)).clamp(min=1.0) / 49152.0
     s = (peak.double() * ratio.double()).clamp(min=1.0)
     first = s.sqrt().float()
@@ -381,8 +415,7 @@ def bf16_unscale(c, scale):
     if scale is None:
         return c.bfloat16()
     first, second = scale
-    limit = torch.finfo(torch.bfloat16).max
-    return c.float().mul_(first).mul_(second).clamp_(-limit, limit).bfloat16()
+    return c.float().mul_(first).mul_(second).clamp_(-_BF16_MAX, _BF16_MAX).bfloat16()
 
 
 def m_bucket(m):
