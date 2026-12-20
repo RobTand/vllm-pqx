@@ -33,6 +33,9 @@ class _Projection(NamedTuple):
     wide: bool  # the projection reads the unscaled BF16 input
     rates: bool  # an ExtRatesPlan serves the projection
     ext_gemm: object | None  # exl3_gemm bound at load for the direct decode path
+    out_start: int  # first column of the projection in the stacked output
+    out_end: int
+    has_gain: bool  # gain != 1
 
 
 class PqxLinearMethod(LinearMethodBase):
@@ -199,10 +202,11 @@ class PqxLinearMethod(LinearMethodBase):
             raise ValueError(f"{self.prefix} missing shards {missing}")
         if self.config:
             self.config.verify_complete_consumption()
-        self.plan = []
-        peak = None
+        self.plan, exts = [], []
+        peak, start = None, 0
         device = self._device = layer.trellis.device
-        safe = self.params_dtype == torch.bfloat16 and self.rescale_mode == "auto"
+        bf16 = self.params_dtype == torch.bfloat16
+        safe = bf16 and self.rescale_mode == "auto"
         for i, (s, n) in enumerate(zip(self.leaf_specs, self.ns)):
             b, u, v = (getattr(layer, f"_pqx_{plane}_{i}") for plane in ("trellis", "suh", "svh"))
             for plane, t in zip(("trellis", "suh", "svh"), (b, u, v)):
@@ -241,20 +245,43 @@ class PqxLinearMethod(LinearMethodBase):
             hint = resolve_compute_hint(s.compute_hint, bits_per_weight=s.bits_per_weight,
                                         layer_name=s.name, force_fp32_out=force_fp32,
                                         has_int8_prefill=getattr(ext, "HAS_INT8_PREFILL", False))
+            exts.append(ext if ext_handle is None else ext_handle.ext)
             self.plan.append(_Projection(float(s.bits_per_weight), n, hint.out_dtype == "fp32",
                                          hint.prefill, path, sides, gain, ext_handle, b, u, v,
                                          path in ("fp32_fallback", "ext_rates_wide"), path in _RATES_PATHS,
-                                         ext and ext.exl3_gemm))
+                                         ext and ext.exl3_gemm, start, start + n, gain != 1))
+            start += n
         top = None if peak is None else peak.amax().clamp(min=1.0)
         norm = None if peak is None else peak / top
         for name, t in (("abs", peak), ("max", top), ("norm", norm)):
             layer.register_buffer(f"_pqx_suh_{name}", t, persistent=False)
         self._suh_abs, self._suh_max, self._suh_norm = peak, top, norm
+        self._total_out, self._need_pad = start, self.d != self.in_pad
+        self._need_bf16_rescale = bf16 and peak is not None
+        self._bind_fused_bf16(exts)
         self._is_cuda = device.type == "cuda"
         if self._is_cuda:
             ops.register_custom_ops()
             self.warmup(layer, ops.CAPTURE_SIZES, self.config._warm_keys if self.config else set())
         self._ready = layer._pqx_ready = True
+
+    def _bind_fused_bf16(self, exts):
+        """Bind the optional fused BF16 kernels once, from the one extension that serves the leaves, and the leaf
+        lists of pqx_bf16_linear_fwd. apply() then reads attributes and never looks a kernel up per step."""
+        found = {id(e): e for e in exts if e is not None}
+        kernels = ops.fused_bf16_kernels(next(iter(found.values())) if len(found) == 1 else None)
+        rescale = self._need_bf16_rescale
+        self._rescale_fn = kernels["bf16_rescale_to_fp16"] if rescale else None
+        self._unscale_fn = kernels["fp32_unscale_to_bf16_into"] if rescale else None
+        # Each leaf unscales its BF16 output, so it can add its columns of a BF16 bias there.
+        self._bias_fusable = rescale and all(p.path != "zero" and not p.has_gain and not p.wide for p in self.plan)
+        # One registered op, and one launch for decode, for 1 to 4 exl3_gemm leaves with no gain.
+        self._bf16_linear = (self._bias_fusable and len(self.plan) <= ops.MAX_MULTI_GEMV_LEAVES
+                             and all(p.path == "fused" for p in self.plan))
+        # trellises, suhs, svhs, widths, ks, fp32_flags and int8_prefills, in output order
+        self._bf16_leaves = tuple(zip(*((p.b, p.u, p.v, p.width, p.k, p.fp32, p.prefill == "int8")
+                                        for p in self.plan))) if self._bf16_linear else None
+        self._multi_gemv_fn = kernels["pqx_multi_gemv_bf16"] if self._bf16_linear else None
 
     def warmup(self, layer, capture_sizes, seen_keys):
         sizes = tuple(capture_sizes)
@@ -270,17 +297,33 @@ class PqxLinearMethod(LinearMethodBase):
                                               plan.ext_handle.plan_id)
                         seen_keys.add(key)
                 continue
-            if plan.path != "fused":
+            # pqx_multi_gemv_bf16 runs exl3_gemm for each leaf, so its warmup below covers the leaves.
+            if plan.path != "fused" or self._multi_gemv_fn is not None:
                 continue
             for m in sizes:
                 if not 0 < m <= ops.MAX_DECODE_ROWS:
                     continue
                 bucket = m if m <= 4 else ops.m_bucket(m)
-                key = (bucket, self.in_pad, v.numel(), plan.k, plan.fp32, b.device)
+                key = (bucket, self.in_pad, v.numel(), plan.k, plan.fp32, b.device, _stream_id(b.device))
                 if key not in seen_keys:
                     x = torch.zeros((bucket, self.in_pad), dtype=torch.half, device=b.device)
                     ops.pqx_gemm_fwd(x, b, u, v, plan.fp32, plan.width)
                     seen_keys.add(key)
+        if self._multi_gemv_fn is not None:
+            device = self._device
+            b, u, v, widths, ks, fp32_flags, _ = self._bf16_leaves
+            for m in dict.fromkeys(sizes):
+                key = ("multi_gemv_bf16", m, self.in_pad, widths, tuple(t.numel() for t in v), ks, fp32_flags,
+                       self.rescale_mode, device, _stream_id(device))
+                if 0 < m <= ops.MAX_DECODE_ROWS and key not in seen_keys:
+                    # The first call grows the stream's four scratch buffers to MAX_DECODE_ROWS rows.
+                    self._multi_gemv(torch.zeros((m, self.in_pad), dtype=torch.bfloat16, device=device), None)
+                    seen_keys.add(key)
+
+    def _multi_gemv(self, x, bias):
+        b, u, v, widths, _, fp32_flags, _ = self._bf16_leaves
+        return ops.multi_gemv_bf16(self._multi_gemv_fn, x, b, u, v, widths, fp32_flags, self._suh_abs,
+                                   self._suh_max, self.rescale_mode, bias)
 
     def apply(self, layer, x, bias=None):
         if not self._ready or not layer._pqx_ready:
@@ -291,37 +334,67 @@ class PqxLinearMethod(LinearMethodBase):
             raise ValueError(f"{self.prefix} expected input on {self._device}, got {x.device}")
         shape = x.shape
         x = x.reshape(-1, self.d)
-        if self.d != self.in_pad:
+        if self._need_pad:
             x = nn.functional.pad(x, (0, self.in_pad - self.d))
-        original = x.contiguous()
-        dtype, scale = original.dtype, None
-        if dtype == torch.bfloat16 and self._suh_abs is not None:
-            x, scale = ops.bf16_safe_rescale(original, self._suh_abs, self._suh_max, self.rescale_mode,
-                                             suh_norm=self._suh_norm)
+        original = x if x.is_contiguous() else x.contiguous()
+        m = original.shape[0]
+        # Eager CUDA calls the kernels bound at load. load already checked the weight operands, so only the
+        # activation and the bias need a check here, before a kernel reads their storage. torch.compile traces
+        # the registered ops instead, which check them when they run; test is_compiling() first so tracing
+        # never guards the dynamic batch size, and read no layout of a traced tensor.
+        compiling = torch.compiler.is_compiling()
+        eager = self._is_cuda and not compiling
+        fused = (self._is_cuda and self._bias_fusable and bias is not None and bias.dtype == torch.bfloat16
+                 and bias.shape == (self._total_out,) and bias.device == self._device)
+        fused_bias, tail = (bias, None) if fused else (None, bias)
+        if eager:
+            original, fused_bias = ops.plain(original, 16), ops.plain(fused_bias)
+        if not (self._bf16_linear and self._is_cuda):
+            out = self._project_all(original, m, eager, compiling, fused_bias)
+        elif eager and 0 < m <= ops.MAX_DECODE_ROWS and self._multi_gemv_fn is not None:
+            out = self._multi_gemv(original, fused_bias)
         else:
-            x = original
-        # Eager CUDA decode calls the kernels bound at load. load already checked the weight operands,
-        # so only the activation needs a check here. torch.compile traces the registered ops instead;
-        # test is_compiling() first so tracing never guards the dynamic batch size.
-        direct = self._is_cuda and not torch.compiler.is_compiling() and 0 < x.shape[0] <= ops.MAX_DECODE_ROWS
-        if direct:
-            if x.is_neg():
-                x = x.resolve_neg()
-            if x.data_ptr() % 16:
-                x = x.clone()
-        kernel = torch.ops.vllm if self._is_cuda else ops
-        if len(self.plan) == 1:
-            out = self._project(self.plan[0], x, original, scale, kernel, direct)
-        else:
-            out = torch.cat([self._project(p, x, original, scale, kernel, direct) for p in self.plan], dim=-1)
-        if bias is not None:
-            out = out + bias
+            # One node in a traced graph, with no branch on the batch size.
+            out = (torch.ops.vllm if compiling else ops).pqx_bf16_linear_fwd(
+                original, *self._bf16_leaves, self._suh_abs, self._suh_max, self._suh_norm, self.rescale_mode,
+                fused_bias)
+        if tail is not None:
+            out = out + tail
         return out.reshape(*shape[:-1], out.shape[-1])
 
-    def _project(self, plan, x, original, scale, kernel, direct):
-        n, dtype = plan.width, original.dtype
+    def _project_all(self, original, m, eager, compiling, bias):
+        """Return the projection of every leaf, with bias added by the unscale of each leaf when given."""
+        scale = None
+        if not self._need_bf16_rescale:
+            x = original
+        elif compiling and self._is_cuda:
+            x, scale = torch.ops.vllm.pqx_bf16_rescale_fwd(original, self._suh_abs, self._suh_max, self._suh_norm,
+                                                           self.rescale_mode)
+            scale = scale if self.rescale_mode == "auto" else None
+        elif eager:
+            x, scale = ops.bf16_safe_rescale_fused(self._rescale_fn, original, self._suh_abs, self._suh_max,
+                                                   self._suh_norm, self.rescale_mode)
+        else:
+            x, scale = ops.bf16_safe_rescale(original, self._suh_abs, self._suh_max, self.rescale_mode,
+                                             suh_norm=self._suh_norm)
+        direct = eager and 0 < m <= ops.MAX_DECODE_ROWS
+        args = (x, original, scale, torch.ops.vllm if self._is_cuda else ops, direct, eager, compiling, bias)
+        if len(self.plan) == 1:
+            return self._project(self.plan[0], *args)
+        if compiling:
+            return torch.cat([self._project(p, *args) for p in self.plan], dim=-1)
+        # Eager: each projection writes its columns of one output, with no concatenation copy.
+        out = original.new_empty((m, self._total_out))
+        for p in self.plan:
+            self._project(p, *args, out)
+        return out
+
+    def _project(self, plan, x, original, scale, kernel, direct, eager, compiling, bias, out=None):
+        """Return the projection in the input dtype, plus its columns of bias when given. With out, the stacked
+        output, write the projection into its columns and return out."""
+        n, dtype, start, end = plan.width, original.dtype, plan.out_start, plan.out_end
         if plan.path == "zero":
-            return original.new_zeros((x.shape[0], n))
+            return original.new_zeros((x.shape[0], n)) if out is None else out[:, start:end].zero_()
         activation = original if plan.wide else x
         fp32 = plan.fp32 or scale is not None
         if plan.rates:
@@ -331,21 +404,35 @@ class PqxLinearMethod(LinearMethodBase):
                 y = kernel.pqx_ext_rates_fwd(activation, plan.u, plan.v, n, plan.sides, fp32, plan.wide,
                                              plan.ext_handle.plan_id)
         elif plan.path != "fused":
-            y = kernel.pqx_reconstruct_fwd(activation, plan.b, plan.u, plan.v, plan.sides)[:, :n]
+            y = kernel.pqx_reconstruct_fwd(activation, plan.b, plan.u, plan.v, plan.sides)
         elif direct:
             y = ops.gemm_unchecked(plan.ext_gemm, x, plan.b, plan.u, plan.v, fp32, n)
-        elif not torch.compiler.is_compiling() and x.shape[0] <= ops.MAX_DECODE_ROWS:
+        elif not compiling and x.shape[0] <= ops.MAX_DECODE_ROWS:
             y = kernel.pqx_gemm_fwd(x, plan.b, plan.u, plan.v, fp32, n)
         elif plan.prefill == "int8":
             y = kernel.pqx_int8_prefill(x, plan.b, plan.u, plan.v, plan.k, fp32, n)
         else:
             y = kernel.pqx_fp16_prefill(x, plan.b, plan.u, plan.v, plan.k, fp32, n)
-        if plan.gain != 1:
+        if self._need_bf16_rescale and not plan.wide and not plan.has_gain:
+            # The unscale crops y to n columns. The kernel output y is private, so the unscale may write it.
+            leaf_bias = None if bias is None else bias[start:end]
+            if compiling and self._is_cuda:
+                return torch.ops.vllm.pqx_bf16_unscale_fwd(y, scale, n, leaf_bias)
+            if eager:
+                if out is None:
+                    out, start = y.new_empty((y.shape[0], n), dtype=dtype), 0
+                return ops.bf16_unscale_fused(self._unscale_fn, ops.plain(y), scale, out, start, n, leaf_bias,
+                                              inplace=True)
+            if scale is not None:
+                return ops.bf16_unscale(y[:, :n], scale, inplace=True,
+                                        out=None if out is None else out[:, start:end])
+        y = y[:, :n]
+        if plan.has_gain:
             y = y.double() * plan.gain
             if scale is not None:
-                y = y * scale[0] * scale[1]
+                first, second = ops.scale_factors(scale)
                 limit = torch.finfo(dtype).max
-                y = y.clamp(-limit, limit)
-        elif scale is not None and not plan.wide:
-            y = ops.bf16_unscale(y, scale)
-        return y.to(dtype)
+                y = (y * first * second).clamp(-limit, limit)
+        if out is not None:
+            return out[:, start:end].copy_(y)
+        return y if y.dtype == dtype else y.to(dtype)

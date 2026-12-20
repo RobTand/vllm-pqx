@@ -1,4 +1,5 @@
 import gc
+import itertools
 import math
 import os
 import sys
@@ -187,8 +188,12 @@ def load(layer, spec, sid=None, implicit=False, varying_signs=False, scales=None
     send("mul1", torch.tensor(-2082680531, dtype=torch.int32))
 
 
+def no_cat(*args, **kwargs):
+    pytest.fail("eager stacked projection called torch.cat")
+
+
 @pytest.mark.parametrize("qkv", [True, False])
-def test_packed(runtime, ext, qkv):
+def test_packed(runtime, ext, monkeypatch, qkv):
     layer = runtime.linear.QKVParallelLinear() if qkv else runtime.linear.MergedColumnParallelLinear()
     rates, ids = ([3, 3.5, 4], ["q", "k", "v"]) if qkv else ([2.5, 3.5], [0, 1])
     specs = [leaf(k) for k in rates]
@@ -199,7 +204,9 @@ def test_packed(runtime, ext, qkv):
     for suffix in ("trellis", "suh", "svh", "mul1"):
         assert layer.loaded_shard_ids[suffix] == set(ids)
     method.process_weights_after_loading(layer)
-    out = method.apply(layer, torch.ones(1, 2, 128, dtype=torch.half))
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "cat", no_cat)
+        out = method.apply(layer, torch.ones(1, 2, 128, dtype=torch.half))
     assert out.shape == (1, 2, 128 * len(ids))
     assert out[0, 0, ::128].tolist() == rates
     assert [entry[1] for entry in ext.calls] == rates
@@ -556,9 +563,38 @@ def test_op_registration(runtime):
     ops.register_custom_ops()
     ops.register_custom_ops()
     assert set(runtime.custom) == {"pqx_gemm_fwd", "pqx_fp16_prefill", "pqx_int8_prefill",
-                                   "pqx_ring_embedding", "pqx_reconstruct_fwd", "pqx_ext_rates_fwd"}
+                                   "pqx_ring_embedding", "pqx_reconstruct_fwd", "pqx_ext_rates_fwd",
+                                   "pqx_bf16_linear_fwd", "pqx_bf16_rescale_fwd", "pqx_bf16_unscale_fwd"}
     args = tuple(t.to("meta") for t in inputs(2))
-    for name, (_, fake) in runtime.custom.items():
+    x = args[0].bfloat16()
+
+    def meta(*shape, dtype=torch.float32):
+        return torch.empty(shape, dtype=dtype, device="meta")
+
+    for name, (run, fake) in runtime.custom.items():
+        if name.startswith("pqx_bf16"):
+            assert run is getattr(ops, name)
+        if name == "pqx_bf16_linear_fwd":
+            for widths in ([100], [100, 128, 256, 128]):
+                leaves = [args[1:2] * len(widths), args[2:3] * len(widths), args[3:4] * len(widths), widths,
+                          [3.0] * len(widths), [True] * len(widths), [False] * len(widths)]
+                for mode in ops.RESCALE_MODES:
+                    for bias in (None, meta(sum(widths), dtype=torch.bfloat16)):
+                        y = fake(x, *leaves, meta(128), meta(), meta(128), mode, bias)
+                        assert y.shape == (2, sum(widths)) and y.dtype == torch.bfloat16 and y.device.type == "meta"
+            continue
+        if name == "pqx_bf16_rescale_fwd":
+            for mode in ops.RESCALE_MODES:
+                y, scale = fake(x, meta(128), meta(), meta(128), mode)
+                assert y.shape == (2, 128) and y.dtype == torch.half and scale.dtype == torch.float32
+                assert scale.shape == (2 if mode == "auto" else 0, 2) and y.device.type == scale.device.type == "meta"
+            continue
+        if name == "pqx_bf16_unscale_fwd":
+            for dtype, scale in ((torch.float32, None), (torch.float32, meta(2, 2)), (torch.half, None)):
+                for bias in (None, meta(100, dtype=torch.bfloat16)):
+                    y = fake(meta(2, 128, dtype=dtype), scale, 100, bias)
+                    assert y.shape == (2, 100) and y.dtype == torch.bfloat16 and y.device.type == "meta"
+            continue
         if name == "pqx_ring_embedding":
             ids = torch.empty((2, 3), dtype=torch.long, device="meta")
             y = fake(ids, args[1], args[2], 128, 3, torch.bfloat16)
@@ -1343,6 +1379,47 @@ def test_ext_rates_handle_args(rates_ext):
     assert not rates_ext.plans[-1].calls
 
 
+def test_ext_rates_requires_plan_device(rates_ext):
+    b = torch.zeros(8, 8, 72, dtype=torch.int16)
+    u = torch.ones(128, dtype=torch.half)
+    handle = ops.prepare_ext_rates(b, u, u, 4.5, 128, 128, sides="in_out")
+    assert handle.device == b.device
+    x = torch.ones(2, 128, dtype=torch.half)
+    mx, mu = x.to("meta"), u.to("meta")
+    # Operands that agree with each other but not with the plan, a stray svh, and an empty batch.
+    for args in ((mx, mu, mu), (x, u, mu), (x, mu, u), (mx, u, u), (mx[:0], u, u)):
+        with pytest.raises(ValueError, match="device cpu"):
+            ops.pqx_ext_rates_fwd(*args, 128, "in_out", False, False, handle.plan_id)
+    assert not rates_ext.plans[-1].calls
+
+
+def test_gemm_scratch_is_fp16(monkeypatch):
+    monkeypatch.setattr(ops, "_GEMM_SCRATCH", {})
+    monkeypatch.setattr(ops, "_GEMM_SCRATCH_RETIRED", [])
+    for dtype in (torch.bfloat16, torch.float32, torch.half):
+        scratch = ops.gemm_scratch(torch.zeros(3, 128, dtype=dtype))
+        assert scratch.dtype == torch.half and scratch.shape == (3, 128) and scratch.is_contiguous()
+    buf, = ops._GEMM_SCRATCH.values()
+    assert buf.dtype == torch.half and buf.numel() == ops.MAX_DECODE_ROWS * 128
+
+
+def test_warmup_per_stream(runtime, ext, monkeypatch):
+    from vllm_pqx import linear
+
+    layer, s = runtime.linear.ReplicatedLinear(), leaf()
+    method = create(runtime, layer, [s])
+    load(layer, s)
+    method.process_weights_after_loading(layer)
+    seen = set()
+    for _ in range(2):
+        method.warmup(layer, [1], seen)
+    assert len(ext.calls) == 1
+    # A new stream has its own scratch, so exl3_gemm warms again there.
+    monkeypatch.setattr(linear, "_stream_id", lambda device: 1)
+    method.warmup(layer, [1], seen)
+    assert len(ext.calls) == 2
+
+
 def test_direct_decode_rejects_wrong_device(runtime, rates_ext):
     layer = runtime.linear.MergedColumnParallelLinear()
     specs = [leaf(3), extended_leaf()]
@@ -1373,3 +1450,572 @@ def test_linear_enforces_params_dtype(runtime, ext):
         with pytest.raises(ValueError, match="input width"):
             method.apply(layer, torch.ones(16, 128, dtype=wrong_dtype))
         assert not ext.calls
+
+
+def reference_rescale(x_2d, suh_abs, suh_max, mode="auto", suh_norm=None):
+    """bf16_safe_rescale as it was before the in-place rewrite: the bit-exact contract."""
+    if mode == "off":
+        return x_2d.half().contiguous(), None
+    x = x_2d.float()
+    if mode == "clamp":
+        return x.clamp(-65504.0, 65504.0).half().contiguous(), None
+    ax = x.abs()
+    peak = ax.amax(-1, keepdim=True).clamp(min=1.0)
+    norm = (ax / peak) * (suh_abs / suh_max if suh_norm is None else suh_norm)
+    bound = norm.unflatten(-1, (-1, 128)).mean(-1).amax(-1, keepdim=True) * math.sqrt(128)
+    ratio = (suh_max * torch.maximum(norm.amax(-1, keepdim=True), bound)).clamp(min=1.0) / 49152.0
+    s = (peak.double() * ratio.double()).clamp(min=1.0)
+    first = s.sqrt().float()
+    second = (s / first.double()).float()
+    return ((x / first) / second).half().contiguous(), (first, second)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("mode", ["auto", "clamp", "off"])
+def test_rescale_bit_exact(dtype, mode):
+    g = torch.Generator().manual_seed(1)
+    big = torch.finfo(torch.bfloat16).max
+    # Normal, unit, subnormal, zero, full-range and tiny rows.
+    x = torch.stack([torch.randn(256, generator=g) * 2.**20, torch.randn(256, generator=g),
+                     torch.full((256,), 2.**-130), torch.zeros(256), torch.linspace(-1.0, 1.0, 256) * big,
+                     torch.randn(256, generator=g) * 2.**-20]).to(dtype)
+    before = x.clone()
+    su = torch.rand(256, generator=g) * 100 + 0.01
+    top = su.amax().clamp(min=1.0)
+    for norm in (None, su / top):
+        y, scale = ops.bf16_safe_rescale(x, su, top, mode, suh_norm=norm)
+        want, want_scale = reference_rescale(x, su, top, mode, norm)
+        assert y.dtype == torch.half and y.is_contiguous()
+        assert torch.equal(y.view(torch.int16), want.view(torch.int16))
+        if want_scale is None:
+            assert scale is None
+        else:
+            assert all(torch.equal(a.view(torch.int32), b.view(torch.int32)) for a, b in zip(scale, want_scale))
+    bits = torch.int16 if dtype == torch.bfloat16 else torch.int32
+    assert torch.equal(x.view(bits), before.view(bits))
+
+
+def test_unscale_writes_only_when_asked():
+    g = torch.Generator().manual_seed(2)
+    c = torch.randn(3, 256, generator=g) * 2.**100
+    scale = torch.tensor([[1.], [2.**30], [3.]]), torch.tensor([[1.], [2.**30], [0.5]])
+    big = torch.finfo(torch.bfloat16).max
+    product = (c * scale[0] * scale[1]).clamp(-big, big)
+    before = c.clone()
+    assert torch.equal(ops.bf16_unscale(c, scale), product.bfloat16()) and torch.equal(c, before)
+    out = torch.zeros(3, 512, dtype=torch.bfloat16)
+    assert ops.bf16_unscale(c, scale, out=out[:, 256:]).data_ptr() == out[:, 256:].data_ptr()
+    assert torch.equal(out[:, 256:], product.bfloat16()) and not out[:, :256].any()
+    assert torch.equal(c, before)
+    assert torch.equal(ops.bf16_unscale(c, scale, inplace=True), product.bfloat16()) and torch.equal(c, product)
+    assert torch.equal(ops.bf16_unscale(before, None), before.bfloat16())
+    assert torch.equal(ops.bf16_unscale(before, None, out=out[:, :256]), before.bfloat16())
+
+
+def rtq1_leaf(k, n=128):
+    s = LeafSpec("unit", "rtq1", k, 128, n, trellis_suffix="ext.trellis", has_mul1=True)
+    s.rotation["scale_dtype"] = "bf16"
+    return s
+
+
+def test_stacked_output_without_cat(runtime, ext, monkeypatch):
+    # An exl3_gemm leaf, a leaf with gain, a zero leaf and a wide-range leaf, plus a bias.
+    layer = runtime.linear.MergedColumnParallelLinear()
+    specs = [leaf(3), rtq1_leaf(2.5), rtq1_leaf(4), rtq1_leaf(6)]
+    method = create(runtime, layer, specs)
+    ones = torch.ones(128, dtype=torch.bfloat16)
+    tiny = ones.clone()
+    tiny[1] = 2.**-60
+    for i, (s, scales) in enumerate(zip(specs, (None, (ones * 2, ones * 3), (ones, ones * 0), (tiny, ones)))):
+        load(layer, s, i, scales=scales)
+    method.process_weights_after_loading(layer)
+    assert [(p.path, p.has_gain) for p in method.plan] == [
+        ("fused", False), ("fused", True), ("zero", False), ("fp32_fallback", False)]
+    assert [(p.out_start, p.out_end) for p in method.plan] == [(0, 128), (128, 256), (256, 384), (384, 512)]
+    monkeypatch.setattr(ops, "pqx_reconstruct_fwd", lambda a, *rest: torch.full((len(a), 128), 7.0))
+    gain = method.plan[1].gain
+    bias = torch.arange(512, dtype=torch.half)
+    for m in (0, 2, 145):
+        values = (3.0, 2.5 * gain, 0.0, 7.0)
+        want = torch.cat([torch.full((m, 128), v, dtype=torch.float64) for v in values], 1).half() + bias
+        with monkeypatch.context() as patch:
+            patch.setattr(torch, "cat", no_cat)
+            y = method.apply(layer, torch.ones(m, 128, dtype=torch.half), bias)
+        assert y.dtype == torch.half and torch.equal(y, want)
+
+
+def span(t, name, dtype, shape, align):
+    """Return the bytes [lo, hi) of t after the checks that a fused BF16 kernel makes before it reads or writes t."""
+    assert t is not None and t.dtype == dtype and t.dim() == len(shape), name
+    assert all(want < 0 or have == want for have, want in zip(t.shape, shape)), name
+    assert t.is_contiguous() and not t.is_neg() and not t.is_conj(), name
+    size = t.numel() * t.element_size()
+    assert t.storage_offset() * t.element_size() + size <= t.untyped_storage().nbytes(), name
+    assert not size or t.data_ptr() % align == 0, name
+    return t.data_ptr(), t.data_ptr() + size, name
+
+
+def disjoint(written, read):
+    """Refuse a written tensor that overlaps another written tensor or a read one."""
+    for i, (lo, hi, name) in enumerate(written):
+        for other_lo, other_hi, other in written[i + 1:] + read:
+            assert not (lo < hi and other_lo < other_hi and lo < other_hi and other_lo < hi), (name, other)
+
+
+def fused_bf16_ext(ext, multi=True):
+    """Add fake fused BF16 kernels with the native ABI to ext. Each makes the native checks, logs its call in
+    ext.fused and computes the PyTorch result."""
+    ext.fused = []
+
+    def rescale_reads(x, suh_abs, suh_max, mode, has_scale):
+        assert mode in ops.RESCALE_MODES
+        read = [span(x, "x_bf16", torch.bfloat16, (-1, -1), 2)]
+        assert x.shape[1] > 0 and x.shape[1] % 128 == 0
+        # Only "auto" reads the scales and writes a scale, and the plugin gives the other modes neither.
+        auto = mode == "auto"
+        assert (suh_abs is not None and suh_max is not None) == auto and (auto or not has_scale)
+        if auto:
+            assert suh_max.dim() <= 1
+            read += [span(suh_abs, "suh_abs", torch.float32, (x.shape[1],), 4),
+                     span(suh_max, "suh_max", torch.float32, (1,) * suh_max.dim(), 4)]
+        return read
+
+    def rescale_into(x, suh_abs, suh_max, mode, x16, scale):
+        y, factors = ops.bf16_safe_rescale(x, suh_abs, suh_max, mode)
+        x16.copy_(y)
+        if scale is not None:
+            scale.copy_(torch.cat(factors, 1))
+
+    def unscale_into(y, scale, out, col, bias, n):
+        view = out[:, col:col + n]
+        ops.bf16_unscale(y[:, :n], None if scale is None else (scale[:, :1], scale[:, 1:]), out=view)
+        if bias is not None:
+            view.copy_((view.float() + bias.float()).bfloat16())
+
+    def bf16_rescale_to_fp16(x_bf16, suh_abs=None, suh_max=None, mode="auto", out_fp16=None, out_scale=None):
+        read = rescale_reads(x_bf16, suh_abs, suh_max, mode, out_scale is not None)
+        m, k = x_bf16.shape
+        x16 = torch.empty((m, k), dtype=torch.half) if out_fp16 is None else out_fp16
+        scale = (torch.empty((m, 2)) if out_scale is None else out_scale) if mode == "auto" else None
+        written = [span(x16, "out_fp16", torch.half, (m, k), 2)]
+        if scale is not None:
+            written.append(span(scale, "out_scale", torch.float32, (m, 2), 4))
+        disjoint(written, read)
+        ext.fused.append(("rescale", mode, m))
+        rescale_into(x_bf16, suh_abs, suh_max, mode, x16, scale)
+        return x16, scale
+
+    def fp32_unscale_to_bf16_into(y, scale, out_bf16, col_offset=0, bias=None, width=None):
+        half = y.dtype == torch.half
+        read = [span(y, "y", torch.half if half else torch.float32, (-1, -1), 2 if half else 4)]
+        written = [span(out_bf16, "out_bf16", torch.bfloat16, (-1, -1), 2)]
+        m, cols = y.shape
+        n = cols if width is None else width
+        assert out_bf16.shape[0] == m and not (half and scale is not None)
+        assert 0 < n <= cols and 0 <= col_offset <= out_bf16.shape[1] - n
+        if scale is not None:
+            read.append(span(scale, "scale", torch.float32, (m, 2), 4))
+        if bias is not None:
+            read.append(span(bias, "bias", torch.bfloat16, (n,), 2))
+        disjoint(written, read)
+        ext.fused.append(("unscale", m, col_offset, n, bias is not None))
+        unscale_into(y, scale, out_bf16, col_offset, bias, n)
+
+    def pqx_multi_gemv_bf16(x_bf16, trellises, suhs, svhs, widths, fp32_flags, out_bf16, suh_abs=None,
+                            suh_max=None, mode="auto", bias=None, mcg=False, mul1=True, x_fp16_buf=None,
+                            a_had_buf=None, scale_buf=None, c_buf=None):
+        count = len(trellises)
+        assert 1 <= count <= 4 and len(suhs) == len(svhs) == len(widths) == len(fp32_flags) == count
+        assert not (mcg and mul1)
+        read = rescale_reads(x_bf16, suh_abs, suh_max, mode, scale_buf is not None)
+        m, k = x_bf16.shape
+        written = [span(out_bf16, "out_bf16", torch.bfloat16, (m, -1), 2)]
+        n_pads = [b.shape[1] * 16 for b in trellises]
+        for i, (b, u, v, n, n_pad) in enumerate(zip(trellises, suhs, svhs, widths, n_pads)):
+            assert n_pad % 128 == 0 and 0 < n <= n_pad
+            read += [span(b, f"trellises[{i}]", torch.int16, (k // 16, -1, -1), 16),
+                     span(u, f"suhs[{i}]", torch.half, (k,), 16), span(v, f"svhs[{i}]", torch.half, (n_pad,), 16)]
+        assert sum(widths) == out_bf16.shape[1]
+        if bias is not None:
+            read.append(span(bias, "bias", torch.bfloat16, (sum(widths),), 2))
+        auto = mode == "auto"
+        any_fp32, max_n_pad = auto or any(fp32_flags), max(n_pads)
+        x16 = torch.empty((m, k), dtype=torch.half) if x_fp16_buf is None else x_fp16_buf
+        a_had = torch.empty((m, k), dtype=torch.half) if a_had_buf is None else a_had_buf
+        scale = (torch.empty((m, 2)) if scale_buf is None else scale_buf) if auto else None
+        c = torch.empty((m, max_n_pad)) if c_buf is None else c_buf
+        assert c.dtype == torch.float32 or (c.dtype == torch.half and not any_fp32)
+        written += [span(x16, "x_fp16_buf", torch.half, (m, k), 16),
+                    span(a_had, "a_had_buf", torch.half, (m, k), 16), span(c, "c_buf", c.dtype, (-1,) * c.dim(), 16)]
+        assert c.numel() * c.element_size() >= m * max_n_pad * (4 if any_fp32 else 2)
+        if scale is not None:
+            written.append(span(scale, "scale_buf", torch.float32, (m, 2), 4))
+        disjoint(written, read)
+        given = tuple(t is not None for t in (x_fp16_buf, a_had_buf, scale_buf, c_buf))
+        ext.fused.append(("multi", mode, m, tuple(widths), tuple(fp32_flags), bias is not None, given))
+        rescale_into(x_bf16, suh_abs, suh_max, mode, x16, scale)
+        col, flat = 0, c.reshape(-1).view(torch.uint8)
+        for b, u, v, n, n_pad, fp32 in zip(trellises, suhs, svhs, widths, n_pads, fp32_flags):
+            # Each leaf writes the front of c_buf, in FP32 when it has an FP32 output.
+            dtype = torch.float32 if fp32 or auto else torch.half
+            c_i = flat[:m * n_pad * dtype.itemsize].view(dtype).view(m, n_pad)
+            ext.exl3_gemm(x16, b, c_i, u, a_had, v, -1, mcg, mul1, 0)
+            unscale_into(c_i, scale, out_bf16, col, None if bias is None else bias[col:col + n], n)
+            col += n
+
+    ext.bf16_rescale_to_fp16, ext.fp32_unscale_to_bf16_into = bf16_rescale_to_fp16, fp32_unscale_to_bf16_into
+    if multi:
+        ext.pqx_multi_gemv_bf16 = pqx_multi_gemv_bf16
+    return ext
+
+
+def bf16_layer(runtime, monkeypatch, count, mode="auto"):
+    """Return a BF16 layer of count exl3_gemm leaves and its method. The first leaf has 28 padding columns. Only
+    the second leaf has an FP16 prefill, and with "clamp" or "off" only the second leaf has an FP32 output."""
+    monkeypatch.setenv("PQX_BF16_INPUT_RESCALE", mode)
+    second = leaf(2.5, compute_hint={"out_dtype": "fp32", "prefill_activation": "fp16"})
+    specs = [leaf(3, logical_shape=(128, 100)), second, leaf(4), leaf(3.5, n=256), leaf(3)][:count]
+    layer = runtime.linear.MergedColumnParallelLinear() if count > 1 else runtime.linear.ReplicatedLinear()
+    method = create(runtime, layer, specs, widths=[100, 128, 128, 256, 128][:count], dtype=torch.bfloat16)
+    for i, s in enumerate(specs):
+        load(layer, s, i if count > 1 else None)
+    method.process_weights_after_loading(layer)
+    return layer, method
+
+
+def bf16_input(m, seed=0):
+    # Rows with different peaks, so each row has its own scale above 1.
+    return (torch.randn(m, 128, generator=torch.Generator().manual_seed(seed)) * 2.**18).bfloat16()
+
+
+def bf16_bias(n):
+    return (torch.randn(n, generator=torch.Generator().manual_seed(n)) * 1000).bfloat16()
+
+
+def gemm_kinds(method, m):
+    """The GEMM of each leaf for m rows: exl3_gemm for decode rows, else the prefill of the leaf."""
+    return ["gemm" if m <= ops.MAX_DECODE_ROWS else p.prefill for p in method.plan]
+
+
+def fused_log(mode, m, widths, flags, bias, multi):
+    """The fused BF16 calls of an exl3_gemm projection: one multi-gemv launch, or one rescale and an unscale for
+    each leaf."""
+    if multi and m <= ops.MAX_DECODE_ROWS:
+        return [("multi", mode, m, widths, flags, bias, (True, True, mode == "auto", True))]
+    columns = itertools.accumulate(widths, initial=0)
+    return [("rescale", mode, m)] + [("unscale", m, col, n, bias) for col, n in zip(columns, widths)]
+
+
+@pytest.mark.parametrize("kernels", ["multi", "split", "none"])
+@pytest.mark.parametrize("count", [1, 2, 3, 4])
+@pytest.mark.parametrize("mode", ops.RESCALE_MODES)
+def test_bf16_linear_eager(runtime, ext, monkeypatch, mode, count, kernels):
+    if kernels != "none":
+        fused_bf16_ext(ext, multi=kernels == "multi")
+    layer, method = bf16_layer(runtime, monkeypatch, count, mode)
+    widths = (100, 128, 128, 256)[:count]
+    flags = (True,) * count if mode == "auto" else (False, True, False, False)[:count]
+    assert method._bf16_linear and method._bf16_leaves[3:6] == (widths, (3.0, 2.5, 4.0, 3.5)[:count], flags)
+    assert method._bf16_leaves[6] == (True, False, True, True)[:count]
+    assert (method._rescale_fn is None) == (method._unscale_fn is None) == (kernels == "none")
+    assert (method._multi_gemv_fn is None) == (kernels != "multi")
+    bias = bf16_bias(sum(widths))
+    # Only a (total,) BF16 bias joins the kernels; another bias is added after them.
+    biases = (None, bias, bias.float(), bias[None])
+    cases = {m: bf16_input(m, m) for m in (8, 145)}
+    want = {(m, i): method.apply(layer, x, b) for m, x in cases.items() for i, b in enumerate(biases)}
+    method._is_cuda = True
+    log = getattr(ext, "fused", [])
+    for m, x in cases.items():
+        misaligned = torch.empty(x.numel() + 1, dtype=torch.bfloat16)[1:].view_as(x).copy_(x)
+        for i, b in enumerate(biases):
+            for x_in in (x, torch._neg_view(-x), misaligned):
+                log.clear()
+                ext.calls.clear()
+                y = method.apply(layer, x_in, b)
+                assert y.dtype == want[m, i].dtype and torch.equal(y, want[m, i])
+                assert [call[0] for call in ext.calls] == gemm_kinds(method, m)
+                calls = fused_log(mode, m, widths, flags, i == 1, kernels == "multi")
+                assert log == ([] if kernels == "none" else calls)
+    log.clear()
+    assert method.apply(layer, cases[8][:0], bias).shape == (0, sum(widths)) and not log
+
+
+@pytest.mark.parametrize("case", ["fp16", "gain", "rates", "five"])
+def test_multi_gemv_ineligible(runtime, rates_ext, monkeypatch, case):
+    fused_bf16_ext(rates_ext, multi=False)
+    calls = []
+    rates_ext.pqx_multi_gemv_bf16 = lambda *args, **kwargs: calls.append(args)
+    if case == "five":
+        layer, method = bf16_layer(runtime, monkeypatch, 5)
+    else:
+        dtype = torch.half if case == "fp16" else torch.bfloat16
+        specs = [leaf(3), {"gain": rtq1_leaf(3), "rates": extended_leaf()}.get(case, leaf(2.5))]
+        layer = runtime.linear.MergedColumnParallelLinear()
+        method = create(runtime, layer, specs, dtype=dtype)
+        for i, s in enumerate(specs):
+            bf16 = s.rotation["scale_dtype"] == "bf16"
+            load(layer, s, i, scales=(torch.ones(128, dtype=torch.bfloat16),) * 2 if bf16 else None)
+        method.process_weights_after_loading(layer)
+    assert method._multi_gemv_fn is None and not method._bf16_linear and method._bf16_leaves is None
+    assert method._bias_fusable == (case in ("rates", "five"))
+    method._is_cuda = True
+    x = torch.ones(2, 128, dtype=method.params_dtype)
+    assert method.apply(layer, x).shape == (2, method._total_out) and not calls
+
+
+def test_multi_gemv_warmup(runtime, ext, monkeypatch):
+    from vllm_pqx import linear
+
+    fused_bf16_ext(ext)
+    layer, method = bf16_layer(runtime, monkeypatch, 4)
+    trellises, suhs, svhs, widths, ks, flags, int8 = method._bf16_leaves
+    for i in range(4):
+        assert trellises[i] is getattr(layer, f"_pqx_trellis_{i}")
+        assert suhs[i] is getattr(layer, f"_pqx_suh_{i}") and svhs[i] is getattr(layer, f"_pqx_svh_{i}")
+    assert int8 == tuple(p.prefill == "int8" for p in method.plan)
+    for name in ("_GEMM_SCRATCH", "_BF16_SCRATCH"):
+        monkeypatch.setattr(ops, name, {})
+    monkeypatch.setattr(ops, "_GEMM_SCRATCH_RETIRED", [])
+    keys = set()
+    method.warmup(layer, (1, 2, 2, 0, 145), keys)
+    method.warmup(layer, (2, 1), keys)
+    # Only the decode sizes, once each, and no exl3_gemm warmup outside the one launch.
+    assert [entry[2] for entry in ext.fused] == [1, 2] and len(ext.calls) == 8
+    # The first call grew the four scratch buffers of the stream to MAX_DECODE_ROWS rows.
+    cpu = torch.device("cpu")
+    rows = ops.MAX_DECODE_ROWS
+    assert {key: buf.numel() for key, buf in ops._BF16_SCRATCH.items()} == {
+        ("x_fp16", cpu, 0): rows * 128, ("scale", cpu, 0): rows * 2, ("c", cpu, 0): rows * 256}
+    assert ops._GEMM_SCRATCH[cpu, 0].numel() == rows * 128 and not ops._GEMM_SCRATCH_RETIRED
+    # A new stream has its own scratch, so the kernel warms again there.
+    monkeypatch.setattr(linear, "_stream_id", lambda device: 1)
+    method.warmup(layer, (1,), keys)
+    assert len(ext.fused) == 3
+
+
+@pytest.mark.parametrize("mode", ops.RESCALE_MODES)
+def test_multi_gemv_scratch(monkeypatch, mode):
+    for name in ("_GEMM_SCRATCH", "_BF16_SCRATCH"):
+        monkeypatch.setattr(ops, name, {})
+    monkeypatch.setattr(ops, "_GEMM_SCRATCH_RETIRED", [])
+    cpu, rows = torch.device("cpu"), ops.MAX_DECODE_ROWS
+    x = torch.zeros(3, 256, dtype=torch.bfloat16)
+    buffers = ops.multi_gemv_scratch(x, 384, mode)
+    assert (buffers[2] is None) == (mode != "auto")
+    live = [t for t in buffers if t is not None]
+    for t, dtype, cols in zip(buffers, (torch.half, torch.half, torch.float32, torch.float32), (256, 256, 2, 384)):
+        assert t is None or (t.dtype == dtype and t.shape == (3, cols) and t.is_contiguous()
+                             and t.storage_offset() == 0 and t.data_ptr() % 16 == 0)
+    # Four allocations, so no buffer overlaps another.
+    assert len({t.untyped_storage().data_ptr() for t in live}) == len(live)
+    assert ops._GEMM_SCRATCH[cpu, 0].numel() == rows * 256
+    assert ops._BF16_SCRATCH["c", cpu, 0].numel() == rows * 384
+    # Every decode batch reuses them.
+    again = ops.multi_gemv_scratch(torch.zeros(rows, 256, dtype=torch.bfloat16), 384, mode)
+    assert [t.data_ptr() for t in again if t is not None] == [t.data_ptr() for t in live]
+    # A wider leaf grows c_buf outside capture, to MAX_DECODE_ROWS rows even for one row, and the replaced buffer
+    # stays alive for the graphs that hold it.
+    old = ops._BF16_SCRATCH["c", cpu, 0]
+    grown = ops.multi_gemv_scratch(x[:1], 512, mode)[3]
+    assert grown.shape == (1, 512) and ops._BF16_SCRATCH["c", cpu, 0].numel() == rows * 512
+    assert len(ops._GEMM_SCRATCH_RETIRED) == 1 and ops._GEMM_SCRATCH_RETIRED[0] is old
+    # In capture, no pool changes: a buffer that holds the rows is a view, and one that is too small is None, for
+    # the kernel to allocate from the graph pool.
+    monkeypatch.setattr(ops, "_capturing", lambda x: True)
+
+    def pools():
+        return [{key: id(buf) for key, buf in pool.items()} for pool in (ops._GEMM_SCRATCH, ops._BF16_SCRATCH)]
+
+    before = pools()
+    assert all(t is None for t in ops.multi_gemv_scratch(torch.zeros(rows + 1, 256, dtype=torch.bfloat16), 512, mode))
+    x16, a_had, scale, c = ops.multi_gemv_scratch(torch.zeros(2, 512, dtype=torch.bfloat16), 1024, mode)
+    assert x16.shape == a_had.shape == (2, 512) and c.shape == (2, 1024) and (scale is None) == (mode != "auto")
+    assert ops.gemm_scratch(torch.zeros(rows, 512, dtype=torch.bfloat16)).shape == (rows, 512)
+    assert pools() == before and len(ops._GEMM_SCRATCH_RETIRED) == 1
+
+
+@pytest.fixture
+def vllm_ops(runtime):
+    """Register the custom ops as vLLM does, with a CPU kernel, in a library that the test owns."""
+    lib = torch.library.Library("vllm", "FRAGMENT")
+
+    def op(name, fn, mutates_args, fake_impl):
+        lib.define(name + torch.library.infer_schema(fn, mutates_args=mutates_args))
+        lib.impl(name, fn, "CPU")
+        lib._register_fake(name, fake_impl)
+
+    runtime.module("vllm.utils.torch_utils", direct_register_custom_op=op)
+    ops.register_custom_ops()
+    yield torch.ops.vllm
+    torch._dynamo.reset()
+    lib._destroy()
+
+
+def compile_apply(method, layer):
+    """Return method.apply compiled by Dynamo with a dynamic batch size, and the list of graphs that it captures."""
+    graphs = []
+
+    def backend(gm, example_inputs):
+        graphs.append(gm.graph)
+        return gm.forward
+
+    fn = torch.compile(lambda x, bias: method.apply(layer, x, bias), backend=backend, fullgraph=True, dynamic=False)
+
+    def run(x, bias):
+        # Only the batch size is dynamic, so the widths and rates of the leaves stay constants.
+        torch._dynamo.mark_dynamic(x, 0)
+        return fn(x, bias)
+
+    return run, graphs
+
+
+def called(graph):
+    """Return the name of each operation that a captured graph calls."""
+    return [str(getattr(node.target, "__name__", node.target)).split(".")[0] for node in graph.nodes
+            if node.op in ("call_function", "call_method")]
+
+
+@pytest.mark.parametrize("kernels", ["multi", "none"])
+@pytest.mark.parametrize("mode", ops.RESCALE_MODES)
+def test_compiled_bf16_linear_is_one_op(runtime, ext, vllm_ops, monkeypatch, mode, kernels):
+    if kernels == "multi":
+        fused_bf16_ext(ext)
+    layer, method = bf16_layer(runtime, monkeypatch, 3, mode)
+    widths, flags = (100, 128, 128), (True,) * 3 if mode == "auto" else (False, True, False)
+    bias = bf16_bias(sum(widths))
+    inputs = [bf16_input(m, m) for m in (5, 9, ops.MAX_DECODE_ROWS + 1)]
+    want = [method.apply(layer, x, bias) for x in inputs]
+    method._is_cuda = True
+    fn, graphs = compile_apply(method, layer)
+    log = getattr(ext, "fused", [])
+    for x, expected in zip(inputs, want):
+        log.clear()
+        ext.calls.clear()
+        assert torch.equal(fn(x, bias), expected)
+        # The op takes one launch for decode rows and the prefill of each leaf for prefill rows, or PyTorch.
+        assert [call[0] for call in ext.calls] == gemm_kinds(method, len(x))
+        assert log == ([] if kernels == "none" else fused_log(mode, len(x), widths, flags, True, True))
+    # One graph serves every batch size, and the op is its only computation, with the bias inside it.
+    graph, = graphs
+    names = called(graph)
+    assert names.count("pqx_bf16_linear_fwd") == 1, names
+    assert set(names) <= {"pqx_bf16_linear_fwd", "reshape", "view", "size", "sym_size", "getitem"}, names
+
+
+@pytest.mark.parametrize("case", ["five", "gain"])
+def test_compiled_stacked_bf16_uses_fused_ops(runtime, ext, vllm_ops, monkeypatch, case):
+    fused_bf16_ext(ext)
+    if case == "five":
+        layer, method = bf16_layer(runtime, monkeypatch, 5)
+        widths, fused = (100, 128, 128, 256, 128), True
+    else:
+        # A leaf with a gain multiplies by the two scale factors itself, so the bias is added after the leaves.
+        layer = runtime.linear.MergedColumnParallelLinear()
+        specs = [leaf(3), rtq1_leaf(2.5)]
+        method = create(runtime, layer, specs, dtype=torch.bfloat16)
+        load(layer, specs[0], 0)
+        load(layer, specs[1], 1, scales=(torch.ones(128, dtype=torch.bfloat16) * 2,
+                                         torch.ones(128, dtype=torch.bfloat16) * 3))
+        method.process_weights_after_loading(layer)
+        assert method.plan[1].has_gain
+        widths, fused = (128,), False
+    assert not method._bf16_linear and method._bias_fusable == fused
+    bias = bf16_bias(method._total_out)
+    inputs = [bf16_input(m, m) for m in (2, 7, ops.MAX_DECODE_ROWS + 1)]
+    want = [method.apply(layer, x, bias) for x in inputs]
+    method._is_cuda = True
+    fn, graphs = compile_apply(method, layer)
+    for x, expected in zip(inputs, want):
+        assert torch.equal(fn(x, bias), expected)
+    graph, = graphs
+    names = called(graph)
+    assert names.count("pqx_bf16_rescale_fwd") == 1 and names.count("pqx_bf16_unscale_fwd") == len(widths), names
+    # No PyTorch rescale, and no bias add when every leaf adds its columns.
+    assert not {"abs", "amax", "sqrt", "maximum", "mean"} & set(names) and ("add" in names) != fused, names
+    # Eager decode takes the bound kernels: one rescale, and the unscale of each leaf into its columns.
+    ext.fused.clear()
+    assert torch.equal(method.apply(layer, inputs[1], bias), want[1])
+    assert ext.fused == fused_log("auto", 7, widths, None, fused, False)
+
+
+def test_capturing_uses_input_device(monkeypatch):
+    for name in ("_GEMM_SCRATCH", "_BF16_SCRATCH"):
+        monkeypatch.setattr(ops, name, {})
+    monkeypatch.setattr(ops, "_GEMM_SCRATCH_RETIRED", [])
+    dev0, dev1 = torch.device("cuda", 0), torch.device("cuda", 1)
+    current = [dev0]
+    capturing = {dev0: False, dev1: True}
+    entered = []
+
+    class DeviceCtx:
+        def __init__(self, dev):
+            self.dev = torch.device(dev)
+
+        def __enter__(self):
+            self.prev = current[0]
+            current[0] = self.dev
+            entered.append(self.dev)
+
+        def __exit__(self, *exc):
+            current[0] = self.prev
+
+    monkeypatch.setattr(torch.cuda, "device", DeviceCtx)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[current[0]])
+    x1 = SimpleNamespace(is_cuda=True, device=dev1, shape=(ops.MAX_DECODE_ROWS + 1, 256))
+    x0 = SimpleNamespace(is_cuda=True, device=dev0, shape=(ops.MAX_DECODE_ROWS + 1, 256))
+    assert ops._capturing(x1) is True and current[0] == dev0 and entered == [dev1]
+    assert ops._capturing(x0) is False and current[0] == dev0 and entered == [dev1, dev0]
+    # Pool must not grow when x.device is capturing even if the thread's current device is not.
+    pool = {("c", dev1, 0): torch.empty(16, dtype=torch.float32)}
+    assert ops._pooled(pool, ("c", dev1, 0), x1, 512, torch.float32) is None
+    assert pool[("c", dev1, 0)].numel() == 16 and not ops._GEMM_SCRATCH_RETIRED
+    # And when the thread's current device is capturing but x.device is not, _capturing returns False.
+    capturing[dev0], capturing[dev1] = True, False
+    assert ops._capturing(x1) is False and current[0] == dev0
+
+
+def test_bf16_linear_zero_rows_validates():
+    x = torch.empty(0, 128, dtype=torch.bfloat16)
+    b = torch.zeros(8, 8, 48, dtype=torch.int16)
+    u = torch.ones(128, dtype=torch.half)
+    v = torch.ones(128, dtype=torch.half)
+    suh_abs = torch.ones(128, dtype=torch.float32)
+    suh_max = torch.tensor(1.0, dtype=torch.float32)
+    suh_norm = torch.ones(128, dtype=torch.float32)
+    bias = torch.zeros(100, dtype=torch.bfloat16)
+    for mode in ops.RESCALE_MODES:
+        out = ops.pqx_bf16_linear_fwd(x, [b], [u], [v], [100], [3.0], [True], [False],
+                                      suh_abs if mode == "auto" else None,
+                                      suh_max if mode == "auto" else None,
+                                      suh_norm if mode == "auto" else None, mode, bias)
+        assert out.shape == (0, 100) and out.dtype == torch.bfloat16
+    bad_cases = [
+        dict(widths=[0]),
+        dict(widths=[-1]),
+        dict(widths=[129]),
+        dict(widths=[True]),
+        dict(x=torch.empty(0, 64, dtype=torch.bfloat16)),
+        dict(suh_abs=None),
+        dict(suh_max=None),
+        dict(suh_abs=torch.ones(128, dtype=torch.half)),
+        dict(suh_abs=torch.ones(64, dtype=torch.float32)),
+        dict(suh_abs=torch.ones(128, dtype=torch.float32, device="meta")),
+        dict(suh_max=torch.ones(2, dtype=torch.float32)),
+        dict(ks=[4.0]),
+        dict(trellises=[torch.zeros(8, 8, 48, dtype=torch.int32)]),
+        dict(trellises=[torch.zeros(4, 8, 48, dtype=torch.int16)]),
+        dict(suhs=[torch.ones(128, dtype=torch.float32)]),
+        dict(svhs=[torch.ones(128, dtype=torch.half, device="meta")]),
+        dict(bias=torch.zeros(100, dtype=torch.bfloat16, device="meta")),
+    ]
+    for overrides in bad_cases:
+        kw = dict(x=x, trellises=[b], suhs=[u], svhs=[v], widths=[100], ks=[3.0], fp32_flags=[True],
+                  int8_prefills=[False], suh_abs=suh_abs, suh_max=suh_max, suh_norm=suh_norm, mode="auto", bias=bias)
+        kw.update(overrides)
+        if "widths" in overrides and type(overrides["widths"][0]) is int and overrides["widths"][0] > 0:
+            kw["bias"] = torch.zeros(overrides["widths"][0], dtype=torch.bfloat16)
+        with pytest.raises(ValueError):
+            ops.pqx_bf16_linear_fwd(kw["x"], kw["trellises"], kw["suhs"], kw["svhs"], kw["widths"], kw["ks"],
+                                    kw["fp32_flags"], kw["int8_prefills"], kw["suh_abs"], kw["suh_max"],
+                                    kw["suh_norm"], kw["mode"], kw["bias"])

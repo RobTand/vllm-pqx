@@ -1,5 +1,6 @@
 """Resolve individual checkpoint leaves before vLLM stacks their weights."""
 
+import bisect
 import os
 from dataclasses import dataclass, replace
 
@@ -136,6 +137,7 @@ class PqxConfig(QuantizationConfig):
         self._warm_keys = set()
         self._warm_moe_keys = set()
         self._warm_rdna_devices = set()
+        self._expert_index = None
         self._checked = self._tied = False
 
     @staticmethod
@@ -443,9 +445,7 @@ class PqxConfig(QuantizationConfig):
             from vllm.model_executor.layers.fused_moe import FusedMoE as RoutedExperts
         if not isinstance(layer, RoutedExperts):
             return None
-        group = {n: s for n, s in self.checkpoint.leaves.items()
-                 if n.startswith(prefix + ".") and (
-                     prefix.rsplit(".", 1)[-1] == "experts" or n[len(prefix) + 1:].split(".")[0].isdigit())}
+        group = self._expert_group(prefix)
         if not group:
             raise ValueError(f"{prefix} missing checkpoint expert leaves")
         if any(s.is_ring_embedding for s in group.values()):
@@ -466,3 +466,30 @@ class PqxConfig(QuantizationConfig):
         self._claimed_leaves.update(group)
         self._claimed_modules.add(prefix)
         return method
+
+    def _expert_group(self, prefix):
+        """Return the expert leaves of prefix in checkpoint order: each leaf below prefix if its last
+        component is experts, else each leaf whose next component after prefix is a number.
+
+        A sorted list of the existing leaf names keeps index memory O(len(leaves)) with no copied
+        prefix strings, and bisect narrows each lookup to names starting with prefix + '.'. A renamed
+        checkpoint has a new leaves dict, which rebuilds the index."""
+        leaves = self.checkpoint.leaves
+        if self._expert_index is None or self._expert_index[0] is not leaves:
+            self._expert_index = leaves, sorted(leaves), {n: i for i, n in enumerate(leaves)}
+        _, names, order = self._expert_index
+        base = prefix + "."
+        lo = bisect.bisect_left(names, base)
+        hi = bisect.bisect_left(names, prefix + "/")  # ord("/") == ord(".") + 1: exact startswith(base) range.
+        if lo == hi:
+            return {}
+        if prefix.rsplit(".", 1)[-1] == "experts":
+            matched = names[lo:hi]
+        else:
+            start = len(base)
+            matched = [n for n in names[lo:hi]
+                       if n[start:None if (dot := n.find(".", start)) < 0 else dot].isdigit()]
+            if not matched:
+                return {}
+        matched.sort(key=order.__getitem__)
+        return {n: leaves[n] for n in matched}

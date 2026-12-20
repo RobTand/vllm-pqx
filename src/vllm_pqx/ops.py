@@ -4,6 +4,7 @@ import itertools
 import math
 import threading
 import weakref
+from typing import Optional
 
 import torch
 from torch import Tensor
@@ -21,6 +22,7 @@ EXT_RATES_PLAN_MAX_ROWS = 16
 EXT_RATES_MAX_DIM = 32768
 EXT_RATES_SERVING_K2 = (9, 11, 13)
 MAX_DECODE_ROWS = 144
+MAX_MULTI_GEMV_LEAVES = 4
 CAPTURE_SIZES = (1, 2, 3, 4, 8, 16, 32, 48, 64, 80, 96, 112, 128)
 RESCALE_MODES = ("auto", "clamp", "off")
 WIRE_DTYPES = dict(trellis=torch.int16, suh=torch.half, svh=torch.half,
@@ -29,17 +31,19 @@ _STRICT_WORDS = frozenset(int(k * TILE) for k in STRICT_RATES)
 _SQRT_PAD_TO = math.sqrt(PAD_TO)
 _BF16_MAX = torch.finfo(torch.bfloat16).max
 _REGISTERED = False
-# One flat FP16 exl3_gemm scratch per (device, stream), shared by every layer on that stream.
+# One flat scratch of each kind per (device, stream), shared by every layer on that stream: the FP16 exl3_gemm
+# Hadamard scratch, and the FP16 input, (m, 2) FP32 scale and FP32 GEMM output of pqx_multi_gemv_bf16.
 # A captured graph can hold the address of a buffer that later grows, so a replaced buffer stays alive.
-_GEMM_SCRATCH, _GEMM_SCRATCH_RETIRED = {}, []
+_GEMM_SCRATCH, _BF16_SCRATCH, _GEMM_SCRATCH_RETIRED = {}, {}, []
 
 
 class _ExtRatesHandle:
     __slots__ = ("plan_id", "plan", "ext", "has_mma", "max_rows", "sides", "out_n", "wide", "out_pad",
-                 "rotate_in", "rotate_out", "gemv_limit", "gemv_fn", "mma_fn", "__weakref__")
+                 "rotate_in", "rotate_out", "gemv_limit", "gemv_fn", "mma_fn", "device", "__weakref__")
 
-    def __init__(self, plan_id, plan, ext, has_mma, max_rows, sides, out_n, wide):
+    def __init__(self, plan_id, plan, ext, has_mma, max_rows, sides, out_n, wide, device):
         self.plan_id, self.plan, self.ext, self.has_mma, self.max_rows = plan_id, plan, ext, has_mma, max_rows
+        self.device = device
         self.sides, self.out_n, self.wide, self.out_pad = sides, out_n, wide, pad_128(out_n)
         self.rotate_in, self.rotate_out = sides in ("in_out", "in_only"), sides in ("in_out", "out_only")
         self.gemv_limit = min(EXT_RATES_GEMV_MAX_ROWS, max_rows)
@@ -55,18 +59,44 @@ def stream_id(device):
     return torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else 0
 
 
-def gemm_scratch(x):
-    """Return an (m, k) view of the exl3_gemm Hadamard scratch for x's stream. Grow it only outside capture."""
-    m, k = x.shape
-    key = (x.device, stream_id(x.device))
-    buf = _GEMM_SCRATCH.get(key)
-    if buf is None or buf.numel() < m * k:
-        if x.is_cuda and torch.cuda.is_current_stream_capturing():
-            return torch.empty_like(x)
+def _capturing(x):
+    # Query capture on x's device rather than the thread's current device. CPU torch has no capture query.
+    if not x.is_cuda:
+        return False
+    with torch.cuda.device(x.device):
+        return torch.cuda.is_current_stream_capturing()
+
+
+def _pooled(pool, key, x, cols, dtype):
+    """Return an (m, cols) view at offset 0 of the flat buffer pool[key], for m = x.shape[0]. Outside capture, grow
+    the buffer to hold at least MAX_DECODE_ROWS rows; in capture, return None when it is too small."""
+    m = x.shape[0]
+    buf = pool.get(key)
+    need = max(m, MAX_DECODE_ROWS) * cols
+    if (buf is None or buf.numel() < need) and not _capturing(x):
         if buf is not None:
             _GEMM_SCRATCH_RETIRED.append(buf)
-        buf = _GEMM_SCRATCH[key] = x.new_empty(max(m, MAX_DECODE_ROWS) * k)
-    return buf[:m * k].view(m, k)
+        buf = pool[key] = torch.empty(need, dtype=dtype, device=x.device)
+    return None if buf is None or buf.numel() < m * cols else buf[:m * cols].view(m, cols)
+
+
+def gemm_scratch(x):
+    """Return an (m, k) FP16 view of the exl3_gemm Hadamard scratch for x's stream, for any x dtype."""
+    m, k = x.shape
+    scratch = _pooled(_GEMM_SCRATCH, (x.device, stream_id(x.device)), x, k, torch.float16)
+    return torch.empty((m, k), dtype=torch.float16, device=x.device) if scratch is None else scratch
+
+
+def multi_gemv_scratch(x, max_n_pad, mode):
+    """Return the x_fp16_buf, a_had_buf, scale_buf and c_buf of pqx_multi_gemv_bf16 for the (m, k) x: four
+    separate allocations of x's stream, each at offset 0. scale_buf is None unless mode is "auto". In capture, a
+    buffer that is too small is None, and the kernel allocates it from the pool of the graph."""
+    m, k = x.shape
+    key = (x.device, stream_id(x.device))
+    return (_pooled(_BF16_SCRATCH, ("x_fp16", *key), x, k, torch.float16),
+            _pooled(_GEMM_SCRATCH, key, x, k, torch.float16),
+            _pooled(_BF16_SCRATCH, ("scale", *key), x, 2, torch.float32) if mode == "auto" else None,
+            _pooled(_BF16_SCRATCH, ("c", *key), x, max_n_pad, torch.float32))
 
 
 def unpack_bitfield_signs(tensor):
@@ -223,7 +253,7 @@ def prepare_ext_rates(trellis, suh, svh, k, in_pad, out_n, *, sides, wide=False)
     has_mma = ext_rates_has_mma(ext, plan)
     with _EXT_RATES_LOCK:
         plan_id = next(_NEXT_EXT_RATES_ID)
-        handle = _ExtRatesHandle(plan_id, plan, ext, has_mma, max_rows, sides, out_n, wide)
+        handle = _ExtRatesHandle(plan_id, plan, ext, has_mma, max_rows, sides, out_n, wide, trellis.device)
         _EXT_RATES_PLANS[plan_id] = handle
     return handle
 
@@ -232,7 +262,9 @@ def ext_rates_forward(x, handle, suh, svh, out_n, *, sides, fp32, wide=False):
     require(sides in SIDES, f"Invalid rotation sides {sides}")
     require((sides, out_n, wide) == (handle.sides, handle.out_n, handle.wide),
             f"ExtRatesPlan {handle.plan_id} serves sides={handle.sides}, out_n={handle.out_n}, wide={handle.wide}")
-    require(x.device == suh.device, f"PQX x requires device {suh.device}")
+    device = handle.device
+    if not x.device == suh.device == svh.device == device:
+        raise ValueError(f"PQX x, suh and svh require device {device}")
     m, in_pad = x.shape
     out_dtype = torch.float32 if fp32 or wide else torch.half
     if not m:
@@ -382,40 +414,213 @@ def register_custom_ops():
     def ext_rates(x, suh, svh, out_n, sides, out_fp32, wide, plan_id):
         return _output(x, out_n, out_fp32 or wide)
 
+    def bf16_linear(x, trellises, suhs, svhs, widths, ks, fp32_flags, int8_prefills, suh_abs, suh_max, suh_norm,
+                    mode, bias):
+        return x.new_empty((x.shape[0], sum(widths)), dtype=torch.bfloat16)
+
+    def bf16_rescale(x, suh_abs, suh_max, suh_norm, mode):
+        return (x.new_empty(x.shape, dtype=torch.float16),
+                x.new_empty((x.shape[0] if mode == "auto" else 0, 2), dtype=torch.float32))
+
+    def bf16_unscale_into(y, scale, width, bias):
+        return y.new_empty((y.shape[0], width), dtype=torch.bfloat16)
+
     for fn, fake in ((pqx_reconstruct_fwd, reconstruct), (pqx_ring_embedding, embedding),
                      (pqx_ext_rates_fwd, ext_rates), (pqx_gemm_fwd, gemm),
-                     (pqx_fp16_prefill, prefill), (pqx_int8_prefill, prefill)):
+                     (pqx_fp16_prefill, prefill), (pqx_int8_prefill, prefill),
+                     (pqx_bf16_linear_fwd, bf16_linear), (pqx_bf16_rescale_fwd, bf16_rescale),
+                     (pqx_bf16_unscale_fwd, bf16_unscale_into)):
         impl = _dispatch(fn) if fake is prefill else fn
         direct_register_custom_op(fn.__name__, impl, mutates_args=[], fake_impl=fake)
     _REGISTERED = True
 
 
 def bf16_safe_rescale(x_2d, suh_abs, suh_max, mode="auto", *, suh_norm=None):
-    """suh_norm, when given, is the precomputed suh_abs / suh_max."""
+    """Return FP16 rows and the FP32 (first, second) factors, or None, for bf16_unscale.
+
+    suh_norm, when given, is the precomputed suh_abs / suh_max. x_2d is never written: the (m, d)
+    work happens in place on one private FP32 copy, in the same IEEE operations and order as
+    ((x / first) / second) and (|x| / peak) * suh_norm, so the result is bit-exact with them."""
     if mode not in RESCALE_MODES:
         raise ValueError(f"unknown BF16 rescale mode {mode}")
     if mode == "off":
         return x_2d.half().contiguous(), None
-    x = x_2d.float()
+    x = x_2d.to(torch.float32, copy=True)
     if mode == "clamp":
-        return x.clamp(-65504.0, 65504.0).half().contiguous(), None
+        return x.clamp_(-65504.0, 65504.0).half().contiguous(), None
     ax = x.abs()
-    peak = ax.amax(-1, keepdim=True).clamp(min=1.0)
-    norm = (ax / peak) * (suh_abs / suh_max if suh_norm is None else suh_norm)
+    peak = ax.amax(-1, keepdim=True).clamp_(min=1.0)
+    norm = ax.div_(peak).mul_(suh_abs / suh_max if suh_norm is None else suh_norm)
     blocks = norm.unflatten(-1, (-1, PAD_TO)).mean(-1)
     bound = blocks.amax(-1, keepdim=True) * _SQRT_PAD_TO
     ratio = (suh_max * torch.maximum(norm.amax(-1, keepdim=True), bound)).clamp(min=1.0) / 49152.0
     s = (peak.double() * ratio.double()).clamp(min=1.0)
     first = s.sqrt().float()
     second = (s / first.double()).float()
-    return ((x / first) / second).half().contiguous(), (first, second)
+    return x.div_(first).div_(second).half().contiguous(), (first, second)
 
 
-def bf16_unscale(c, scale):
-    if scale is None:
-        return c.bfloat16()
-    first, second = scale
-    return c.float().mul_(first).mul_(second).clamp_(-_BF16_MAX, _BF16_MAX).bfloat16()
+def scale_factors(scale):
+    """Return the (m, 1) FP32 first and second factors of a scale: an (m, 2) tensor or a (first, second) pair."""
+    return scale.split(1, dim=1) if isinstance(scale, Tensor) else scale
+
+
+def bf16_unscale(c, scale, *, inplace=False, out=None):
+    """Return c * first * second, clamped to the BF16 range, as BF16. scale is as for scale_factors, or None.
+
+    inplace=True lets an FP32 c hold the FP32 product; otherwise c is never written. out, when given,
+    is an (m, n) BF16 tensor that receives the result, and the call returns it."""
+    if scale is not None:
+        first, second = scale_factors(scale)
+        c = c.float().mul_(first) if inplace or c.dtype != torch.float32 else c * first
+        c = c.mul_(second).clamp_(-_BF16_MAX, _BF16_MAX)
+    return c.bfloat16() if out is None else out.copy_(c)
+
+
+def plain(t, align=1):
+    """Return t, or a copy of it, as a native kernel reads it: contiguous, with no negative or conjugate bit, and
+    aligned to align bytes. None stays None."""
+    if t is not None:
+        t = t.contiguous().resolve_neg().resolve_conj()
+        if t.data_ptr() % align:
+            t = t.clone()
+    return t
+
+
+# Optional fused BF16 kernels of the native extension. Each replaces a chain of small PyTorch launches with the
+# same IEEE operations. The native rescale sums each 128-column block in its own order, so an "auto" scale above 1
+# can differ from the PyTorch one in the last bits. PqxLinearMethod binds the kernels once at load for eager CUDA,
+# and the registered pqx_bf16_* ops look them up when they run, so torch.compile and CUDA graphs execute them too.
+# The wrappers below are the only callers, so each ABI is stated once, there.
+FUSED_BF16_KERNELS = ("bf16_rescale_to_fp16", "fp32_unscale_to_bf16_into", "pqx_multi_gemv_bf16")
+
+
+def fused_bf16_kernels(ext):
+    """Return each fused BF16 kernel that ext exports, by name. A missing kernel maps to None."""
+    return {name: fn if callable(fn := getattr(ext, name, None)) else None for name in FUSED_BF16_KERNELS}
+
+
+def bf16_safe_rescale_fused(fn, x, suh_abs, suh_max, suh_norm, mode):
+    """Return bf16_safe_rescale(x, suh_abs, suh_max, mode, suh_norm=suh_norm) with the scale as one (m, 2) FP32
+    tensor, or None unless mode is "auto".
+
+    ABI: fn(x_bf16, suh_abs, suh_max, mode, out_fp16, out_scale) -> (x_fp16, scale or None) does it in one
+    launch; without fn, PyTorch does. x is a plain (m, k) BF16 tensor. Only "auto" takes suh_abs, (k,) FP32, and
+    suh_max, 0-dim FP32, and only "auto" writes a scale."""
+    if fn is None:
+        x16, scale = bf16_safe_rescale(x, suh_abs, suh_max, mode, suh_norm=suh_norm)
+        return x16, None if scale is None else torch.cat(scale, dim=1)
+    auto = mode == "auto"
+    return fn(x, suh_abs if auto else None, suh_max if auto else None, mode, None, None)
+
+
+def bf16_unscale_fused(fn, y, scale, out, col, width, bias, *, inplace=False):
+    """Write bf16_unscale(y[:, :width], scale) + bias into the columns col:col + width of out and return out.
+
+    ABI: fn(y, scale, out_bf16, col_offset, bias, width) -> None does it in one launch, for an FP32 y, or an FP16
+    y with no scale; without fn, PyTorch does, and inplace=True lets it write y. y is a plain (m, >= width)
+    tensor, scale the (m, 2) FP32 scale or None, out_bf16 a contiguous (m, >= col + width) BF16 tensor and bias a
+    plain (width,) BF16 tensor or None. The bias adds in BF16: bf16(fp32(out) + fp32(bias))."""
+    if fn is not None and (y.dtype == torch.float32 or (y.dtype == torch.float16 and scale is None)):
+        fn(y, scale, out, col, bias, width)
+        return out
+    view = out[:, col:col + width]
+    bf16_unscale(y[:, :width], scale, inplace=inplace, out=view)
+    if bias is not None:
+        view.add_(bias)
+    return out
+
+
+def multi_gemv_bf16(fn, x, trellises, suhs, svhs, widths, fp32_flags, suh_abs, suh_max, mode, bias):
+    """Return every leaf of a BF16 projection, plus bias, from one launch of fn, as a new (m, sum(widths)) BF16
+    tensor.
+
+    ABI: fn(x_bf16, trellises, suhs, svhs, widths, fp32_flags, out_bf16, suh_abs, suh_max, mode, bias, mcg, mul1,
+    x_fp16_buf, a_had_buf, scale_buf, c_buf) -> None. x is the plain (m, k) BF16 input with 1 <= m <=
+    MAX_DECODE_ROWS. The 1 to MAX_MULTI_GEMV_LEAVES leaves are exl3_gemm leaves with no gain, in output order,
+    each with its packed planes, output width and FP32 output flag. Only "auto" takes suh_abs and suh_max. bias
+    is a plain (sum(widths),) BF16 tensor or None. The scratch is multi_gemv_scratch(x, ...)."""
+    out = x.new_empty((x.shape[0], sum(widths)), dtype=torch.bfloat16)
+    auto = mode == "auto"
+    fn(x, trellises, suhs, svhs, widths, fp32_flags, out, suh_abs if auto else None, suh_max if auto else None,
+       mode, bias, False, True, *multi_gemv_scratch(x, max(v.numel() for v in svhs), mode))
+    return out
+
+
+def _check_auto_scales(x, suh_abs, suh_max, suh_norm):
+    k = x.shape[1]
+    for name, t, shapes in (("suh_abs", suh_abs, ((k,),)), ("suh_max", suh_max, ((), (1,)))):
+        if (not isinstance(t, Tensor) or t.dtype != torch.float32 or t.device != x.device
+                or t.shape not in shapes or not t.is_contiguous() or t.is_neg() or t.is_conj()):
+            raise ValueError(f"PQX {name} requires contiguous float32 {shapes} on {x.device}")
+    if suh_norm is not None and (not isinstance(suh_norm, Tensor) or suh_norm.dtype != torch.float32
+                                 or suh_norm.device != x.device or suh_norm.shape != (k,)):
+        raise ValueError(f"PQX suh_norm requires float32 ({k},) on {x.device}")
+
+
+def pqx_bf16_linear_fwd(x: Tensor, trellises: list[Tensor], suhs: list[Tensor], svhs: list[Tensor],
+                        widths: list[int], ks: list[float], fp32_flags: list[bool], int8_prefills: list[bool],
+                        suh_abs: Optional[Tensor], suh_max: Optional[Tensor], suh_norm: Optional[Tensor],
+                        mode: str, bias: Optional[Tensor]) -> Tensor:
+    """Return the (m, k) BF16 x through exl3_gemm leaves with no gain, plus bias, as one (m, sum(widths)) BF16
+    tensor.
+
+    Decode rows of 1 to MAX_MULTI_GEMV_LEAVES leaves take one pqx_multi_gemv_bf16 launch. Other rows, or an
+    extension without it, rescale x once and write each leaf into its columns."""
+    leaves = (trellises, suhs, svhs, widths, ks, fp32_flags, int8_prefills)
+    if mode not in RESCALE_MODES:
+        raise ValueError(f"unknown BF16 rescale mode {mode}")
+    if not trellises or len(set(map(len, leaves))) != 1:
+        raise ValueError("PQX BF16 projection needs one trellis, suh, svh, width, rate and flag per leaf")
+    if any(type(n) is not int or n <= 0 for n in widths):
+        raise ValueError("PQX BF16 projection requires positive integer leaf widths")
+    total = sum(widths)
+    if (x.ndim != 2 or x.dtype != torch.bfloat16 or not x.shape[1] or x.shape[1] % PAD_TO
+            or bias is not None and (bias.dtype != torch.bfloat16 or bias.shape != (total,)
+                                     or bias.device != x.device)):
+        raise ValueError(f"PQX BF16 projection requires a 2D BF16 x and no bias or a ({total},) BF16 bias")
+    if mode == "auto":
+        _check_auto_scales(x, suh_abs, suh_max, suh_norm)
+    m = x.shape[0]
+    if not m:
+        probe = x.new_empty((0, x.shape[1]), dtype=torch.half)
+        for b, u, v, n, k, _, _ in zip(*leaves):
+            _operands(probe, b, u, v, n, k)
+        return x.new_empty((0, total), dtype=torch.bfloat16)
+    x, bias = plain(x, 16), plain(bias)
+    kernels = fused_bf16_kernels(get_ext())
+    multi = kernels["pqx_multi_gemv_bf16"]
+    if m <= MAX_DECODE_ROWS and multi is not None and len(trellises) <= MAX_MULTI_GEMV_LEAVES:
+        return multi_gemv_bf16(multi, x, trellises, suhs, svhs, widths, fp32_flags, suh_abs, suh_max, mode, bias)
+    x16, scale = bf16_safe_rescale_fused(kernels["bf16_rescale_to_fp16"], x, suh_abs, suh_max, suh_norm, mode)
+    out, col = x.new_empty((m, total), dtype=torch.bfloat16), 0
+    for b, u, v, n, k, fp32, int8 in zip(*leaves):
+        # Each leaf keeps its padded columns, and the unscale crops them.
+        fp32 = fp32 or scale is not None
+        y = (pqx_gemm_fwd(x16, b, u, v, fp32, v.numel()) if m <= MAX_DECODE_ROWS
+             else _prefill(x16, b, u, v, k, fp32, v.numel(), int8))
+        bf16_unscale_fused(kernels["fp32_unscale_to_bf16_into"], y, scale, out, col, n,
+                           None if bias is None else bias[col:col + n], inplace=True)
+        col += n
+    return out
+
+
+def pqx_bf16_rescale_fwd(x: Tensor, suh_abs: Optional[Tensor], suh_max: Optional[Tensor],
+                         suh_norm: Optional[Tensor], mode: str) -> tuple[Tensor, Tensor]:
+    """Return bf16_safe_rescale_fused of the BF16 x: FP16 x and its (m, 2) FP32 scale, or a (0, 2) scale unless
+    mode is "auto"."""
+    x = plain(x, 16)
+    x16, scale = bf16_safe_rescale_fused(fused_bf16_kernels(get_ext())["bf16_rescale_to_fp16"], x, suh_abs,
+                                         suh_max, suh_norm, mode)
+    return x16, x.new_empty((0, 2), dtype=torch.float32) if scale is None else scale
+
+
+def pqx_bf16_unscale_fwd(y: Tensor, scale: Optional[Tensor], width: int, bias: Optional[Tensor]) -> Tensor:
+    """Return bf16_unscale(y[:, :width], scale) + bias as a new (m, width) BF16 tensor."""
+    y = plain(y)
+    out = y.new_empty((y.shape[0], width), dtype=torch.bfloat16)
+    return bf16_unscale_fused(fused_bf16_kernels(get_ext())["fp32_unscale_to_bf16_into"], y, plain(scale), out, 0,
+                              width, plain(bias))
 
 
 def m_bucket(m):
