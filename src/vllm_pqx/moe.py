@@ -2,6 +2,7 @@
 
 import math
 import os
+import struct
 
 import torch
 from torch import nn
@@ -21,6 +22,7 @@ _INPUT_DTYPES = (torch.half, torch.bfloat16)
 MTILE_T1, MTILE_T2, FUSED_ROWS = 16, 32, 256
 _MOE_SLAB_BYTES, _MOE_SLAB_ALIGN = 128 * 1024 * 1024, 256
 _OFF = ("0", "false", "no", "off")
+_F16_MIN, _F16_MAX = torch.finfo(torch.float16).tiny, torch.finfo(torch.float16).max
 
 
 def _local_id(layer, expert_id):
@@ -87,6 +89,30 @@ def _half(t):
     return t if t.is_contiguous() else t.contiguous()
 
 
+def _swiglu_limit(prefix, value):
+    """Return a swiglu_limit as the FP16-representable float act_limit of the native kernels, or refuse it.
+
+    All four native MoE kernels (exl3_moe_coop, rdna_moe, MixedRateMoEPlan/OptionBMoePlan, and exl3_moe prefill)
+    apply a post-SiLU clamp: min(silu(g), limit) * clamp(u, -limit, limit). Because rdna_moe and exl3_moe prefill
+    cast act_limit to FP16, requiring a normal finite positive FP16 value ensures no kernel silently underflows
+    act_limit to 0 (disabling clamping) or overflows it to inf, and keeps decode and prefill thresholds identical.
+
+    Pre-SiLU qualification: models that clamp before SiLU compute silu(min(g, limit)) * clamp(u, -limit, limit).
+    For g <= limit the two agree exactly; for g > limit, 0 <= min(silu(g), limit) - silu(min(g, limit))
+    <= limit / (1 + exp(limit)) (at limit=10.0, <= 4.54e-4 on the gate, which can move gate * up by 1 BF16 ULP,
+    e.g. 99.0 vs 98.5 at g=20, u=9.875). At small limits (e.g. limit=1.0, gap ~0.269) the two diverge substantially;
+    models requiring exact pre-SiLU clamping there need a pre-SiLU native kernel."""
+    if type(value) not in (int, float):
+        raise ValueError(f"{prefix} invalid swiglu_limit {value!r}")
+    try:
+        f16 = struct.unpack("<e", struct.pack("<e", value))[0]
+    except OverflowError:
+        f16 = math.nan
+    if not _F16_MIN <= f16 <= _F16_MAX:
+        raise ValueError(f"{prefix} invalid swiglu_limit {value!r}")
+    return f16
+
+
 def _outside_capture(message="PQX MoE plan creation requires execution outside CUDA graph capture"):
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
         raise RuntimeError(message)
@@ -94,6 +120,7 @@ def _outside_capture(message="PQX MoE plan creation requires execution outside C
 
 class PqxMoEMethod(FusedMoEMethodBase):
     is_monolithic = supports_eplb = False
+    supports_swiglu_limit = True
 
     def __init__(self, moe, expert_leaves, *, prefix="", config=None, mixed_moe_ext=None):
         super().__init__(moe)
@@ -115,13 +142,22 @@ class PqxMoEMethod(FusedMoEMethodBase):
 
     def bind(self, layer):
         """Check the full expert group before the config claims any leaves."""
+        limits = {}
         for owner in (layer, self.moe, getattr(self.moe, "moe_parallel_config", None)):
             for key in ("has_bias", "apply_router_weight_on_input", "enable_eplb"):
                 if getattr(owner, key, False):
                     raise NotImplementedError(f"{self.prefix} unsupported {key}")
-            for key in ("swiglu_limit", "swiglu_alpha", "swiglu_beta"):
+            for key in ("swiglu_alpha", "swiglu_beta"):
                 if getattr(owner, key, None) is not None:
                     raise NotImplementedError(f"{self.prefix} unsupported {key}")
+            if (value := getattr(owner, "swiglu_limit", None)) is not None:
+                limits[value] = _swiglu_limit(self.prefix, value)
+        if len(limits) > 1:
+            raise ValueError(f"{self.prefix} conflicting swiglu_limit")
+        if limits and not (self.act_name == "silu" and self.gated):
+            raise NotImplementedError(f"{self.prefix} swiglu_limit requires silu activation")
+        self.swiglu_limit = next(iter(limits.values()), None)
+        self.act_limit = self.swiglu_limit or 0.0
         up = getattr(layer, "ckpt_up_proj_name", "up_proj" if self.gated else None)
         if self.gated != (up is not None) or self.gated != self.moe.is_act_and_mul:
             raise ValueError(f"{self.prefix} activation and up projection disagree")
@@ -331,7 +367,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
             Hi=self.hi, H=self.hidden_size, I=self.inter, Ho=self.hi, H_out=self.hidden_size,
             E=self.local_num_experts, topk_max=self.topk, max_bsz=self.decode_max_b, **self.ptrs,
             k2_gate=gu, k2_up=gu, k2_down=down, g_bias=None, u_bias=None, d_bias=None,
-            act=self.act_name, act_limit=0.0, act_limit2=0.0, gated=self.gated)
+            act=self.act_name, act_limit=self.act_limit, act_limit2=0.0, gated=self.gated)
         self._mixed_run = self.mixed_moe_plan.run
 
     def _select_rdna(self, ext):
@@ -369,7 +405,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
                      _keep(layer, "coop_ctr", torch.zeros(length, dtype=torch.int32, device=device)),
                      scratch("out_buf", self.hi, torch.float32, rows))
         self._coop_args = (0, self.local_num_experts, self.hi, *self._ptr_tuple, None, None, None,
-                           self.k_gu, self.k_gu, self.k_d, False, True, self.act_id, 0.0, 0.0, self.gated,
+                           self.k_gu, self.k_gu, self.k_d, False, True, self.act_id, self.act_limit, 0.0, self.gated,
                            *self.work, None, None)
         if rdna is not None:
             self._prepare_rdna(layer, device, ext, *((yh, gu) if self.gated else (yh[:slots], gu[:slots])), *rdna)
@@ -383,7 +419,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
         else:
             gate_up = tuple(self.ptrs[f"u_{k}"] for k in _PLANES)
         head = (*gate_up, *(self.ptrs[f"d_{k}"] for k in _PLANES), None, None, None, yh, gu, *self.work[4:6])
-        tail = (codes[0], 2, codes[1], 2, self.act_id, self.gated, 0.0, 0.0, 0, self.local_num_experts)
+        tail = (codes[0], 2, codes[1], 2, self.act_id, self.gated, self.act_limit, 0.0, 0, self.local_num_experts)
         # out_dst for batch b is the first b rows of hidden_size floats in out_buf: contiguous, aligned
         # and disjoint from yh, gu, a_had, out and the input.
         flat, rdna_args = self.work[-1].view(-1), [None]
@@ -405,7 +441,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
         seen = self.config._warm_moe_keys if self.config else set()
         for m in ops.CAPTURE_SIZES:
             rdna = m <= self.rdna_bsz_max
-            key = (rdna, self.hi, self.inter, self.hi, self.k_gu, self.k_d, self.act_id, self.gated,
+            key = (rdna, self.hi, self.inter, self.hi, self.k_gu, self.k_d, self.act_id, self.act_limit, self.gated,
                    self.local_num_experts, self.topk, m, device)
             if m <= self.bsz_max and key not in seen:
                 x = torch.zeros((m, self.hidden_size), dtype=torch.half, device=device)
@@ -468,7 +504,8 @@ class _SingleSortPrefill:
     """Sort all assignments once per chunk. Each rate uses a slice of that order."""
 
     def __init__(self, method, device, rates):
-        self.hi, self.inter, self.topk, self.act = method.hi, method.inter, method.topk, method.act_id
+        self.hi, self.inter, self.topk = method.hi, method.inter, method.topk
+        self.act, self.limit = method.act_id, method.act_limit
         self.capture_limit, self.capture_hint = method._capture_hint()
         self.buckets, self.temp = [], None
         groups = {}
@@ -547,5 +584,5 @@ class _SingleSortPrefill:
                     priority = _fused_order(rows, lo, hi, x.device) if tile == 64 else None
                     ext.exl3_moe(x, out, bins, tokens[slots], sorted_rw[slots], *self.temp, self.act,
                                  gu, gu, down, *tables, False, True, False, True, False, True,
-                                 0.0, 0.0, active, scratch, starts[begin:end], lo, hi, tile, priority)
+                                 self.limit, 0.0, active, scratch, starts[begin:end], lo, hi, tile, priority)
         ext.exl3_moe_gather(out, scratch, flat, inv, starts, starts, (count[:experts] > 0).long(), sorted_rw)

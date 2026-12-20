@@ -34,6 +34,13 @@ _MUL1_DESC = {"dtype": "I32", "shape": [], "n_bytes": 4}
 _MUL1_PREAD_WORKERS = 16
 _MUL1_PREAD_MIN_MARKERS = 256
 _SHARD_READ_WORKERS = 8
+# docs/pqx_config.schema.json repeats both patterns. A sidecar path is a relative POSIX path of a .safetensors
+# file with no empty, "." or ".." segment, backslash or ASCII control character. A component is a dotted name
+# with no empty segment, whitespace, ASCII control character or glob character.
+SIDECAR_PATH_PATTERN = (
+    r"^(?!(?:[^/\\\x00-\x1f\x7f]+/)*\.{1,2}/)(?:[^/\\\x00-\x1f\x7f]+/)*[^/\\\x00-\x1f\x7f]*\.safetensors$(?!\n)"
+)
+COMPONENT_PATTERN = r"^[^\s\x00-\x1f\x7f.*?\[\]]+(?:\.[^\s\x00-\x1f\x7f.*?\[\]]+)*$(?!\n)"
 
 _RESERVED_SUFFIXES = frozenset({
     "weight", "bias", "trellis", "suh", "svh", "su", "sv", "mul1", "signs", "weight_packed",
@@ -128,6 +135,16 @@ class CheckpointSpec:
     raw_qcfg: dict
     tie_word_embeddings: bool = False
     sidecar_spec: object | None = None
+    sidecar_specs: tuple = ()
+    sidecar_files: dict[str, str] = field(default_factory=dict)
+    excluded_components: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        """sidecar_specs holds every n-gram table in declared order. sidecar_spec is the only table, or None with
+        two or more, so that a reader of one table cannot miss the others."""
+        specs = tuple(self.sidecar_specs) or ((self.sidecar_spec,) if self.sidecar_spec is not None else ())
+        require(self.sidecar_spec is None or specs == (self.sidecar_spec,), "sidecar_spec is not the only sidecar")
+        self.sidecar_specs, self.sidecar_spec = specs, specs[0] if len(specs) == 1 else None
 
     def apply_rename_mapper(self, mapper):
         mapped = {}
@@ -147,6 +164,20 @@ class CheckpointSpec:
         for name, leaf in mapped.items():
             leaf.name = name
         self.leaves = mapped
+
+
+def in_component(name, component):
+    return name == component or name.startswith(component + ".")
+
+
+def component_names(values):
+    """Return a collection of dotted component names as a tuple. Refuse a duplicate, and a name below another."""
+    require(not isinstance(values, str), "expected a collection of component names")
+    names = tuple(values)
+    require(names and all(isinstance(n, str) and re.fullmatch(COMPONENT_PATTERN, n) for n in names)
+            and len(set(names)) == len(names) and not any(a != b and in_component(b, a) for a in names for b in names),
+            f"invalid or nested component names {names!r}")
+    return names
 
 
 def _object(value, field):
@@ -212,6 +243,16 @@ def validate_raw_quant_config(cfg_qcfg, *, supported_tokens=SUPPORTED_TOKENS):
                     (key != "tensor_align_bytes" or pad), f"invalid {key}")
     require(align.get("tensor_ordering", "unspecified") in ("tiered_desc", "padded_aligned", "unspecified"),
             "invalid tensor_ordering")
+    require(not strict or not {"ngram_sidecars", "excluded_components"} & q.keys(),
+            "ngram_sidecars and excluded_components require pqx-1.0")
+    if "ngram_sidecars" in q:
+        paths = q["ngram_sidecars"]
+        require(isinstance(paths, list) and paths and all(isinstance(p, str) and re.fullmatch(SIDECAR_PATH_PATTERN, p)
+                                                          for p in paths) and len(set(paths)) == len(paths),
+                "invalid ngram_sidecars")
+    if "excluded_components" in q:
+        require(isinstance(q["excluded_components"], list), "invalid excluded_components")
+        component_names(q["excluded_components"])
     validate_extended_tokens(tokens, required, supported_tokens, profile)
     return q
 
@@ -337,10 +378,27 @@ def _read_named_shard(root, filename, parallel_markers=True):
     return _read_shard(root / filename, parallel_markers=parallel_markers)
 
 
+def _sidecar_paths(root, q, indexed):
+    """Return the relative path of each n-gram sidecar: ngram_sidecars when declared, else the default table when
+    it exists."""
+    declared = q.get("ngram_sidecars")
+    if declared is None:
+        # Legacy root filename allows symlinks (e.g. snapshot/derived views); declared paths enforce containment below.
+        default = root / SIDECAR_NGRAM
+        require(indexed or not default.exists(), "ngram sidecar requires index")
+        return [SIDECAR_NGRAM] if default.is_file() else []
+    require(indexed, "ngram_sidecars require index")
+    base = root.resolve()
+    for rel in declared:
+        path = root / rel
+        require(path.is_file() and path.resolve().is_relative_to(base), f"missing or outside sidecar {rel}")
+    return declared
+
+
 def _physical(root, q):
     index = root / "model.safetensors.index.json"
     indexed = index.is_file()
-    sidecar = root / SIDECAR_NGRAM
+    sidecars = _sidecar_paths(root, q, indexed)
     profile = q.get("compat_profile", COMPAT_STRICT)
     align = q.get("shard_alignment", {})
     if indexed:
@@ -349,7 +407,7 @@ def _physical(root, q):
         require(isinstance(weights, dict) and weights, "invalid weight_map")
         require(all(isinstance(s, str) for s in weights.values()), "invalid shard names")
         files = set(weights.values())
-        require(SIDECAR_NGRAM not in files, "sidecar in weight_map")
+        require(files.isdisjoint((SIDECAR_NGRAM, *sidecars)), "sidecar in weight_map")
         metadata = _object(obj.get("metadata"), "index metadata")
         if "shard_sha256" in metadata:
             hashes = _object(metadata["shard_sha256"], "shard_sha256")
@@ -358,11 +416,16 @@ def _physical(root, q):
                 require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest),
                         f"invalid shard_sha256 for {name}")
     else:
-        require(not sidecar.exists(), "ngram sidecar requires index")
         require(not align.get("pad_tensors"), "pad_tensors require index")
         files = {"model.safetensors"}
-    expected = files | ({SIDECAR_NGRAM} if sidecar.is_file() else set())
-    require({p.name for p in root.glob("*.safetensors")} == expected, "missing or stray safetensors shard")
+    folders = {"": set()}
+    for rel in sidecars:
+        folder, _, name = rel.rpartition("/")
+        folders.setdefault(folder, set()).add(name)
+    top = {p.name for p in root.glob("*.safetensors")}
+    require(top == files | folders.pop(""), "missing or stray safetensors shard")
+    for folder, names in folders.items():
+        require({p.name for p in (root / folder).glob("*.safetensors")} == names, f"stray safetensors in {folder}")
     tensors, pads, locations = {}, set(), {}
     names = sorted(files)
     # Several shards are read on threads, each with serial marker reads. Results are taken in name
@@ -393,14 +456,16 @@ def _physical(root, q):
         require(weights.keys() == tensors.keys(), "incomplete weight_map")
         total = metadata.get("total_size")
         require(type(total) is int and total == sum(t["n_bytes"] for t in tensors.values()), "total_size")
-    sidecar_spec, sidecar_tensors = None, {}
-    if sidecar.is_file():
-        sidecar_spec, sidecar_tensors = ring.inspect_ple_sidecar_with_tensors(
-            sidecar, require_strict_format=profile == COMPAT_STRICT)
-        require(not tensors.keys() & sidecar_tensors.keys(), "duplicate sidecar key")
+    tables = {}
+    for rel in sidecars:
+        table, new = ring.inspect_ple_sidecar_with_tensors(root / rel, require_strict_format=profile == COMPAT_STRICT)
+        require(table.prefix not in tables, f"duplicate sidecar prefix {table.prefix}")
+        require(all(t.keys().isdisjoint(new) for t in (tensors, *(t for _, _, t in tables.values()))),
+                "duplicate sidecar key")
+        tables[table.prefix] = rel, table, new
     for key in pads:
         del tensors[key]
-    return tensors, sidecar_tensors, frozenset(pads), sidecar_spec, locations
+    return tensors, tables, frozenset(pads), locations
 
 
 def _merge_leaf(defaults, override):
@@ -538,8 +603,9 @@ def _leaf_defaults(q):
             DEFAULT_NATIVE_ROTATION | groups.get("native", {}), q.get("compute_hint", {}))
 
 
-def _leaf(name, meta, q, tensors, sidecar, sidecar_spec, required, auxiliary, *, defaults=None):
-    """defaults, when given, is _leaf_defaults(q), computed once for all leaves."""
+def _leaf(name, meta, q, tensors, sidecars, required, auxiliary, *, defaults=None):
+    """sidecars maps each sidecar key to the (PleSidecarSpec, keys) of its table. defaults, when given, is
+    _leaf_defaults(q), computed once for all leaves."""
     _object(meta, name)
     if "stored_tensors" not in meta:
         require(q.get("compat_profile") == COMPAT_PQX, f"{name} missing stored_tensors")
@@ -579,16 +645,18 @@ def _leaf(name, meta, q, tensors, sidecar, sidecar_spec, required, auxiliary, *,
              else hint.copy())
     leaf = LeafSpec(name, fmt, meta.get("bits_per_weight"), raw_name=name, rotation=rot, compute_hint=hints,
                     has_bias="bias" in parts, stored_tensors=stored, has_mul1="mul1" in parts)
+    table = sidecars and next((sidecars[key] for key in tensors if key in sidecars), None)
     if auxiliary is not None:
-        if sidecar and not tensors.keys().isdisjoint(sidecar):
+        if table:
             raise ValueError(f"{name} auxiliary group overlaps sidecar")
         auxiliary.validate(leaf, parts)
-    elif sidecar and not tensors.keys().isdisjoint(sidecar):
-        require(fmt in (None, "mul1_ring") and sidecar_spec and sidecar_spec.prefix == name and
-                tensors.keys() == sidecar.keys(), f"{name} PLE sidecar tensor_storage mismatch")
-        _ring_metadata(meta, name, "ple", sidecar_spec.k)
+    elif table:
+        table, keys = table
+        require(fmt in (None, "mul1_ring") and table.prefix == name and tensors.keys() == keys,
+                f"{name} PLE sidecar tensor_storage mismatch")
+        _ring_metadata(meta, name, "ple", table.k)
         leaf.is_ple_sidecar = True
-        leaf.plan = sidecar_spec
+        leaf.plan = table
     elif fmt in NATIVE_FORMATS:
         layout = (meta.get("scale_strategy"), meta.get("group_size"), meta.get("block_structure"))
         plan = leaf.plan = validate_native_leaf(name, fmt, parts, *layout, rot)
@@ -662,8 +730,12 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
     cfg = read_metadata(root / "config.json")
     q = _config(root, cfg, supported_tokens)
     current = "format_version" in q
-    shards, sidecar, pads, sidecar_spec, locations = _physical(root, q)
-    physical = shards | sidecar
+    shards, tables, pads, locations = _physical(root, q)
+    excluded = tuple(q.get("excluded_components", ()))
+    covered = sorted(p for p in tables for c in excluded if in_component(p, c))
+    require(not covered, f"excluded_components cover sidecars {covered}")
+    sidecars = {key: (table, new.keys()) for _, table, new in tables.values() for key in new}
+    physical = shards | {key: t for _, _, new in tables.values() for key, t in new.items()}
     grouped = {}
     for key, tensor in physical.items():
         name, _ = split_tensor_key(key)
@@ -678,7 +750,7 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
         register_auxiliary_group(group, registry=auxiliary)
         require(group.owner in grouped, f"missing auxiliary owner {group.owner}")
     defaults = _leaf_defaults(q)
-    leaves = {n: _leaf(n, t, q, grouped[n], sidecar, sidecar_spec, required, auxiliary.get(n), defaults=defaults)
+    leaves = {n: _leaf(n, t, q, grouped[n], sidecars, required, auxiliary.get(n), defaults=defaults)
               for n, t in storage.items()}
     profile = q.get("compat_profile", COMPAT_STRICT)
     mixed = _cohorts(leaves, required)
@@ -698,4 +770,7 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
     tied = _tied(cfg, hf_config, leaves)
     _check_mx_scales(leaves, physical, locations)
     return CheckpointSpec(profile, q.get("format_version"), current, tokens, q.get("bits"), leaves,
-                          pads, frozenset(physical), sidecar_spec is not None, q, tied, sidecar_spec)
+                          pads, frozenset(physical), bool(tables), q, tied,
+                          sidecar_specs=tuple(table for _, table, _ in tables.values()),
+                          sidecar_files={prefix: rel for prefix, (rel, _, _) in tables.items()},
+                          excluded_components=excluded)

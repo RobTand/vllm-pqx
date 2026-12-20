@@ -764,6 +764,26 @@
           "type": "array",
           "items": { "$ref": "#/$defs/mustUnderstandToken" },
           "uniqueItems": true
+        },
+        "ngram_sidecars": {
+          "description": "pqx-1.0 only. The relative path of each n-gram table file, which replaces the default ngram_embedding.safetensors. The reader also refuses a path outside the checkpoint directory, an undeclared .safetensors file next to a declared table, and two tables with one prefix or one tensor key.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^(?!(?:[^/\\\\\\x00-\\x1f\\x7f]+/)*\\.{1,2}/)(?:[^/\\\\\\x00-\\x1f\\x7f]+/)*[^/\\\\\\x00-\\x1f\\x7f]*\\.safetensors$(?!\\n)"
+          }
+        },
+        "excluded_components": {
+          "description": "pqx-1.0 only. Dotted component names, such as vision or mtp, whose leaves the served model does not load. The reader also refuses a name at or below another name, and a component that holds an n-gram table.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f.*?\\[\\]]+(?:\\.[^\\s\\x00-\\x1f\\x7f.*?\\[\\]]+)*$(?!\\n)"
+          }
         }
       },
       "allOf": [
@@ -777,6 +797,8 @@
               "quant_method": { "enum": ["exl3", "pqx"] },
               "codebook": { "const": "mul1" },
               "must_understand": { "maxItems": 0 },
+              "ngram_sidecars": false,
+              "excluded_components": false,
               "shard_alignment": {
                 "properties": { "pad_tensors": { "const": false } }
               },

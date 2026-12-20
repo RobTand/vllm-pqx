@@ -47,11 +47,19 @@ See [third-party notices](THIRD_PARTY_NOTICES.md).
   apply the transforms on the specified sides. Packed native projections
   and MXFP8 E5M2 have no delegate. Token embeddings support `mul1_ring`.
   The reader validates n-gram sidecars. Serving requires an explicit binding.
+  A `pqx-1.0` configuration can list several tables in `ngram_sidecars`.
 - Expert gate and up rates must match. Mixed rates across experts require
   `per_expert_mixed_k` and a CUDA mixed-rate plan. Current builds target
   one GPU architecture each. Multi-architecture, ROCm and Metal builds
   for mixed-rate MoE are unavailable. The plugin reports
   `get_min_capability() == 80`. MPS does not support `.double()`.
+  `PqxMoEMethod` supports `swiglu_limit` for normal finite positive FP16
+  values (`2**-14` to `65504.0`), matching the FP16 cast in `rdna_moe` and
+  prefill. All four native MoE kernels apply a post-SiLU clamp
+  (`min(silu(g), L) * clamp(u, -L, L)`), which matches pre-SiLU clamping
+  exactly for `g <= L` and differs by at most `L / (1 + exp(L))` on the gate
+  for `g > L` (`<= 4.54e-4` at `L = 10`, up to 1 BF16 ULP in `gate * up`,
+  larger at small `L`).
 - The reader rejects `rtq2`, `period16_mask`, `arbitrary_period16_mask` and
   `split_gate_up_k` capability requests. Call
   `config.verify_complete_consumption(model)` after loading to check model
@@ -93,13 +101,23 @@ Use `AuxiliaryGroupSpec` in `vllm_pqx.spec` to declare exact suffixes, dtypes
 and shapes. `register_auxiliary_group` checks an owner when present.
 `config.add_auxiliary_group` and `auxiliary_groups` require the owner to exist.
 
-Use `register_sidecar_binding` in `vllm_pqx.config` or the
-`vllm_pqx.sidecar_bindings` entry point group. One resolver must return a
-`SidecarBinding` with the owner and all physical keys. Call
-`config.mark_sidecar_bound` after loading the table.
+Use `register_sidecar_binding` in `vllm_pqx.config`, the
+`vllm_pqx.sidecar_bindings` entry point group or `config.set_sidecar_binding`.
+The plugin calls each resolver once for each n-gram table. For each table,
+exactly one resolver must return a `SidecarBinding` with the owner and all
+physical keys. The other resolvers return `None`. `config.sidecar_bindings`
+maps each owner to its binding. Call `config.mark_sidecar_bound` after you
+load each table.
 
-Use `exclude_leaves` with exact names and a reason. Declare packed raw keys
-with `register_stacked_raw` and buffers with `register_buffer_destinations`.
+Use `exclude_leaves` with exact names and a reason. Use `exclude_components`
+to exclude each leaf at or below dotted component names. It refuses a name
+that matches no leaf, unless `allow_missing=True`. A `pqx-1.0` configuration
+can declare `excluded_components`, for example `vision` or `mtp`. The plugin
+then excludes the leaves of these components that the checkpoint holds, exposes
+the mapping via `config.excluded_leaves`, and drops excluded raw keys in
+`get_checkpoint_weight_mapper()`.
+Declare packed raw keys with `register_stacked_raw` and buffers with
+`register_buffer_destinations`.
 Call `record_write` for each physical key loaded outside the plugin. Then call
 `config.verify_complete_consumption(model, require_writes=True)` to check
 destinations and require one write per included key. `require_writes=True`
