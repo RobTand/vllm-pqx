@@ -1336,3 +1336,336 @@ def test_fused_moe_prep_capture_routing_layout(runtime, kernels, monkeypatch):
     assert seen == [(3, method._prep_bufs[0].data_ptr())]
     assert torch.equal(kernels.coop[-1][0], kernels.coop[-2][0]) and torch.equal(kernels.coop[-1][1], kernels.coop[-2][1])
     assert got_fb.shape == got_native.shape == (3, 128)
+
+
+def _install_fused_moe_ops(monkeypatch, *, gemm_fn=None):
+    """Install fake pqx_moe_bf16_prep, pqx_moe_swiglu_clamp, pqx_moe_weighted_reduce_bf16 (and optional exl3_gemm)
+    on pqx_ext, delegating math to the ops.py FP32 references and recording every invocation."""
+    from vllm_pqx import ops
+
+    ext = sys.modules["pqx_ext"]
+    log = SimpleNamespace(prep=[], swiglu=[], reduce=[], gemm=[])
+
+    def prep(x, ids, w, g2l, local_e, hi, out_x16, out_sel, out_rw):
+        log.prep.append((len(x), hi))
+        ops.moe_bf16_prep(None, x, ids, w, g2l, local_e, hi, out_x16=out_x16, out_sel=out_sel, out_rw=out_rw)
+
+    def swiglu_clamp(gate, up, layout, limit, slot_w, sel, down_suh, i_pad, out_dtype, out):
+        assert layout == "separate" and up is not None and sel is None and down_suh is None and slot_w is None
+        assert gate.dtype == up.dtype == torch.float32 and out.dtype == torch.half
+        assert out.shape == (gate.shape[0], i_pad) and out.data_ptr() % 8 == 0
+        log.swiglu.append((tuple(gate.shape), limit, i_pad, out_dtype))
+        ops.moe_swiglu_clamp(None, gate, up, layout=layout, limit=limit, slot_w=slot_w, sel=sel,
+                             down_suh=down_suh, i_pad=i_pad, out_dtype=out_dtype, out=out)
+
+    def reduce_bf16(expert_out, sel, rw, slot_map, pre_weighted, scale, shared, h, out):
+        assert expert_out.dtype == torch.float32 and sel.dtype == torch.int64 and out.dtype == torch.bfloat16
+        assert slot_map is not None and slot_map.dtype == torch.int64 and slot_map.shape == sel.shape
+        assert out.shape == (sel.shape[0], h) and scale is None and shared is None
+        log.reduce.append((tuple(sel.shape), pre_weighted, rw is not None, h))
+        ops.moe_weighted_reduce_bf16(None, expert_out, sel, rw, slot_map=slot_map, pre_weighted=pre_weighted,
+                                     scale=scale, shared=shared, hidden_size=h, out=out)
+
+    monkeypatch.setattr(ext, "pqx_moe_bf16_prep", prep, raising=False)
+    monkeypatch.setattr(ext, "pqx_moe_swiglu_clamp", swiglu_clamp, raising=False)
+    monkeypatch.setattr(ext, "pqx_moe_weighted_reduce_bf16", reduce_bf16, raising=False)
+    if gemm_fn is not None:
+        def checked_gemm(x, trellis, c, suh, a_had, svh, shape_idx, mcg, mul1, num_sms):
+            assert x.dtype == torch.half and x.is_contiguous() and x.data_ptr() % 16 == 0
+            assert c.dtype == torch.float32 and c.is_contiguous() and c.data_ptr() % 16 == 0
+            assert suh is not None and a_had is not None and svh is not None
+            assert a_had.dtype == torch.half and a_had.shape == x.shape and a_had.is_contiguous()
+            assert (shape_idx, mcg, mul1, num_sms) == (-1, False, True, 0)
+            log.gemm.append((tuple(x.shape), tuple(c.shape), trellis.data_ptr()))
+            gemm_fn(x, trellis, c, suh, svh)
+
+        monkeypatch.setattr(ext, "exl3_gemm", checked_gemm, raising=False)
+    return log
+
+
+@pytest.mark.parametrize("case", ["uniform_dup_narrow", "mixed_perm", "all_inactive"])
+def test_prefill_bf16_weighted_reduce_wiring(runtime, kernels, monkeypatch, case):
+    log = _install_fused_moe_ops(monkeypatch)
+    layer = runtime.experts()
+    if case == "uniform_dup_narrow":
+        layer.moe_config.hidden_dim = 124
+        rates, bsz = UNIFORM, 300
+        # Duplicate expert 0 hits recursive chunk split (128, 128, 44); mix foreign, OOB, zero-weight and all-inactive.
+        ids = torch.tensor([[0, 0]] * bsz, dtype=torch.int64)
+        rw = torch.full((bsz, 2), 0.5)
+        ids[5] = torch.tensor([-1, 0])
+        ids[13] = torch.tensor([-1, 7])
+        rw[21, 1] = 0.0
+        rw[22] = 0.0
+    elif case == "mixed_perm":
+        rates, bsz = MIXED, 20
+        ids = torch.tensor([[0, 1], [1, -1], [-1, 5], [0, 0]] * 5, dtype=torch.int64)
+        rw = torch.tensor([[0.5, 0.25], [0.75, 0.5], [0.5, 0.5], [0.0, 0.375]] * 5)
+    else:
+        rates, bsz = UNIFORM, 40
+        ids = torch.full((bsz, 2), -1, dtype=torch.int64)
+        rw = torch.full((bsz, 2), 0.5)
+    method = make_method(layer, rates)
+    load(layer, method, rates)
+    hidden = layer.moe_config.hidden_dim
+    x = ((torch.arange(bsz * hidden) % 19 - 9) / 4).view(bsz, hidden).bfloat16()
+    monkeypatch.setenv("VLLM_PQX_MOE_FUSED", "off")
+    want = method.apply(layer, x, rw, ids)
+    gather_off = len(kernels.gather)
+    assert gather_off > 0 and not log.reduce
+    kernels.gather.clear()
+
+    monkeypatch.setenv("VLLM_PQX_MOE_FUSED", "auto")
+    got = method.apply(layer, x, rw, ids)
+    assert got.dtype == torch.bfloat16 and got.shape == want.shape == (bsz, hidden)
+    assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+    assert not kernels.gather
+    if case == "uniform_dup_narrow":
+        assert [shape[0] for shape, _, _, _ in log.reduce] == [128, 128, 44]
+    elif case == "mixed_perm":
+        assert [shape[0] for shape, _, _, _ in log.reduce] == [20]
+    else:
+        assert [shape[0] for shape, _, _, _ in log.reduce] == [40] and not got.any()
+    assert all(pre_w is True and has_rw is False and h == hidden for _, pre_w, has_rw, h in log.reduce)
+
+    # FP16 prefill stays on exl3_moe_gather and does not invoke pqx_moe_weighted_reduce_bf16.
+    log.reduce.clear()
+    out_f16 = method.apply(layer, x.half(), rw, ids)
+    assert out_f16.dtype == torch.half and not log.reduce and len(kernels.gather) == gather_off
+
+
+@pytest.mark.parametrize("limit,rates,hidden,inter,bsz,dtype", [
+    (10.0, UNIFORM, 128, 128, 4, torch.bfloat16),
+    (1.0, UNIFORM, 128, 128, 4, torch.bfloat16),
+    (10.0, MIXED, 124, 100, 6, torch.bfloat16),
+    (10.0, UNIFORM, 124, 100, 160, torch.bfloat16),
+    (10.0, MIXED, 124, 100, 6, torch.half),
+])
+def test_split_pre_silu_swiglu_exact_and_shapes(runtime, kernels, rdna, monkeypatch,
+                                                limit, rates, hidden, inter, bsz, dtype):
+    from vllm_pqx import ops
+
+    # Deterministic per-(role, expert) projection table keyed by trellis pointer.
+    role_of = {}
+
+    def fake_gemm(x, trellis, c, suh, svh):
+        role, expert = role_of[trellis.data_ptr()]
+        xf = x.float()
+        if role == "w1":
+            # Gate: pass row[:, :inter] scaled by (1 + 0.125 * expert); poison padded columns [inter:] with NaN.
+            c.fill_(math.nan)
+            c[:, :inter] = xf[:, :min(inter, x.shape[1])] * (1.0 + 0.125 * expert)
+            if inter > x.shape[1]:
+                c[:, x.shape[1]:inter] = 0.0
+        elif role == "w3":
+            # Up: flip active columns of x and scale by (1 - 0.125 * expert); poison padded columns [inter:] with NaN.
+            c.fill_(math.nan)
+            w = min(inter, x.shape[1])
+            c[:, :w] = xf[:, :hidden].flip(-1)[:, :w] * (1.0 - 0.125 * expert)
+            if inter > w:
+                c[:, w:inter] = 0.0
+        else:
+            # Down: verify padded columns [inter:] were zeroed by pqx_moe_swiglu_clamp, then map to hidden.
+            assert not x[:, inter:].any() and not x.isnan().any()
+            w = min(inter, c.shape[1])
+            c.zero_()
+            c[:, :w] = xf[:, :w] * (1.0 + 0.25 * expert)
+
+    log = _install_fused_moe_ops(monkeypatch, gemm_fn=fake_gemm)
+    ep = len(rates) == 2 and bsz == 6
+    layer = runtime.experts(4 if ep else 2, expert_map=[1, -1, 0, -1] if ep else None)
+    layer.moe_config.hidden_dim = hidden
+    layer.moe_config.intermediate_size_per_partition = inter
+    layer.swiglu_limit = limit
+    full_rates = rates * (2 if ep else 1)
+    method = make_method(layer, full_rates)
+    # Fix leaf shapes for non-128 hidden / intermediate before create_weights binds and validates them.
+    for name, leaf in method.leaves.items():
+        shape = (inter, hidden) if name.endswith(".down_proj") else (hidden, inter)
+        leaf.in_pad, leaf.out_pad = ops.pad_128(shape[0]), ops.pad_128(shape[1])
+        leaf.logical_shape = list(shape)
+    create(layer, method)
+    for e, (gu, down) in enumerate(full_rates):
+        local = layer._map_global_expert_id_to_local_expert_id(e) != -1
+        for sid, k in (("w1", gu), ("w3", gu), ("w2", down)):
+            d, n = (method.inter, method.hi) if sid == "w2" else (method.hi, method.inter)
+            t = torch.zeros((d // 16, n // 16, int(16 * k)), dtype=torch.int16)
+            assert send(layer, e, sid, "trellis", t) is local
+            assert send(layer, e, sid, "suh", torch.ones(d, dtype=torch.half)) is local
+            assert send(layer, e, sid, "svh", torch.ones(n, dtype=torch.half)) is local
+            assert send(layer, e, sid, "mul1", torch.tensor(-2082680531, dtype=torch.int32)) is local
+    method.process_weights_after_loading(layer)
+    assert method._split_swiglu_ok
+    for (role, plane, e), view in method._plane_views.items():
+        if plane == "trellis":
+            role_of[view.data_ptr()] = (role, e)
+
+    # Row 0 plants the pre-SiLU witness: g = 20.0 (col 0), u = 9.875 (flipped col 0 -> col hidden-1).
+    # At L=1: pre-SiLU silu(1)*1 = 0.7310586 (post-SiLU min(silu(20),1)*1 = 1.0).
+    x = torch.zeros((bsz, hidden), dtype=dtype)
+    for r in range(bsz):
+        x[r, 0] = 20.0 if r == 0 else float((r % 9) - 4) * 3.0
+        x[r, hidden - 1] = 9.875 if r == 0 else float(((r + 3) % 7) - 3) * 2.5
+        x[r, 1] = -12.0 + (r % 5)
+        x[r, hidden - 2] = 15.0 - (r % 4) * 5.0
+    if ep:
+        ids = torch.tensor([[2, 0], [1, 2], [0, 0], [-1, 3], [2, 2], [1, 3]], dtype=torch.int64)
+        rw = torch.tensor([[1.0, 0.0], [0.5, 0.5], [0.25, 0.75], [0.5, 0.5], [0.5, 0.5], [0.5, 0.5]])
+    else:
+        ids = torch.tensor([[0, 1]] * bsz, dtype=torch.int64)
+        ids[0] = torch.tensor([0, -1])
+        ids[1] = torch.tensor([0, 0])
+        ids[2] = torch.tensor([-1, 5])
+        rw = torch.full((bsz, 2), 0.5)
+        rw[0, 0] = 1.0
+        rw[3, 1] = 0.0
+
+    # Snapshot _GEMM_SCRATCH size before large prefill (> MAX_DECODE_ROWS) to verify no persistent pool bloat.
+    pool_before = {k: v.numel() for k, v in ops._GEMM_SCRATCH.items()}
+    got = method.apply(layer, x, rw, ids)
+    assert got.dtype == dtype and got.shape == (bsz, hidden)
+    assert not kernels.coop and not rdna.runs and not kernels.runs and not kernels.fused and not kernels.gather
+    assert len(log.swiglu) == 1 and log.swiglu[0][1:] == (limit, method.inter, "float16")
+    assert log.swiglu[0][0][1] == inter
+    assert len(log.gemm) > 0
+    if dtype == torch.bfloat16:
+        assert len(log.reduce) == 1 and log.reduce[0] == ((bsz, 2), False, True, hidden)
+    else:
+        assert not log.reduce
+    if bsz > ops.MAX_DECODE_ROWS:
+        assert {k: v.numel() for k, v in ops._GEMM_SCRATCH.items()} == pool_before
+
+    # Witness check on row 0 (single active slot -> local expert 0 with weight 1.0, scale 1.0).
+    if limit == 1.0 and dtype == torch.bfloat16:
+        assert abs(got[0, 0].item() - torch.tensor(1.0).sigmoid().item()) < 0.01 and got[0, 0].item() < 0.75
+
+    # Independent FP32 reference across every row, slot, rate, EP map, and padding boundary.
+    x16_ref = x.float().clamp(-65504.0, 65504.0).half() if dtype == torch.bfloat16 else x
+    g2l = method._expert_map
+    ref = torch.zeros((bsz, hidden), dtype=torch.float32)
+    w_lim = min(inter, hidden)
+    for r in range(bsz):
+        xr = x16_ref[r].float()
+        for k_slot in range(2):
+            gid = int(ids[r, k_slot].item())
+            e = g2l[gid] if 0 <= gid < len(g2l) else -1
+            wt = float(rw[r, k_slot].half().item())
+            if e < 0 or wt == 0.0:
+                continue
+            g = xr[:w_lim] * (1.0 + 0.125 * e)
+            u = xr.flip(-1)[:w_lim] * (1.0 - 0.125 * e)
+            act = (nn.functional.silu(g.clamp(max=limit)) * u.clamp(-limit, limit)).half().float()
+            out_e = torch.zeros(hidden, dtype=torch.float32)
+            out_e[:w_lim] = act * (1.0 + 0.25 * e)
+            ref[r] += wt * out_e
+    want = ref.to(dtype)
+    assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+
+    # All-inactive batch returns zeros without launching GEMM, SwiGLU, or reduce.
+    log.gemm.clear()
+    log.swiglu.clear()
+    log.reduce.clear()
+    zero_out = method.apply(layer, x[:2], torch.zeros(2, 2), torch.full((2, 2), -1, dtype=torch.int64))
+    assert zero_out.dtype == dtype and zero_out.shape == (2, hidden) and not zero_out.any()
+    assert not log.gemm and not log.swiglu and not log.reduce
+
+
+def test_split_pre_silu_guardrails_and_unclamped_decode(runtime, kernels, rdna, gated, monkeypatch):
+    from vllm_pqx import ops
+
+    def fake_gemm(x, trellis, c, suh, svh):
+        c.fill_(1.0)
+
+    log = _install_fused_moe_ops(monkeypatch, gemm_fn=fake_gemm)
+    x = torch.ones((4, 128), dtype=torch.bfloat16)
+    ids, rw = torch.tensor([[0, 1]] * 4, dtype=torch.int64), torch.ones((4, 2))
+
+    # 1. Unclamped decode stays on monolithic fast paths (rdna_moe, stock_coop, optionb) even with all ops exported.
+    for backend, rates in (("rdna_moe", UNIFORM), ("stock_coop", UNIFORM), ("optionb", MIXED)):
+        if backend == "stock_coop":
+            monkeypatch.setenv("PQX_MOE_BACKEND", "stock_coop")
+        else:
+            monkeypatch.delenv("PQX_MOE_BACKEND", raising=False)
+        layer = runtime.experts()
+        method = make_method(layer, rates)
+        load(layer, method, rates)
+        assert not method._split_swiglu_ok
+        method.apply(layer, x, rw, ids)
+    assert len(rdna.runs) == 1 and len(kernels.coop) == 1 and len(kernels.runs) == 1
+    assert not log.gemm and not log.swiglu and not log.reduce
+
+    # 2. Clamped layer guardrails: off / capture(auto) / missing op preserve monolithic clamping; force fails closed.
+    monkeypatch.delenv("PQX_MOE_BACKEND", raising=False)
+    rdna.runs.clear()
+    kernels.coop.clear()
+    kernels.act_limit = 10.0
+    layer = runtime.experts()
+    layer.swiglu_limit = 10.0
+    method = make_method(layer, UNIFORM)
+    load(layer, method, UNIFORM)
+    assert method._split_swiglu_ok
+
+    # VLLM_PQX_MOE_FUSED=off keeps monolithic clamped rdna_moe (never drops clamping).
+    monkeypatch.setenv("VLLM_PQX_MOE_FUSED", "off")
+    out_off = method.apply(layer, x, rw, ids)
+    assert len(rdna.runs) == 1 and not log.gemm and not log.swiglu and out_off.dtype == torch.bfloat16
+
+    # VLLM_PQX_MOE_FUSED=auto inside capture (both ops._capturing and torch.cuda capture) falls back to monolithic.
+    monkeypatch.setenv("VLLM_PQX_MOE_FUSED", "auto")
+    with monkeypatch.context() as ctx:
+        ctx.setattr(ops, "_capturing", lambda t: True)
+        method.apply(layer, x, rw, ids)
+        assert len(rdna.runs) == 2 and not log.gemm and not log.swiglu
+    with monkeypatch.context() as ctx:
+        ctx.setattr(torch.cuda, "is_available", lambda: True)
+        ctx.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        method.apply(layer, x, rw, ids)
+        assert len(rdna.runs) == 3 and not log.gemm and not log.swiglu
+
+    # VLLM_PQX_MOE_FUSED=force refuses capture on clamped layer (never degrades to post-SiLU).
+    monkeypatch.setenv("VLLM_PQX_MOE_FUSED", "force")
+    with monkeypatch.context() as ctx:
+        ctx.setattr(ops, "_capturing", lambda t: True)
+        with pytest.raises(RuntimeError, match="graph capture"):
+            method.apply(layer, x, rw, ids)
+    with monkeypatch.context() as ctx:
+        ctx.setattr(torch.cuda, "is_available", lambda: True)
+        ctx.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        with pytest.raises(RuntimeError, match="graph capture"):
+            method.apply(layer, x, rw, ids)
+
+    # Missing ops: auto falls back to monolithic clamped; force fails closed at load AND runtime.
+    ext = sys.modules["pqx_ext"]
+    for missing, pattern in (("pqx_moe_swiglu_clamp", "pqx_moe_swiglu_clamp"),
+                             ("exl3_gemm", "exl3_gemm"),
+                             ("pqx_moe_weighted_reduce_bf16", "pqx_moe_weighted_reduce_bf16")):
+        with monkeypatch.context() as ctx:
+            ctx.delattr(ext, missing)
+            ctx.setenv("VLLM_PQX_MOE_FUSED", "force")
+            with pytest.raises(ValueError, match=pattern):
+                method.process_weights_after_loading(layer)
+            assert not layer._pqx_ready
+            ctx.setenv("VLLM_PQX_MOE_FUSED", "auto")
+            method.process_weights_after_loading(layer)
+            if missing in ("pqx_moe_swiglu_clamp", "exl3_gemm"):
+                assert not method._split_swiglu_ok
+                before = len(rdna.runs)
+                method.apply(layer, x, rw, ids)
+                assert len(rdna.runs) == before + 1 and not log.gemm and not log.swiglu
+            ctx.setenv("VLLM_PQX_MOE_FUSED", "force")
+            with pytest.raises(ValueError, match=pattern):
+                method.apply(layer, x, rw, ids)
+
+    # Unclamped layer under force requires pqx_moe_weighted_reduce_bf16, not pqx_moe_swiglu_clamp or exl3_gemm.
+    unclamped = runtime.experts()
+    unclamped_m = make_method(unclamped, UNIFORM)
+    kernels.act_limit = 0.0
+    with monkeypatch.context() as ctx:
+        ctx.delattr(ext, "pqx_moe_swiglu_clamp")
+        ctx.delattr(ext, "exl3_gemm")
+        ctx.setenv("VLLM_PQX_MOE_FUSED", "force")
+        load(unclamped, unclamped_m, UNIFORM)
+        assert unclamped._pqx_ready
+        ctx.delattr(ext, "pqx_moe_weighted_reduce_bf16")
+        with pytest.raises(ValueError, match="pqx_moe_weighted_reduce_bf16"):
+            unclamped_m.process_weights_after_loading(unclamped)

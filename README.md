@@ -57,11 +57,16 @@ See [third-party notices](THIRD_PARTY_NOTICES.md).
   `get_min_capability() == 80`. MPS does not support `.double()`.
   `PqxMoEMethod` supports `swiglu_limit` for normal finite positive FP16
   values (`2**-14` to `65504.0`), matching the FP16 cast in `rdna_moe` and
-  prefill. All four native MoE kernels apply a post-SiLU clamp
-  (`min(silu(g), L) * clamp(u, -L, L)`), which matches pre-SiLU clamping
-  exactly for `g <= L` and differs by at most `L / (1 + exp(L))` on the gate
-  for `g > L` (`<= 4.54e-4` at `L = 10`, up to 1 BF16 ULP in `gate * up`,
-  larger at small `L`).
+  prefill. Outside CUDA graph capture, when `VLLM_PQX_MOE_FUSED` is not
+  `off` and `pqx_ext` exports `pqx_moe_swiglu_clamp` and `exl3_gemm`,
+  clamped layers run the exact pre-SiLU split path
+  (`silu(min(g, L)) * clamp(u, -L, L)`), using `pqx_moe_weighted_reduce_bf16`
+  for BF16 outputs. Inside capture (under `auto`), under `off`, or on older
+  extensions, all four monolithic native MoE kernels still enforce clamping
+  with a post-SiLU clamp (`min(silu(g), L) * clamp(u, -L, L)`), which matches
+  pre-SiLU clamping exactly for `g <= L` and differs by at most
+  `L / (1 + exp(L))` on the gate for `g > L` (`<= 4.54e-4` at `L = 10`, up to
+  1 BF16 ULP in `gate * up`, larger at small `L`).
 - The reader rejects `rtq2`, `period16_mask`, `arbitrary_period16_mask` and
   `split_gate_up_k` capability requests. Call
   `config.verify_complete_consumption(model)` after loading to check model
@@ -73,7 +78,7 @@ See [third-party notices](THIRD_PARTY_NOTICES.md).
 |---|---|
 | `PQX_BF16_INPUT_RESCALE` | Scale dense BF16 input by row (`auto`). Use `clamp` or `off` for diagnostics. |
 | `VLLM_PQX_EPILOGUE` | Stacked BF16 decode epilogue (`pqx_stacked_gemv_bf16` in `pqx_ext`) for 1 to 8 rows of 1 to 4 dense `mul1` leaves with both rotation sides, 1.5 to 6 bits and input width at most 16384. `auto` (default) selects it by layer geometry on CUDA and on ROCm, `force` uses it wherever it can serve, and `off` disables it. Other values stop the load. |
-| `VLLM_PQX_MOE_FUSED` | Fused MoE input preparation (`pqx_moe_bf16_prep` in `pqx_ext`; on ROCm, 32-lane waves only): the BF16 to FP16 clamp, the 128-column pad, the global to local expert map and the FP16 routing weights in one launch. `auto` (default) uses it when `pqx_ext` exports it, `force` stops the load when it is missing, and `off` uses the PyTorch preparation. Other values stop the load. The registered ops `pqx_moe_swiglu_clamp_fwd` (SwiGLU with the clamp before SiLU) and `pqx_moe_weighted_reduce_bf16_fwd` read the same setting; the MoE layer does not call them yet. |
+| `VLLM_PQX_MOE_FUSED` | Fused MoE ops in `pqx_ext` (on ROCm, 32-lane waves only): `pqx_moe_bf16_prep` for BF16-to-FP16 clamp, 128-column pad, global-to-local expert map and FP16 routing weights; `pqx_moe_weighted_reduce_bf16` for BF16 MoE prefill reduction (and BF16 split clamped reduction); and `pqx_moe_swiglu_clamp` (with `exl3_gemm`) for exact pre-SiLU clamping when `swiglu_limit` is set outside CUDA graph capture. Unclamped decode stays on the monolithic kernels (`rdna_moe`, `exl3_moe_coop`, `MixedRateMoEPlan`). `auto` (default) uses each available op and falls back cleanly (preserving monolithic clamping inside capture or on older extensions), `force` stops the load when required ops are missing and refuses capture on `swiglu_limit` layers, and `off` uses the PyTorch/monolithic paths. Other values stop the load. The registered ops `pqx_moe_bf16_prep_fwd`, `pqx_moe_swiglu_clamp_fwd` and `pqx_moe_weighted_reduce_bf16_fwd` read the same setting. |
 | `PQX_INT8_PREFILL` | Enable available INT8 prefill with a nonzero integer (default enabled). |
 | `PQX_INT8_PREFILL_MAX_K` | Maximum bits per weight for INT8 prefill, including explicit hints (default `5.0`). |
 | `PQX_INT8_GEMV` | Set the legacy kernel option at import if unset (default `0`). |
