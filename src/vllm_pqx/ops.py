@@ -2,6 +2,7 @@
 
 import itertools
 import math
+import os
 import threading
 import weakref
 from typing import Optional
@@ -25,6 +26,12 @@ MAX_DECODE_ROWS = 144
 MAX_MULTI_GEMV_LEAVES = 4
 CAPTURE_SIZES = (1, 2, 3, 4, 8, 16, 32, 48, 64, 80, 96, 112, 128)
 RESCALE_MODES = ("auto", "clamp", "off")
+# The limits of the stacked BF16 decode epilogue (pqx_gemv_bf16_epilogue.cuh of pqx_ext): rows, input width,
+# leaves, distinct suh tensors, and k2 = 2 * bits per weight (1.5 to 6 bits).
+EPILOGUE_MAX_ROWS, EPILOGUE_MAX_K, EPILOGUE_MAX_LEAVES, EPILOGUE_MAX_SUH = 8, 16384, 4, 4
+EPILOGUE_MIN_K2, EPILOGUE_MAX_K2 = 3, 12
+EPILOGUE_MODES = ("off", "auto", "force")
+_INT32_MAX = 2**31 - 1
 WIRE_DTYPES = dict(trellis=torch.int16, suh=torch.half, svh=torch.half,
                    su=torch.int16, sv=torch.int16, mul1=torch.int32)
 _STRICT_WORDS = frozenset(int(k * TILE) for k in STRICT_RATES)
@@ -32,22 +39,29 @@ _SQRT_PAD_TO = math.sqrt(PAD_TO)
 _BF16_MAX = torch.finfo(torch.bfloat16).max
 _REGISTERED = False
 # One flat scratch of each kind per (device, stream), shared by every layer on that stream: the FP16 exl3_gemm
-# Hadamard scratch, and the FP16 input, (m, 2) FP32 scale and FP32 GEMM output of pqx_multi_gemv_bf16.
+# Hadamard scratch, the FP16 input, (m, 2) FP32 scale and FP32 GEMM output of pqx_multi_gemv_bf16, and the
+# FP32 a_had, sa_part and splitk_buf of the stacked epilogue, which shares the scale.
 # A captured graph can hold the address of a buffer that later grows, so a replaced buffer stays alive.
 _GEMM_SCRATCH, _BF16_SCRATCH, _GEMM_SCRATCH_RETIRED = {}, {}, []
+# The splitk_buf bytes of each m = 1..EPILOGUE_MAX_ROWS, by workspace function, k, n_pads, k2s and device.
+_EPILOGUE_WORKSPACE = {}
 
 
 class _ExtRatesHandle:
-    __slots__ = ("plan_id", "plan", "ext", "has_mma", "max_rows", "sides", "out_n", "wide", "out_pad",
-                 "rotate_in", "rotate_out", "gemv_limit", "gemv_fn", "mma_fn", "device", "__weakref__")
+    __slots__ = ("plan_id", "plan", "ext", "has_mma", "max_rows", "sides", "in_pad", "out_n", "wide", "out_pad",
+                 "k2", "rotate_in", "rotate_out", "gemv_limit", "gemv_fn", "mma_fn", "device", "trellis", "suh",
+                 "svh", "trellis_id", "svh_id", "suh_ids", "_suh_refs", "__weakref__")
 
-    def __init__(self, plan_id, plan, ext, has_mma, max_rows, sides, out_n, wide, device):
+    def __init__(self, plan_id, plan, ext, has_mma, max_rows, sides, in_pad, out_n, wide, k2, trellis, suh, svh):
         self.plan_id, self.plan, self.ext, self.has_mma, self.max_rows = plan_id, plan, ext, has_mma, max_rows
-        self.device = device
+        self.device, self.in_pad, self.k2 = trellis.device, in_pad, k2
         self.sides, self.out_n, self.wide, self.out_pad = sides, out_n, wide, pad_128(out_n)
         self.rotate_in, self.rotate_out = sides in ("in_out", "in_only"), sides in ("in_out", "out_only")
         self.gemv_limit = min(EXT_RATES_GEMV_MAX_ROWS, max_rows)
         self.gemv_fn, self.mma_fn = getattr(plan, "gemv", None), getattr(plan, "mma", None)
+        self.trellis, self.suh, self.svh = trellis, suh, svh
+        self.trellis_id, self.svh_id = _tensor_identity(trellis), _tensor_identity(svh)
+        self.suh_ids, self._suh_refs = {_tensor_identity(suh)}, []
 
 
 _EXT_RATES_LOCK = threading.Lock()
@@ -67,17 +81,23 @@ def _capturing(x):
         return torch.cuda.is_current_stream_capturing()
 
 
-def _pooled(pool, key, x, cols, dtype):
-    """Return an (m, cols) view at offset 0 of the flat buffer pool[key], for m = x.shape[0]. Outside capture, grow
-    the buffer to hold at least MAX_DECODE_ROWS rows; in capture, return None when it is too small."""
-    m = x.shape[0]
+def _flat(pool, key, x, need, numel, dtype):
+    """Return the first numel elements of the flat buffer pool[key] on x's device. Outside capture, grow the buffer
+    to hold at least need elements; in capture, return None when it holds fewer than numel."""
     buf = pool.get(key)
-    need = max(m, MAX_DECODE_ROWS) * cols
     if (buf is None or buf.numel() < need) and not _capturing(x):
         if buf is not None:
             _GEMM_SCRATCH_RETIRED.append(buf)
         buf = pool[key] = torch.empty(need, dtype=dtype, device=x.device)
-    return None if buf is None or buf.numel() < m * cols else buf[:m * cols].view(m, cols)
+    return None if buf is None or buf.numel() < numel else buf[:numel]
+
+
+def _pooled(pool, key, x, cols, dtype):
+    """Return an (m, cols) view at offset 0 of the flat buffer pool[key], for m = x.shape[0]. Outside capture, grow
+    the buffer to hold at least MAX_DECODE_ROWS rows; in capture, return None when it is too small."""
+    m = x.shape[0]
+    flat = _flat(pool, key, x, max(m, MAX_DECODE_ROWS) * cols, m * cols, dtype)
+    return None if flat is None else flat.view(m, cols)
 
 
 def gemm_scratch(x):
@@ -176,25 +196,40 @@ def load_shard(param, t, s, kind, norm, dim, ranges, *, alloc=None):
     return t.clone() if t.data_ptr() % 16 else t
 
 
+def _tensor_identity(t):
+    return (t.device, t.dtype, t.data_ptr(), tuple(t.shape), t.stride(), t.is_neg(), t.is_conj())
+
+
 def _check(t, name, x, dtype, shape):
-    if (t is None or t.dtype != dtype or t.device != x.device or t.shape != shape
-            or not t.is_contiguous() or t.is_neg() or (t.numel() and t.data_ptr() % 16)):
+    if (not isinstance(t, Tensor) or t.dtype != dtype or t.device != x.device or t.shape != shape
+            or not t.is_contiguous() or t.is_neg() or t.is_conj() or (t.numel() and t.data_ptr() % 16)):
         raise ValueError(f"PQX {name} requires aligned contiguous {dtype} {shape} on {x.device}")
 
 
-def _operands(x, trellis, suh, svh, out_n, k=None):
-    if x.ndim != 2 or trellis.ndim != 3:
+def _check_strict_leaf(x, trellis, suh, svh, out_n, k=None):
+    if not isinstance(trellis, Tensor) or trellis.ndim != 3:
         raise ValueError("expected 2D x and 3D trellis")
     rows, cols, words = trellis.shape
     d, n = rows * TILE, cols * TILE
-    if (not d or d % PAD_TO or n % PAD_TO or not 0 < out_n <= n
-            or words not in _STRICT_WORDS or (k is not None and words != k * TILE)):
+    if (d != x.shape[1] or not d or d % PAD_TO or n % PAD_TO or not 0 < out_n <= n
+            or words not in _STRICT_WORDS or (k is not None and (type(k) not in (int, float) or words != k * TILE))):
         raise ValueError("invalid PQX dimensions or bits_per_weight")
-    _check(x, "x", x, torch.half, (x.size(0), d))
     _check(trellis, "trellis", x, torch.int16, (rows, cols, words))
     _check(suh, "suh", x, torch.half, (d,))
     _check(svh, "svh", x, torch.half, (n,))
     return n
+
+
+def _operands(x, trellis, suh, svh, out_n, k=None):
+    if x.ndim != 2 or not isinstance(trellis, Tensor) or trellis.ndim != 3:
+        raise ValueError("expected 2D x and 3D trellis")
+    rows, cols, words = trellis.shape
+    d, n = rows * TILE, cols * TILE
+    if (not d or d % PAD_TO or n % PAD_TO or not 0 < out_n <= n
+            or words not in _STRICT_WORDS or (k is not None and (type(k) not in (int, float) or words != k * TILE))):
+        raise ValueError("invalid PQX dimensions or bits_per_weight")
+    _check(x, "x", x, torch.half, (x.size(0), d))
+    return _check_strict_leaf(x, trellis, suh, svh, out_n, k)
 
 
 def _output(x, n, fp32):
@@ -234,6 +269,7 @@ def prepare_ext_rates(trellis, suh, svh, k, in_pad, out_n, *, sides, wide=False)
     require(k2 in EXT_RATES_SERVING_K2 and (not callable(serving) or serving(k2)),
             f"ExtRatesPlan cannot serve k2={k2}")
     # Reconstruction uses only the packed weights. Keep wide scales outside the FP16 plan.
+    orig_suh, orig_svh = suh, svh
     if wide:
         suh, svh = torch.ones(in_pad, dtype=torch.half, device=trellis.device), None
     reconstruct_only = wide or sides not in ("in_out", "in_only")
@@ -253,8 +289,43 @@ def prepare_ext_rates(trellis, suh, svh, k, in_pad, out_n, *, sides, wide=False)
     has_mma = ext_rates_has_mma(ext, plan)
     with _EXT_RATES_LOCK:
         plan_id = next(_NEXT_EXT_RATES_ID)
-        handle = _ExtRatesHandle(plan_id, plan, ext, has_mma, max_rows, sides, out_n, wide, trellis.device)
+        handle = _ExtRatesHandle(plan_id, plan, ext, has_mma, max_rows, sides, in_pad, out_n, wide, k2, trellis,
+                                 orig_suh, orig_svh)
         _EXT_RATES_PLANS[plan_id] = handle
+    return handle
+
+
+def register_ext_rates_suh_alias(handle, suh):
+    """Record a bit-identical FP16 suh tensor as an accepted alias of handle. It synchronizes."""
+    require(isinstance(handle, _ExtRatesHandle) and not handle.wide, "invalid ExtRatesPlan handle")
+    _check(suh, "suh", handle.suh, torch.half, (handle.in_pad,))
+    require(torch.equal(suh.view(torch.int16), handle.suh.view(torch.int16)),
+            f"ExtRatesPlan {handle.plan_id} suh alias mismatch")
+    ident = _tensor_identity(suh)
+    if ident not in handle.suh_ids:
+        handle.suh_ids.add(ident)
+        handle._suh_refs.append(suh)
+
+
+def _check_ext_rates_leaf(x, trellis, suh, svh, out_n, k, plan_id):
+    with _EXT_RATES_LOCK:
+        handle = _EXT_RATES_PLANS.get(plan_id) if type(plan_id) is int and plan_id > 0 else None
+    if handle is None:
+        raise ValueError(f"Unknown or expired ExtRatesPlan handle {plan_id!r}")
+    if handle.wide or handle.sides != "in_out" or handle.in_pad != x.shape[1] or handle.out_n != out_n:
+        raise ValueError(f"ExtRatesPlan {handle.plan_id} serves sides={handle.sides}, in_pad={handle.in_pad}, "
+                         f"out_n={handle.out_n}, wide={handle.wide}")
+    if handle.device != x.device:
+        raise ValueError(f"PQX x, suh and svh require device {handle.device}")
+    if type(k) not in (int, float) or k not in EXTENDED_HALF_RATES or round(2 * float(k)) != handle.k2:
+        raise ValueError(f"ExtRatesPlan {handle.plan_id} serves k2={handle.k2}, got bits_per_weight={k!r}")
+    _check(trellis, "trellis", x, torch.int16, (handle.in_pad // TILE, handle.out_pad // TILE, 8 * handle.k2))
+    _check(suh, "suh", x, torch.half, (handle.in_pad,))
+    _check(svh, "svh", x, torch.half, (handle.out_pad,))
+    if _tensor_identity(trellis) != handle.trellis_id or _tensor_identity(svh) != handle.svh_id:
+        raise ValueError(f"ExtRatesPlan {handle.plan_id} does not match supplied trellis or svh")
+    if _tensor_identity(suh) not in handle.suh_ids:
+        raise ValueError(f"ExtRatesPlan {handle.plan_id} does not match supplied suh")
     return handle
 
 
@@ -311,6 +382,7 @@ def ext_rates_forward(x, handle, suh, svh, out_n, *, sides, fp32, wide=False):
 
 def pqx_ext_rates_fwd(x: Tensor, suh: Tensor, svh: Tensor, out_n: int, sides: str,
                       out_fp32: bool, wide: bool, plan_id: int) -> Tensor:
+    epilogue_mode()
     with _EXT_RATES_LOCK:
         handle = _EXT_RATES_PLANS.get(plan_id) if type(plan_id) is int else None
     if handle is None:
@@ -330,6 +402,7 @@ def gemm_unchecked(gemm, x, trellis, suh, svh, out_fp32, out_n):
 
 def pqx_gemm_fwd(x: Tensor, trellis: Tensor, suh: Tensor, svh: Tensor,
                   out_fp32: bool, out_n: int) -> Tensor:
+    epilogue_mode()
     _operands(x, trellis, suh, svh, out_n)
     if not x.size(0):
         return _output(x, out_n, out_fp32)
@@ -337,6 +410,7 @@ def pqx_gemm_fwd(x: Tensor, trellis: Tensor, suh: Tensor, svh: Tensor,
 
 
 def _prefill(x, trellis, suh, svh, k, out_fp32, out_n, int8):
+    epilogue_mode()
     n = _operands(x, trellis, suh, svh, out_n, k)
     if not x.size(0):
         return _output(x, out_n, out_fp32)
@@ -375,6 +449,7 @@ def pqx_int8_prefill(x: Tensor, trellis: Tensor, suh: Tensor, svh: Tensor,
 
 
 def pqx_reconstruct_fwd(x: Tensor, trellis: Tensor, suh: Tensor, svh: Tensor, sides: str) -> Tensor:
+    epilogue_mode()
     return reconstruct_rotated_forward(x, trellis, suh, svh, sides=sides)
 
 
@@ -415,7 +490,7 @@ def register_custom_ops():
         return _output(x, out_n, out_fp32 or wide)
 
     def bf16_linear(x, trellises, suhs, svhs, widths, ks, fp32_flags, int8_prefills, suh_abs, suh_max, suh_norm,
-                    mode, bias):
+                    mode, bias, plan_ids=None):
         return x.new_empty((x.shape[0], sum(widths)), dtype=torch.bfloat16)
 
     def bf16_rescale(x, suh_abs, suh_max, suh_norm, mode):
@@ -579,12 +654,168 @@ def plain(t, align=1):
 # can differ from the PyTorch one in the last bits. PqxLinearMethod binds the kernels once at load for eager CUDA,
 # and the registered pqx_bf16_* ops look them up when they run, so torch.compile and CUDA graphs execute them too.
 # The wrappers below are the only callers, so each ABI is stated once, there.
-FUSED_BF16_KERNELS = ("bf16_rescale_to_fp16", "fp32_unscale_to_bf16_into", "pqx_multi_gemv_bf16")
+EPILOGUE_KERNELS = ("pqx_bf16_rescale_had128", "pqx_stacked_gemv_bf16", "pqx_stacked_gemv_bf16_workspace_bytes")
+FUSED_BF16_KERNELS = ("bf16_rescale_to_fp16", "fp32_unscale_to_bf16_into", "pqx_multi_gemv_bf16", *EPILOGUE_KERNELS)
 
 
 def fused_bf16_kernels(ext):
     """Return each fused BF16 kernel that ext exports, by name. A missing kernel maps to None."""
     return {name: fn if callable(fn := getattr(ext, name, None)) else None for name in FUSED_BF16_KERNELS}
+
+
+def epilogue_fns(kernels):
+    """Return the three stacked epilogue kernels of fused_bf16_kernels, or None unless ext exports all three."""
+    fns = tuple(kernels[name] for name in EPILOGUE_KERNELS)
+    return fns if all(fns) else None
+
+
+def epilogue_mode():
+    """Return VLLM_PQX_EPILOGUE: "off", "auto" (the default) or "force". It is read at each call."""
+    mode = os.environ.get("VLLM_PQX_EPILOGUE", "auto")
+    if mode not in EPILOGUE_MODES:
+        raise ValueError(f"Invalid VLLM_PQX_EPILOGUE={mode}")
+    return mode
+
+
+def epilogue_enabled(auto, *, mode=None):
+    """True when VLLM_PQX_EPILOGUE selects the stacked epilogue for a call that it serves, with auto the "auto"
+    choice of epilogue_auto for that call."""
+    if mode is None:
+        mode = epilogue_mode()
+    elif mode not in EPILOGUE_MODES:
+        raise ValueError(f"Invalid VLLM_PQX_EPILOGUE={mode}")
+    return mode == "force" or (mode == "auto" and auto)
+
+
+def epilogue_auto(is_hip, k, k2s, out_cols):
+    """The "auto" choice: the geometries where decode A/Bs of the two stacked launches against the per-leaf path
+    favored the stacked launches. A half-bit leaf has an odd k2. On ROCm: 3 or more leaves with k <= 2048, or a
+    half-bit leaf with 65536 or more output columns. On CUDA: 3 or more leaves, and a half-bit leaf with k and the
+    output columns at most 4096, or 4 leaves with k <= 2048 and at most 1024 output columns."""
+    leaves, half = len(k2s), any(k2 & 1 for k2 in k2s)
+    if is_hip:
+        return (leaves >= 3 and k <= 2048) or (half and out_cols >= 65536)
+    return leaves >= 3 and ((half and k <= 4096 and out_cols <= 4096)
+                            or (leaves == 4 and k <= 2048 and out_cols <= 1024))
+
+
+def epilogue_max_rows(widths):
+    """Return the largest 1..EPILOGUE_MAX_ROWS row count whose total output elements fit int32."""
+    total = sum(widths)
+    return min(EPILOGUE_MAX_ROWS, _INT32_MAX // total) if total > 0 else 0
+
+
+def epilogue_fits(k, n_pads, k2s, widths, *, m=1, num_suh=None):
+    """True when pqx_stacked_gemv_bf16 serves m rows of a (m, k) input through leaves of these padded widths, k2
+    and widths: the bounds of pqx_epilogue_check_desc for the actual row count m and distinct suh count num_suh."""
+    suh_count = len(k2s) if num_suh is None else num_suh
+    return (type(m) is int and 1 <= m <= EPILOGUE_MAX_ROWS and type(suh_count) is int
+            and 1 <= suh_count <= EPILOGUE_MAX_SUH and 0 < k <= EPILOGUE_MAX_K and k % PAD_TO == 0
+            and 1 <= len(k2s) <= EPILOGUE_MAX_LEAVES and len(n_pads) == len(k2s) == len(widths)
+            and all(EPILOGUE_MIN_K2 <= k2 <= EPILOGUE_MAX_K2 and 0 < n <= n_pad and n_pad % PAD_TO == 0
+                    and k // TILE * (n_pad // TILE) * 4 * k2 <= _INT32_MAX for n_pad, k2, n in zip(n_pads, k2s, widths))
+            and max(sum(n_pads), suh_count * m * k, m * sum(widths)) <= _INT32_MAX)
+
+
+def ext_is_hip(ext):
+    """True when the native extension ext, or its _C module, reports a ROCm build."""
+    info = _info(ext)
+    c = info.get("C")
+    return bool((c if isinstance(c, dict) else {}).get("is_hip") or info.get("is_hip")
+                or _info(getattr(ext, "_C", None)).get("is_hip"))
+
+
+def epilogue_plan(ext, device, k, trellises, svhs, widths, *, m=1):
+    """Return the n_pads, k2s and "auto" choice of mul1 leaves that rotate both sides, when the stacked epilogue of
+    ext serves m rows of a (m, k) BF16 input on device through them, else None. A ROCm build needs 32-lane waves."""
+    if len(trellises) != len(svhs) or len(trellises) != len(widths) or not all(
+            b.ndim == 3 and b.shape[2] % 8 == 0 and b.shape[:2] == (k // TILE, v.numel() // TILE)
+            for b, v in zip(trellises, svhs)):
+        return None
+    n_pads, k2s = tuple(v.numel() for v in svhs), tuple(b.shape[2] // 8 for b in trellises)
+    if not epilogue_fits(k, n_pads, k2s, widths, m=m):
+        return None
+    hip = ext_is_hip(ext)
+    if hip and device.type == "cuda" and getattr(torch.cuda.get_device_properties(device), "warp_size", 32) != 32:
+        return None
+    return n_pads, k2s, epilogue_auto(hip, k, k2s, sum(widths))
+
+
+def canonical_suhs(suhs):
+    """Return each suh as the first one with the same FP16 bits, so -0.0 and +0.0 differ. It synchronizes."""
+    out = []
+    for u in suhs:
+        out.append(next((c for c in out if c.shape == u.shape
+                         and torch.equal(c.view(torch.int16), u.view(torch.int16))), u))
+    return out
+
+
+def dedup_suhs(suhs):
+    """Return the distinct suh tensors, by dtype, device, address, shape, strides and view flags, and the index of
+    each leaf's among them. It reads only metadata, so it never synchronizes."""
+    keys = [_tensor_identity(u) for u in suhs]
+    order = list(dict.fromkeys(keys))
+    return [suhs[keys.index(key)] for key in order], [order.index(key) for key in keys]
+
+
+def epilogue_workspace(fn, k, n_pads, k2s, device):
+    """Return the splitk_buf bytes of each m = 1..EPILOGUE_MAX_ROWS from the workspace function fn, with the
+    split-K that the kernel chooses on device."""
+    index = device.index or 0
+    key = (fn, k, tuple(n_pads), tuple(k2s), index)
+    sizes = _EPILOGUE_WORKSPACE.get(key)
+    if sizes is None:
+        sizes = _EPILOGUE_WORKSPACE[key] = tuple(fn(m, k, list(n_pads), list(k2s), index, 0)
+                                                 for m in range(1, EPILOGUE_MAX_ROWS + 1))
+    return sizes
+
+
+def epilogue_scratch(x, num_suh, workspace, n_pads, k2s, mode):
+    """Return the a_had, sa_part, out_scale and splitk_buf of the stacked epilogue for the (m, k) x: separate
+    allocations of x's stream, each at offset 0. Outside capture, each grows for EPILOGUE_MAX_ROWS rows, and
+    splitk_buf for the largest workspace of any 1..EPILOGUE_MAX_ROWS rows, since the workspace is not monotonic
+    in m. In capture nothing grows: a_had or sa_part too small raises, and out_scale or splitk_buf too small is
+    None, so the kernel refuses rather than allocates. out_scale is None unless mode is "auto", and splitk_buf is
+    None when m needs none."""
+    m, k = x.shape
+    key, blocks = (x.device, stream_id(x.device)), k // PAD_TO
+    a_had = _flat(_BF16_SCRATCH, ("a_had", *key), x, num_suh * EPILOGUE_MAX_ROWS * k, num_suh * m * k,
+                  torch.float32)
+    sa_part = _flat(_BF16_SCRATCH, ("sa_part", *key), x, num_suh * EPILOGUE_MAX_ROWS * blocks,
+                    num_suh * m * blocks, torch.float32)
+    if a_had is None or sa_part is None:
+        raise RuntimeError("PQX fused epilogue scratch a_had and sa_part was not preallocated before graph capture. "
+                           "Run PqxLinearMethod.warmup or an eager decode on the capture stream first")
+    words = [-(-size // 4) for size in epilogue_workspace(workspace, k, n_pads, k2s, x.device)]
+    splitk = _flat(_BF16_SCRATCH, ("splitk", *key), x, max(words), words[m - 1], torch.float32) if max(words) else None
+    return (a_had.view(num_suh, m, k), sa_part.view(num_suh, m, blocks),
+            _pooled(_BF16_SCRATCH, ("scale", *key), x, 2, torch.float32) if mode == "auto" else None,
+            splitk if words[m - 1] else None)
+
+
+def epilogue_gemv_bf16(fns, x, trellises, suhs, a_had_idx, svhs, widths, col_offsets, n_pads, k2s, suh_abs, suh_max,
+                       mode, bias):
+    """Return every leaf of a BF16 projection, plus bias, from the two launches of the stacked epilogue, as a new
+    (m, sum(widths)) BF16 tensor.
+
+    ABI: fns is (rescale, stacked, workspace). rescale(x_bf16, suhs, a_had, sa_part, suh_abs, suh_max, mode,
+    out_scale) -> scale or None writes a_had[j] = had128(fp16(x) * suhs[j]) in FP32 and its 128-column block sums
+    sa_part[j]. stacked(a_had, sa_part, trellises, svhs, widths, col_offsets, a_had_idx, out_bf16, scale, biases,
+    splitk_buf, ksplit) -> None writes leaf i, from a_had[a_had_idx[i]], into the columns col_offsets[i] to
+    col_offsets[i] + widths[i] of out_bf16. workspace(m, k, n_pads, k2s, device, ksplit) -> the splitk_buf bytes.
+    ksplit 0 lets the kernel choose. x is the plain (m, k) BF16 input with 1 <= m <= EPILOGUE_MAX_ROWS, and the
+    leaves pass epilogue_plan. suhs are the 1 to EPILOGUE_MAX_SUH distinct suh tensors. Only "auto" takes suh_abs
+    and suh_max and writes a scale. bias is a plain (sum(widths),) BF16 tensor or None. The scratch is
+    epilogue_scratch(x, ...)."""
+    rescale, stacked, workspace = fns
+    auto = mode == "auto"
+    a_had, sa_part, out_scale, splitk = epilogue_scratch(x, len(suhs), workspace, n_pads, k2s, mode)
+    scale = rescale(x, suhs, a_had, sa_part, suh_abs if auto else None, suh_max if auto else None, mode, out_scale)
+    out = x.new_empty((x.shape[0], sum(widths)), dtype=torch.bfloat16)
+    biases = None if bias is None else [bias[c:c + n] for c, n in zip(col_offsets, widths)]
+    stacked(a_had, sa_part, trellises, svhs, widths, col_offsets, a_had_idx, out,
+            (out_scale if scale is None else scale) if auto else None, biases, splitk, 0)
+    return out
 
 
 def bf16_safe_rescale_fused(fn, x, suh_abs, suh_max, suh_norm, mode):
@@ -648,13 +879,17 @@ def _check_auto_scales(x, suh_abs, suh_max, suh_norm):
 def pqx_bf16_linear_fwd(x: Tensor, trellises: list[Tensor], suhs: list[Tensor], svhs: list[Tensor],
                         widths: list[int], ks: list[float], fp32_flags: list[bool], int8_prefills: list[bool],
                         suh_abs: Optional[Tensor], suh_max: Optional[Tensor], suh_norm: Optional[Tensor],
-                        mode: str, bias: Optional[Tensor]) -> Tensor:
-    """Return the (m, k) BF16 x through exl3_gemm leaves with no gain, plus bias, as one (m, sum(widths)) BF16
-    tensor.
+                        mode: str, bias: Optional[Tensor], plan_ids: Optional[list[int]] = None) -> Tensor:
+    """Return the (m, k) BF16 x through mul1 leaves with no gain that rotate both sides, plus bias, as one
+    (m, sum(widths)) BF16 tensor. plan_ids[i], when given, is the ExtRatesPlan handle of leaf i, or 0 for an
+    exl3_gemm leaf; without plan_ids every leaf is an exl3_gemm leaf.
 
-    Decode rows of 1 to MAX_MULTI_GEMV_LEAVES leaves take one pqx_multi_gemv_bf16 launch. Other rows, or an
-    extension without it, rescale x once and write each leaf into its columns."""
-    leaves = (trellises, suhs, svhs, widths, ks, fp32_flags, int8_prefills)
+    Decode rows that the stacked epilogue serves and VLLM_PQX_EPILOGUE selects take its two launches. Other decode
+    rows of 1 to MAX_MULTI_GEMV_LEAVES exl3_gemm leaves take one pqx_multi_gemv_bf16 launch. Other rows, or an
+    extension without these kernels, rescale x once and write each leaf into its columns."""
+    epilogue_setting = epilogue_mode()
+    plan_ids = [0] * len(trellises) if plan_ids is None else plan_ids
+    leaves = (trellises, suhs, svhs, widths, ks, fp32_flags, int8_prefills, plan_ids)
     if mode not in RESCALE_MODES:
         raise ValueError(f"unknown BF16 rescale mode {mode}")
     if not trellises or len(set(map(len, leaves))) != 1:
@@ -668,24 +903,41 @@ def pqx_bf16_linear_fwd(x: Tensor, trellises: list[Tensor], suhs: list[Tensor], 
         raise ValueError(f"PQX BF16 projection requires a 2D BF16 x and no bias or a ({total},) BF16 bias")
     if mode == "auto":
         _check_auto_scales(x, suh_abs, suh_max, suh_norm)
+    handles = []
+    for b, u, v, n, k, _, _, plan_id in zip(*leaves):
+        if type(plan_id) is not int or plan_id < 0:
+            raise ValueError(f"Unknown or expired ExtRatesPlan handle {plan_id!r}")
+        if plan_id:
+            handles.append(_check_ext_rates_leaf(x, b, u, v, n, k, plan_id))
+        else:
+            _check_strict_leaf(x, b, u, v, n, k)
+            handles.append(None)
     m = x.shape[0]
     if not m:
-        probe = x.new_empty((0, x.shape[1]), dtype=torch.half)
-        for b, u, v, n, k, _, _ in zip(*leaves):
-            _operands(probe, b, u, v, n, k)
         return x.new_empty((0, total), dtype=torch.bfloat16)
     x, bias = plain(x, 16), plain(bias)
-    kernels = fused_bf16_kernels(get_ext())
+    ext = get_ext()
+    kernels = fused_bf16_kernels(ext)
+    if (m <= EPILOGUE_MAX_ROWS and (fns := epilogue_fns(kernels))
+            and (plan := epilogue_plan(ext, x.device, x.shape[1], trellises, svhs, widths, m=m))
+            and epilogue_enabled(plan[2], mode=epilogue_setting)):
+        unique, index = dedup_suhs(suhs)
+        return epilogue_gemv_bf16(fns, x, trellises, unique, index, svhs, widths,
+                                  list(itertools.accumulate(widths[:-1], initial=0)), *plan[:2], suh_abs, suh_max,
+                                  mode, bias)
     multi = kernels["pqx_multi_gemv_bf16"]
-    if m <= MAX_DECODE_ROWS and multi is not None and len(trellises) <= MAX_MULTI_GEMV_LEAVES:
+    if m <= MAX_DECODE_ROWS and multi is not None and len(trellises) <= MAX_MULTI_GEMV_LEAVES and not any(plan_ids):
         return multi_gemv_bf16(multi, x, trellises, suhs, svhs, widths, fp32_flags, suh_abs, suh_max, mode, bias)
     x16, scale = bf16_safe_rescale_fused(kernels["bf16_rescale_to_fp16"], x, suh_abs, suh_max, suh_norm, mode)
     out, col = x.new_empty((m, total), dtype=torch.bfloat16), 0
-    for b, u, v, n, k, fp32, int8 in zip(*leaves):
+    for (b, u, v, n, k, fp32, int8, _), handle in zip(zip(*leaves), handles):
         # Each leaf keeps its padded columns, and the unscale crops them.
         fp32 = fp32 or scale is not None
-        y = (pqx_gemm_fwd(x16, b, u, v, fp32, v.numel()) if m <= MAX_DECODE_ROWS
-             else _prefill(x16, b, u, v, k, fp32, v.numel(), int8))
+        if handle is not None:
+            y = ext_rates_forward(x16, handle, u, v, n, sides="in_out", fp32=fp32)
+        else:
+            y = (pqx_gemm_fwd(x16, b, u, v, fp32, v.numel()) if m <= MAX_DECODE_ROWS
+                 else _prefill(x16, b, u, v, k, fp32, v.numel(), int8))
         bf16_unscale_fused(kernels["fp32_unscale_to_bf16_into"], y, scale, out, col, n,
                            None if bias is None else bias[col:col + n], inplace=True)
         col += n
@@ -696,6 +948,7 @@ def pqx_bf16_rescale_fwd(x: Tensor, suh_abs: Optional[Tensor], suh_max: Optional
                          suh_norm: Optional[Tensor], mode: str) -> tuple[Tensor, Tensor]:
     """Return bf16_safe_rescale_fused of the BF16 x: FP16 x and its (m, 2) FP32 scale, or a (0, 2) scale unless
     mode is "auto"."""
+    epilogue_mode()
     x = plain(x, 16)
     x16, scale = bf16_safe_rescale_fused(fused_bf16_kernels(get_ext())["bf16_rescale_to_fp16"], x, suh_abs,
                                          suh_max, suh_norm, mode)
@@ -704,6 +957,7 @@ def pqx_bf16_rescale_fwd(x: Tensor, suh_abs: Optional[Tensor], suh_max: Optional
 
 def pqx_bf16_unscale_fwd(y: Tensor, scale: Optional[Tensor], width: int, bias: Optional[Tensor]) -> Tensor:
     """Return bf16_unscale(y[:, :width], scale) + bias as a new (m, width) BF16 tensor."""
+    epilogue_mode()
     y = plain(y)
     out = y.new_empty((y.shape[0], width), dtype=torch.bfloat16)
     return bf16_unscale_fused(fused_bf16_kernels(get_ext())["fp32_unscale_to_bf16_into"], y, plain(scale), out, 0,

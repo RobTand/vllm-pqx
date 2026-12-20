@@ -1,7 +1,10 @@
 """Resolve individual checkpoint leaves before vLLM stacks their weights."""
 
 import bisect
+import dataclasses
+import inspect
 import os
+import re
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 
@@ -35,6 +38,27 @@ def _names(values):
 
 def _rename_mapper(mapper):
     return mapper.get_rename_mapper() if hasattr(mapper, "get_rename_mapper") else mapper
+
+
+def _apply_pre_mapper(key, mappers, *, include_substr=False):
+    """Apply the WeightsMapper stages of mappers that execute before PQX's own rules."""
+    for mapper in mappers:
+        for renaming in getattr(mapper, "orig_to_new_renaming", ()):
+            key, _ = renaming.rename_source_key(key)
+    for mapper in mappers:
+        for pattern, new_key in getattr(mapper, "orig_to_new_regex", {}).items():
+            if pattern.search(key):
+                if new_key is None:
+                    return None
+                key = pattern.sub(new_key, key)
+    if include_substr:
+        for mapper in mappers:
+            for substr, new_key in getattr(mapper, "orig_to_new_substr", {}).items():
+                if substr in key:
+                    if new_key is None:
+                        return None
+                    key = key.replace(substr, new_key, 1)
+    return key
 
 
 class SidecarBinding:
@@ -164,6 +188,7 @@ class PqxConfig(QuantizationConfig):
         self._bound_sidecars = set()
         self.checkpoint = None
         self._ext_key_map = {}
+        self._vllm_mappers = []
         self._claimed_leaves = set()
         self._claimed_modules = set()
         self._warm_keys = set()
@@ -270,6 +295,7 @@ class PqxConfig(QuantizationConfig):
 
     def apply_vllm_mapper(self, hf_to_vllm_mapper):
         if self.checkpoint:
+            self._vllm_mappers.append(hf_to_vllm_mapper)
             mapper = _rename_mapper(hf_to_vllm_mapper)
             leaves = self.checkpoint.leaves
             self.checkpoint.apply_rename_mapper(mapper)
@@ -291,6 +317,13 @@ class PqxConfig(QuantizationConfig):
         from vllm.model_executor.models.utils import WeightsMapper
 
         exact = dict(self._ext_key_map)
+        drop_pads = {prefix: None for prefix in PAD_TENSOR_PREFIXES}
+        fields = ({f.name for f in dataclasses.fields(WeightsMapper)} if dataclasses.is_dataclass(WeightsMapper)
+                  else inspect.signature(WeightsMapper).parameters)
+        if "weights_transforms" not in fields:
+            if "orig_to_new_regex" in fields:
+                return WeightsMapper(orig_to_new_regex=self._regex_map(exact), orig_to_new_prefix=drop_pads)
+            return WeightsMapper(orig_to_new_substr=self._substring_map(exact), orig_to_new_prefix=drop_pads)
 
         # Return a base WeightsMapper: vLLM AutoWeightsLoader combines mappers with `|=`,
         # whose __or__ copies only dataclass fields and drops subclass overrides.
@@ -306,10 +339,74 @@ class PqxConfig(QuantizationConfig):
                 else:
                     yield key, tensor
 
-        return WeightsMapper(
-            weights_transforms=[_remap_ext_weights],
-            orig_to_new_prefix={prefix: None for prefix in PAD_TENSOR_PREFIXES},
-        )
+        return WeightsMapper(weights_transforms=[_remap_ext_weights], orig_to_new_prefix=drop_pads)
+
+    def _exact_rules(self, exact, *, include_substr=False):
+        """Check consumption and return the post-pre-stage exact renames/drops and all checkpoint names."""
+        self.verify_complete_consumption()
+        ck = self.checkpoint
+        for key in sorted(ck.physical_non_pad_keys - self._excluded_keys):
+            if ".ext." in key and key not in exact:
+                raise ValueError(f"unvalidated extension key {key}")
+        pre = lambda k: _apply_pre_mapper(k, self._vllm_mappers, include_substr=include_substr)
+        active_exact = {old: new for old, new in exact.items() if old not in self._excluded_keys}
+        rules = {}
+        for old, new in sorted(active_exact.items()):
+            mid_old, mid_new = pre(old), pre(new)
+            if mid_old is None or mid_new is None:
+                raise ValueError(f"model mapper dropped extension key {old}")
+            if mid_old == mid_new:
+                continue
+            if mid_old in rules and rules[mid_old] != mid_new:
+                raise ValueError(f"ambiguous weight mapping for {mid_old}")
+            rules[mid_old] = mid_new
+        for old in sorted(self._excluded_keys):
+            mid_old = pre(old)
+            if mid_old is None:
+                continue
+            if mid_old in rules and rules[mid_old] is not None:
+                raise ValueError(f"ambiguous weight mapping for {mid_old}")
+            rules[mid_old] = None
+        pad_names = set()
+        for pad_key in sorted(ck.pad_tensors):
+            mid_pad = pre(pad_key)
+            if mid_pad is not None:
+                pad_names.add(mid_pad)
+                if not is_pad_key(mid_pad):
+                    if mid_pad in rules and rules[mid_pad] is not None:
+                        raise ValueError(f"ambiguous weight mapping for {mid_pad}")
+                    rules[mid_pad] = None
+        live_names = set()
+        for key in sorted(ck.physical_non_pad_keys - self._excluded_keys - active_exact.keys()):
+            mid_key = pre(key)
+            if mid_key is not None:
+                if mid_key in rules:
+                    raise ValueError(f"ambiguous weight mapping for {mid_key}")
+                live_names.add(mid_key)
+        for new in rules.values():
+            if new is not None and new in rules:
+                raise ValueError(f"ambiguous weight mapping for {new}")
+        names = live_names | pad_names | set(rules) | {v for v in rules.values() if v is not None}
+        return rules, names
+
+    def _regex_map(self, exact):
+        """Return anchored, escaped regex rules for a WeightsMapper without weights_transforms. Regex rules run
+        before substring rules, and account for any model renaming or regex stages recorded via apply_vllm_mapper."""
+        rules, _ = self._exact_rules(exact, include_substr=False)
+        return {
+            re.compile(rf"\A{re.escape(old)}\Z"): None if new is None else new.replace("\\", "\\\\")
+            for old, new in rules.items()
+        }
+
+    def _substring_map(self, exact):
+        """Return the renames and drops of a WeightsMapper with neither weights_transforms nor orig_to_new_regex,
+        which maps names by substring: each checked extension key to its name, and each excluded key to None. No
+        key of the map may be in another checkpoint key or new name, so that each maps only itself."""
+        rules, names = self._exact_rules(exact, include_substr=True)
+        for old in rules:
+            if any(old in name and old != name for name in names):
+                raise ValueError(f"ambiguous substring weight mapping for {old}")
+        return rules
 
     def record_write(self, raw_key, destination, shard_id=None):
         require(_nonempty(raw_key) and _nonempty(destination), "invalid write key or destination")

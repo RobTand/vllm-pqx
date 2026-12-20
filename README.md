@@ -41,7 +41,9 @@ See [third-party notices](THIRD_PARTY_NOTICES.md).
   growth. Do not replay two graphs captured on the same stream, or one of them
   and eager calls on that stream, at the same time. Fused dense decode also
   shares one `exl3_gemm` scratch buffer per `(device, stream)`, with the same
-  rules. That buffer grows only outside capture and is never freed.
+  rules. That buffer grows only outside capture and is never freed. The
+  stacked BF16 decode epilogue keeps its scratch the same way and allocates
+  none in capture, so warm up on the capture stream first.
   See the [source status](docs/PQX_SPEC_v1.0.md#runtime-support).
 - The plugin delegates native FP8 and FP4 linears to vLLM. Rotated layers
   apply the transforms on the specified sides. Packed native projections
@@ -70,6 +72,7 @@ See [third-party notices](THIRD_PARTY_NOTICES.md).
 | Variable | Effect |
 |---|---|
 | `PQX_BF16_INPUT_RESCALE` | Scale dense BF16 input by row (`auto`). Use `clamp` or `off` for diagnostics. |
+| `VLLM_PQX_EPILOGUE` | Stacked BF16 decode epilogue (`pqx_stacked_gemv_bf16` in `pqx_ext`) for 1 to 8 rows of 1 to 4 dense `mul1` leaves with both rotation sides, 1.5 to 6 bits and input width at most 16384. `auto` (default) selects it by layer geometry on CUDA and on ROCm, `force` uses it wherever it can serve, and `off` disables it. Other values stop the load. |
 | `PQX_INT8_PREFILL` | Enable available INT8 prefill with a nonzero integer (default enabled). |
 | `PQX_INT8_PREFILL_MAX_K` | Maximum bits per weight for INT8 prefill, including explicit hints (default `5.0`). |
 | `PQX_INT8_GEMV` | Set the legacy kernel option at import if unset (default `0`). |

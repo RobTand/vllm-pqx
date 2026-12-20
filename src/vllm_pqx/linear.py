@@ -1,5 +1,6 @@
 """Keep one packed matrix and pair of scales per checkpoint leaf."""
 
+import itertools
 from typing import NamedTuple
 
 import torch
@@ -269,21 +270,47 @@ class PqxLinearMethod(LinearMethodBase):
         """Bind the optional fused BF16 kernels once, from the one extension that serves the leaves, and the leaf
         lists of pqx_bf16_linear_fwd. apply() then reads attributes and never looks a kernel up per step."""
         found = {id(e): e for e in exts if e is not None}
-        kernels = ops.fused_bf16_kernels(next(iter(found.values())) if len(found) == 1 else None)
+        ext = next(iter(found.values())) if len(found) == 1 else None
+        kernels = ops.fused_bf16_kernels(ext)
         rescale = self._need_bf16_rescale
         self._rescale_fn = kernels["bf16_rescale_to_fp16"] if rescale else None
         self._unscale_fn = kernels["fp32_unscale_to_bf16_into"] if rescale else None
         # Each leaf unscales its BF16 output, so it can add its columns of a BF16 bias there.
         self._bias_fusable = rescale and all(p.path != "zero" and not p.has_gain and not p.wide for p in self.plan)
-        # One registered op, and one launch for decode, for 1 to 4 exl3_gemm leaves with no gain.
+        # The stacked epilogue reads mul1 leaves that rotate both sides: exl3_gemm and in_out ExtRatesPlan leaves.
+        fns = ops.epilogue_fns(kernels) if self._bias_fusable and all(
+            p.path in ("fused", "ext_rates") and p.sides == "in_out" for p in self.plan) else None
+        plan = fns and ops.epilogue_plan(ext, self._device, self.in_pad, [p.b for p in self.plan],
+                                         [p.v for p in self.plan], [p.width for p in self.plan])
+        fused = all(p.path == "fused" for p in self.plan)
+        # One registered op for 1 to 4 such leaves, and one launch for exl3_gemm decode.
         self._bf16_linear = (self._bias_fusable and len(self.plan) <= ops.MAX_MULTI_GEMV_LEAVES
-                             and all(p.path == "fused" for p in self.plan))
-        # trellises, suhs, svhs, widths, ks, fp32_flags and int8_prefills, in output order
-        self._bf16_leaves = tuple(zip(*((p.b, p.u, p.v, p.width, p.k, p.fp32, p.prefill == "int8")
-                                        for p in self.plan))) if self._bf16_linear else None
-        self._multi_gemv_fn = kernels["pqx_multi_gemv_bf16"] if self._bf16_linear else None
+                             and (fused or plan is not None))
+        # trellises, suhs, svhs, widths, ks, fp32_flags and int8_prefills, in output order. The epilogue
+        # computes the input Hadamard once for each suh with distinct FP16 bits.
+        suhs = ops.canonical_suhs([p.u for p in self.plan]) if plan else [p.u for p in self.plan]
+        for p, u in zip(self.plan, suhs):
+            if p.ext_handle is not None and u is not p.u:
+                ops.register_ext_rates_suh_alias(p.ext_handle, u)
+        self._bf16_leaves = tuple(zip(*((p.b, u, p.v, p.width, p.k, p.fp32, p.prefill == "int8")
+                                        for p, u in zip(self.plan, suhs)))) if self._bf16_linear else None
+        self._plan_ids = None if fused or not self._bf16_linear else tuple(
+            p.ext_handle.plan_id if p.rates else 0 for p in self.plan)
+        self._multi_gemv_fn = kernels["pqx_multi_gemv_bf16"] if self._bf16_linear and fused else None
+        self._epilogue = self._epilogue_auto = None
+        self._epilogue_max_rows = 0
+        ops.epilogue_mode()  # refuse an invalid VLLM_PQX_EPILOGUE at load
+        if plan:
+            # fns, the distinct suhs, the suh index and first column of each leaf, n_pads and k2s
+            unique, index = ops.dedup_suhs(suhs)
+            widths = self._bf16_leaves[3]
+            self._epilogue = (fns, tuple(unique), tuple(index), tuple(itertools.accumulate(widths[:-1], initial=0)),
+                              *plan[:2])
+            self._epilogue_auto = plan[2]
+            self._epilogue_max_rows = ops.epilogue_max_rows(widths)
 
     def warmup(self, layer, capture_sizes, seen_keys):
+        epilogue_setting = ops.epilogue_mode()
         sizes = tuple(capture_sizes)
         has_positive = any(0 < m for m in sizes)
         for plan in self.plan:
@@ -319,11 +346,27 @@ class PqxLinearMethod(LinearMethodBase):
                     # The first call grows the stream's four scratch buffers to MAX_DECODE_ROWS rows.
                     self._multi_gemv(torch.zeros((m, self.in_pad), dtype=torch.bfloat16, device=device), None)
                     seen_keys.add(key)
+        if self._epilogue is not None and ops.epilogue_enabled(self._epilogue_auto, mode=epilogue_setting):
+            device = self._device
+            _, suhs, _, _, n_pads, k2s = self._epilogue
+            for m in dict.fromkeys(sizes):
+                key = ("epilogue", m, self.in_pad, len(suhs), n_pads, k2s, self.rescale_mode, device,
+                       _stream_id(device))
+                if 0 < m <= self._epilogue_max_rows and key not in seen_keys:
+                    # The first call grows the stream's epilogue scratch for every 1..EPILOGUE_MAX_ROWS rows.
+                    self._epilogue_gemv(torch.zeros((m, self.in_pad), dtype=torch.bfloat16, device=device), None)
+                    seen_keys.add(key)
 
     def _multi_gemv(self, x, bias):
         b, u, v, widths, _, fp32_flags, _ = self._bf16_leaves
         return ops.multi_gemv_bf16(self._multi_gemv_fn, x, b, u, v, widths, fp32_flags, self._suh_abs,
                                    self._suh_max, self.rescale_mode, bias)
+
+    def _epilogue_gemv(self, x, bias):
+        fns, suhs, index, cols, n_pads, k2s = self._epilogue
+        b, _, v, widths, _, _, _ = self._bf16_leaves
+        return ops.epilogue_gemv_bf16(fns, x, b, suhs, index, v, widths, cols, n_pads, k2s, self._suh_abs,
+                                      self._suh_max, self.rescale_mode, bias)
 
     def apply(self, layer, x, bias=None):
         if not self._ready or not layer._pqx_ready:
@@ -343,13 +386,18 @@ class PqxLinearMethod(LinearMethodBase):
         # the registered ops instead, which check them when they run; test is_compiling() first so tracing
         # never guards the dynamic batch size, and read no layout of a traced tensor.
         compiling = torch.compiler.is_compiling()
+        epilogue_setting = None if compiling else ops.epilogue_mode()
         eager = self._is_cuda and not compiling
         fused = (self._is_cuda and self._bias_fusable and bias is not None and bias.dtype == torch.bfloat16
                  and bias.shape == (self._total_out,) and bias.device == self._device)
         fused_bias, tail = (bias, None) if fused else (None, bias)
         if eager:
             original, fused_bias = ops.plain(original, 16), ops.plain(fused_bias)
-        if not (self._bf16_linear and self._is_cuda):
+        if (eager and 0 < m <= self._epilogue_max_rows and self._epilogue is not None
+                and ops.epilogue_enabled(self._epilogue_auto, mode=epilogue_setting)):
+            out = self._epilogue_gemv(original, fused_bias)
+        elif not (self._bf16_linear and self._is_cuda) or (eager and self._plan_ids is not None):
+            # Eager ExtRatesPlan leaves keep their direct decode path.
             out = self._project_all(original, m, eager, compiling, fused_bias)
         elif eager and 0 < m <= ops.MAX_DECODE_ROWS and self._multi_gemv_fn is not None:
             out = self._multi_gemv(original, fused_bias)
@@ -357,7 +405,7 @@ class PqxLinearMethod(LinearMethodBase):
             # One node in a traced graph, with no branch on the batch size.
             out = (torch.ops.vllm if compiling else ops).pqx_bf16_linear_fwd(
                 original, *self._bf16_leaves, self._suh_abs, self._suh_max, self._suh_norm, self.rescale_mode,
-                fused_bias)
+                fused_bias, self._plan_ids)
         if tail is not None:
             out = out + tail
         return out.reshape(*shape[:-1], out.shape[-1])
