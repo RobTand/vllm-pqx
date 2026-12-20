@@ -1,0 +1,495 @@
+import gc
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch.nn import functional as F
+
+from _atgq1 import checkpoint, decode, descriptor, payload, tensors, weight
+from _checkpoint import configured, dense
+from test_linear_and_ops import vllm_ops
+from vllm_pqx import _runtime, ops
+from vllm_pqx.runtime_contract import atgq1_moe_slab_bytes, atgq1_moe_table_bytes
+
+
+class ReferenceLinear:
+    """CPU ABI test double that interprets whichever views the loader binds."""
+
+    def __init__(self, trellises, su, sv, k2):
+        self.views = list(zip(trellises, su, sv))
+        self.codes = [decode(b, rate).float() for b, rate in zip(trellises, k2)]
+        self.calls = []
+
+    def info(self):
+        return {"m_gemv": 4}
+
+    def resident_tensors(self):
+        return [t for triple in self.views for t in triple]
+
+    def workspace_bytes(self, rows, selected):
+        return 0
+
+    def result(self, x):
+        return torch.cat([((x.float() * u.float()) @ code) * v.float()
+                          for (_, u, v), code in zip(self.views, self.codes)], dim=1)
+
+    def run_into(self, x, out, work, bias):
+        self.calls.append(("full", x.shape[0]))
+        out.copy_(self.result(x))
+        if bias is not None:
+            out.add_(bias)
+
+    def columns_into(self, x, ids, out, work, bias):
+        self.calls.append(("columns", tuple(ids.shape)))
+        full = self.result(x).to(out.dtype)
+        if bias is not None:
+            full = full + bias
+        valid = (ids >= 0) & (ids < full.shape[1])
+        ids = ids.clamp(0, full.shape[1] - 1).long()
+        out.copy_(full.gather(1, ids.expand_as(out)).masked_fill(~valid, float("-inf")))
+
+    def decode_tiles_into(self, ids, out):
+        self.calls.append(("tiles", ids.numel()))
+        code, = self.codes
+        for i, col in enumerate(ids.tolist()):
+            out[i].copy_(code[:, 16 * col:16 * (col + 1)]) if 0 <= col < code.shape[1] // 16 else out[i].zero_()
+
+
+class ReferenceMoe:
+    def __init__(self, trellises, su, sv, codec, k2, rotation, g2l, h, i, topk, activation, limit):
+        self.experts = sum(e != -1 for e in g2l.tolist())
+        self.roles = 2 if activation == "relu2_no_mul" else 3
+        self.g2l, self.limit = g2l, limit
+        self.h, self.i, self.topk = h, i, topk
+        self.activation, self.codec, self.k2, self.rotation = activation, codec, k2, rotation
+        self.views = [*trellises, *su, *sv, g2l]
+        self.tables = [torch.empty((self.experts, self.roles, 3), dtype=torch.int64),
+                       torch.empty((self.experts, self.roles, 6), dtype=torch.int32),
+                       torch.empty((self.experts,), dtype=torch.int32)]
+        self.weights = [weight(b, u, v, rate) if c else torch.eye(u.numel(), v.numel())
+                        for b, u, v, rate, c in zip(trellises, su, sv, k2, codec)]
+
+    def workspace_bytes(self, rows):
+        return 0
+
+    def resident_tensors(self):
+        return self.views + self.tables
+
+    def run_into(self, x, ids, weights, out, work):
+        result = torch.zeros_like(out, dtype=torch.float32)
+        for row, routes in enumerate(ids.tolist()):
+            for j, e in enumerate(routes):
+                if not 0 <= e < self.g2l.numel() or (local := self.g2l[e].item()) < 0 or not weights[row, j]:
+                    continue
+                gate, *up, down = self.weights[local * self.roles:(local + 1) * self.roles]
+                g = x[row].float() @ gate[:self.h, :self.i]
+                if up:
+                    u = x[row].float() @ up[0][:self.h, :self.i]
+                    if self.limit:
+                        g, u = g.clamp(max=self.limit), u.clamp(-self.limit, self.limit)
+                    a = (F.silu(g) if self.activation == "silu" else F.gelu(g, approximate="tanh")) * u
+                else:
+                    a = torch.relu(g).square()
+                result[row].add_((a @ down[:self.i, :self.h]) * weights[row, j])
+        out.copy_(result)
+
+
+@pytest.fixture
+def atgq_native(monkeypatch):
+    ext = SimpleNamespace(ATGQ1_ABI_VERSION=1, atgq1_target=lambda index: "sm_121a",
+                          Atgq1LinearPlan=ReferenceLinear, Atgq1MoePlan=ReferenceMoe)
+    monkeypatch.setitem(sys.modules, "pqx_ext", ext)
+    monkeypatch.setattr(ops, "get_atgq_ext", lambda device: ext)
+    monkeypatch.setattr(ops, "atgq1_capture_bounds", lambda: ((1, 2), 8))
+    return ext
+
+
+def load_linear(runtime, root, layer, name, data, *, k, widths, ids, dtype=torch.float16, column_size=None):
+    cfg = configured(runtime, root)
+    method = layer.quant_method = cfg.get_quant_method(layer, name)
+    method.create_weights(layer, k, widths, k, column_size or sum(widths), dtype)
+    mapper = cfg.get_checkpoint_weight_mapper()
+    for name, val in mapper.apply(tensors(data).items()):
+        prefix, _, kind = name.rpartition(".")
+        if kind == "bias":
+            continue
+        p = getattr(layer, kind)
+        p.weight_loader(p, val, ids[prefix])
+    method.process_weights_after_loading(layer)
+    return method
+
+
+@pytest.mark.parametrize("tp,rank", [(1, 0), (3, 0), (3, 1), (3, 2)])
+def test_column_rank_shards_exact_and_resident(runtime, atgq_native, tmp_path, tp, rank):
+    data = payload("proj", k=32, n=48)
+    checkpoint(tmp_path, data, {"proj": descriptor(6.5)})
+    layer = runtime.linear.ColumnParallelLinear()
+    layer.tp_size, layer.tp_rank = tp, rank
+    method = load_linear(runtime, tmp_path, layer, "proj", data, k=32, widths=[48 // tp], ids={"proj": None})
+    raw = tensors(data)
+    w = weight(raw["proj.ext.trellis"], raw["proj.su"], raw["proj.sv"], 13)
+    x = torch.arange(64).reshape(2, 32).half() / 16
+    n = 48 // tp
+    expected = (x.float() @ w[:, rank * n:(rank + 1) * n]).half()
+    assert torch.equal(method.apply(layer, x), expected)
+    measured = sum(t.untyped_storage().nbytes() for t in ops.resident_tensors(layer))
+    assert measured == 32 * n * 13 // 16 + 2 * (32 + n)
+    assert method.config.written_keys["proj.ext.trellis"] == ("proj.atgq1_trellis", None)
+    assert method.config.written_keys["proj.atgq1"] == ("proj.atgq1", None)
+    assert ops.atgq1_dispatch_counts(layer)["atgq1"]["fallback"] == 0
+    assert not any(t.dtype == torch.int32 for t in ops.resident_tensors(layer))
+
+
+def test_row_partition_reduces_partials(runtime, atgq_native, tmp_path):
+    data = payload("proj", k=48, n=16, gain=0.25)
+    checkpoint(tmp_path, data, {"proj": descriptor(6.5)})
+    x = torch.arange(48).reshape(1, 48).half() / 32
+    results = []
+    for rank in range(3):
+        layer = runtime.linear.RowParallelLinear()
+        layer.tp_size, layer.tp_rank = 3, rank
+        method = load_linear(runtime, tmp_path, layer, "proj", data, k=16, widths=[16], ids={"proj": None})
+        results.append(method.apply(layer, x[:, 16 * rank:16 * (rank + 1)]).float())
+    raw = tensors(data)
+    w = weight(raw["proj.ext.trellis"], raw["proj.su"], raw["proj.sv"], 13)
+    torch.testing.assert_close(sum(results), x.float() @ w, atol=0.002, rtol=0.002)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_qkv_groups_keep_per_leaf_scales_and_kv_replication(runtime, atgq_native, tmp_path, mixed):
+    names = "q_proj", "k_proj", "v_proj"
+    layer = runtime.linear.QKVParallelLinear()
+    if mixed:
+        k = n = 128
+        data = payload("q_proj", k, n, rate=3)
+        data |= dense("k_proj", k=4, ext=True)
+        bf16 = torch.tensor(1 / 128, dtype=torch.bfloat16).expand(n, k).contiguous()
+        data["v_proj.weight"] = ("BF16", [n, k], bf16.view(torch.int16).numpy().tobytes())
+        leaves = {"q_proj": descriptor(3), "k_proj": dict(quant_format="rtq1", bits_per_weight=4,
+                                                         mul1_multiplier=2212286765),
+                  "v_proj": dict(quant_format="bf16")}
+
+        def legacy_gemm(x, b, out, u, work, v, *args):
+            out.fill_(4)
+
+        atgq_native.exl3_gemm = legacy_gemm
+        kwargs = dict(legacy=True, tokens=["rtq1"])
+        local = [n] * 3
+    else:
+        k, n = 32, 32
+        local = [16, 16, 16]
+        layer.tp_size, layer.tp_rank, layer.num_kv_head_replicas = 2, 1, 2
+        data = (payload("q_proj", k, n, 2) | payload("k_proj", k, n // 2, 6.5, "bf16", seed=16)
+                | payload("v_proj", k, n // 2, 8, seed=17))
+        leaves = {name: descriptor(rate, dtype) for name, rate, dtype
+                  in zip(names, (2, 6.5, 8), ("fp16", "bf16", "fp16"))}
+        kwargs = {}
+    checkpoint(tmp_path, data, leaves, defaults=descriptor(3), **kwargs)
+    method = load_linear(runtime, tmp_path, layer, "qkv_proj", data, k=k, widths=local,
+                         ids=dict(zip(names, ("q", "k", "v"))),
+                         dtype=torch.bfloat16 if mixed else torch.float16)
+    x = torch.ones((1, k), dtype=method.params_dtype)
+    if mixed:
+        # An exact single input contribution tests slot placement without a rounding tie.
+        x.zero_()
+        x[0, 1] = 128
+    handle = method._atgq_handle
+    handle.plan.calls.clear()
+    result = method.apply(layer, x)
+    assert handle.plan.calls == [("full", 1)]
+    raw = tensors(data)
+    outputs = []
+    for name in names[:1 if mixed else 3]:
+        p = leaves[name]
+        w = weight(raw[name + ".ext.trellis"], raw[name + ".su"], raw[name + ".sv"], int(2 * p["bits_per_weight"]))
+        if not mixed and name == "q_proj":
+            w = w[:, 16:]
+        outputs.append((x.float() @ w).to(x.dtype))
+    if mixed:
+        outputs.extend((x.new_full((1, n), 4), x.new_ones((1, n))))
+    for index, (actual, expected) in enumerate(zip(result.split(local, dim=-1), outputs)):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0,
+                                   msg=lambda detail: f"slot {index}: {detail}; first={actual[0, 0]}, expected={expected[0, 0]}")
+
+
+@pytest.mark.parametrize("start,end", [(16, 48), (48, 48)])
+def test_head_virtual_lanes_and_sparse_ids(runtime, atgq_native, tmp_path, start, end):
+    data = payload("lm_head", k=16, n=48, rate=5)
+    checkpoint(tmp_path, data, {"lm_head": descriptor(5)}, config={"tie_word_embeddings": False})
+    layer = runtime.head()
+    layer.org_vocab_size = layer.num_embeddings = 48
+    layer.num_embeddings_padded = 128
+    layer.tp_size, layer.tp_rank = 2, 1
+    layer.shard_indices = SimpleNamespace(org_vocab_start_index=start, org_vocab_end_index=end)
+    method = load_linear(runtime, tmp_path, layer, "lm_head", data, k=16, widths=[64],
+                         ids={"lm_head": None}, column_size=128)
+    raw = tensors(data)
+    x = torch.ones(2, 16, dtype=torch.half)
+    ids = torch.tensor([[0, 15, 0, 31, 32], [31, -1, 14, 14, 16]], dtype=torch.int32)
+    w = weight(raw["lm_head.ext.trellis"], raw["lm_head.su"], raw["lm_head.sv"], 10)
+    full = (x.float() @ w[:, start:end]).half()
+    got = method.apply(layer, x)
+    assert torch.equal(got[:, :end - start], full) and not got[:, end - start:].any()
+    expected = torch.full_like(ids, float("-inf"), dtype=x.dtype)
+    for r, row in enumerate(ids.tolist()):
+        for j, col in enumerate(row):
+            if 0 <= col < end - start:
+                expected[r, j] = full[r, col]
+    assert torch.equal(method.apply_selected(layer, x, ids), expected)
+    tile_ids = torch.tensor([1, -1, 0, 2], dtype=torch.int32)
+    tiles = method.decode_tiles(layer, tile_ids)
+    want = torch.zeros(4, 16, 16, dtype=torch.half)
+    if start < end:
+        code = decode(raw["lm_head.ext.trellis"], 10)
+        want[0], want[2] = code[:, 32:48], code[:, 16:32]
+    assert torch.equal(tiles, want)
+
+
+@pytest.mark.parametrize("abi", [None, False, 2])
+def test_wrong_atgq_abi_fails_closed(monkeypatch, abi):
+    monkeypatch.setitem(sys.modules, "pqx_ext", SimpleNamespace(ATGQ1_ABI_VERSION=abi))
+    with pytest.raises(ImportError, match="requires pqx_ext ABI"):
+        _runtime.get_atgq_ext(torch.device("cuda:0"))
+
+
+def test_atgq_requires_symbols_target_and_cuda(monkeypatch, atgq_native):
+    dev = torch.device("cuda:0")
+    atgq_native.atgq1_target = lambda index: ""
+    with pytest.raises(ValueError, match="target"):
+        _runtime.get_atgq_ext(dev)
+    with pytest.raises(ValueError, match="cannot serve"):
+        _runtime.get_atgq_ext(torch.device("cpu"))
+    del atgq_native.Atgq1MoePlan
+    with pytest.raises(ImportError, match="Atgq1MoePlan"):
+        _runtime.get_atgq_ext(dev)
+
+
+def test_stale_handle_and_fake_meta(runtime, atgq_native, tmp_path):
+    data = payload("proj")
+    checkpoint(tmp_path, data, {"proj": descriptor(6.5)})
+    layer = runtime.linear.ReplicatedLinear()
+    method = load_linear(runtime, tmp_path, layer, "proj", data, k=16, widths=[32], ids={"proj": None})
+    handle = method._atgq_handle.plan_id
+    x = torch.empty((2, 16), device="meta", dtype=torch.bfloat16)
+    ids = torch.empty((2, 3), device="meta", dtype=torch.int32)
+    fake = lambda name: runtime.custom[f"pqx_atgq1_{name}_fwd"][1]
+    assert fake("linear")(x, handle, 32, True, None).shape == (2, 32)
+    assert fake("linear")(x, handle, 32, True, None).dtype == torch.float32
+    assert fake("linear")(x, handle, 32, False, None).dtype == torch.bfloat16
+    cols = fake("columns")(x, ids, handle, False, None)
+    assert cols.shape == (2, 3) and cols.dtype == torch.bfloat16
+    assert fake("tiles")(ids[0], handle, 16).shape == (3, 16, 16)
+    assert fake("moe")(x, ids, ids.float(), handle).dtype == x.dtype
+    with pytest.raises(ValueError, match="plan device"):
+        ops.pqx_atgq1_linear_fwd(x, handle, 32, False, None)
+    with pytest.raises(ValueError, match="width"):
+        ops.pqx_atgq1_linear_fwd(torch.ones(1, 16).half(), handle, 31, False, None)
+    del method, layer
+    gc.collect()
+    with pytest.raises(ValueError, match="invalid plan ID"):
+        ops.pqx_atgq1_linear_fwd(torch.ones(1, 16).half(), handle, 32, False, None)
+
+
+@pytest.mark.parametrize("case", ["uniform", "split_ep", "hybrid", "tp1", "tp2", "empty"])
+def test_moe_native_binding_routes_and_resident_inventory(runtime, atgq_native, tmp_path, case):
+    prefix = "model.layers.0.mlp.experts"
+    h = 128 if case == "hybrid" else 16
+    i = 128 if case == "hybrid" else 32
+    tp = 2 if case == "tp2" else 1
+    rank = tp - 1
+    local_map = {"split_ep": [-1, 0], "empty": [-1, -1]}.get(case, [0, 1])
+    roles = "gate_proj", "up_proj", "down_proj"
+    data, leaves, full = {}, {}, {}
+    for e in range(2):
+        for r, part in enumerate(roles):
+            name = f"{prefix}.{e}.{part if e == 0 else ('w1', 'w3', 'w2')[r]}"
+            dims = (h, i) if r != 2 else (i, h)
+            rtq1 = case == "hybrid" and e == 1 and r == 1
+            rate = (3, 3, 6.5)[r]
+            if case == "split_ep" and e == 1 and r == 1:
+                rate = 4
+            if rtq1:
+                data.update(dense(name, k=3, ext=True))
+                leaves[name] = dict(quant_format="rtq1", bits_per_weight=3, mul1_multiplier=2212286765)
+                full[e, r] = torch.eye(*dims)
+            else:
+                d = payload(name, *dims, rate, seed=2 + 3 * e + r)
+                planes = tensors(d)
+                full[e, r] = weight(planes[name + ".ext.trellis"], planes[name + ".su"], planes[name + ".sv"], int(2 * rate))
+                data.update(d)
+                leaves[name] = descriptor(rate)
+    tokens = {"split_ep": ("split_gate_up_k", "per_expert_mixed_k"), "hybrid": ("rtq1",)}.get(case, ())
+    checkpoint(tmp_path, data, leaves, legacy=case == "hybrid", tokens=tokens)
+    layer = runtime.experts(expert_map=local_map)
+    layer.moe_config.hidden_dim = h
+    layer.moe_config.intermediate_size_per_partition = i // tp
+    layer.moe_config.tp_size, layer.moe_config.tp_rank = tp, rank
+    layer.swiglu_limit = 0.501
+    layer.load_weights = lambda weights: iter(())
+    cfg = configured(runtime, tmp_path)
+    method = layer.quant_method = cfg.get_quant_method(layer, prefix)
+    e_local = sum(e >= 0 for e in local_map)
+    method.create_weights(layer, e_local, h, i // tp, torch.float16)
+    mapper = cfg.get_checkpoint_weight_mapper()
+    stream = [(name.removeprefix(prefix + "."), value) for name, value in mapper.apply(tensors(data).items())]
+    list(layer.load_weights(reversed(stream)))
+    method.process_weights_after_loading(layer)
+    assert len(cfg.written_keys) == e_local * 3 * 4
+    ids = torch.tensor([[1, 1], [0, -1], [1, 7]], dtype=torch.int64)
+    rw = torch.tensor([[0.625, 0.25], [0.5, float("nan")], [0.75, float("nan")]])
+    x = (torch.arange(3 * h, dtype=torch.float32).reshape(3, h) % 11 - 5).half() / 2
+    start, stop = i * rank // tp, i * (rank + 1) // tp
+    pred = torch.zeros_like(x, dtype=torch.float32)
+    limit = torch.tensor(0.501, dtype=torch.float32)
+    for e in range(2):
+        if local_map[e] == -1:
+            continue
+        g = x.float() @ full[e, 0][:, start:stop]
+        u = x.float() @ full[e, 1][:, start:stop]
+        a = g.minimum(limit)
+        z = (a / (1 + torch.exp(-a)) * u.clamp(-limit, limit)) @ full[e, 2][start:stop]
+        active = torch.where(ids == e, rw, 0)
+        pred += z * active.sum(dim=1, keepdim=True)
+    got = method.apply(layer, x, rw, ids)
+    torch.testing.assert_close(got, pred.half(), atol=0.0005, rtol=0.001)
+    if e_local:
+        assert not torch.equal(got, torch.zeros_like(got))
+        plan = method._atgq_handle.plan
+        if case == "hybrid":
+            assert plan.codec == [1, 1, 1, 1, 0, 1] and plan.rotation == [0, 0, 0, 0, 3, 0]
+        if case == "split_ep":
+            assert plan.k2 == [6, 8, 13] and plan.g2l.tolist() == [-1, 0]
+        plane_sizes = []
+        for e in range(2):
+            if local_map[e] == -1:
+                continue
+            for r in range(3):
+                k2 = 13 if r == 2 else (8 if case == "split_ep" and e == 1 and r == 1 else 6)
+                k, n = (i // tp, h) if r == 2 else (h, i // tp)
+                plane_sizes.extend((k * n * k2 // 16, 2 * k, 2 * n))
+        # Check independently from the resident tensors and the native table implementation.
+        expected = sum(((size + 255) // 256) * 256 for size in plane_sizes) + 256
+        assert atgq1_moe_slab_bytes(plane_sizes) == expected
+        expected += 48 * e_local * 3 + 4 * e_local + 16
+        assert atgq1_moe_table_bytes(e_local, 3, 2) == 48 * e_local * 3 + 4 * e_local + 16
+    else:
+        expected = 0
+    actual = sum(t.untyped_storage().nbytes() for t in ops.resident_tensors(layer))
+    assert actual - expected == 0
+
+
+def test_atgq_import_sentinel(runtime, atgq_native, tmp_path, monkeypatch):
+    class BlockLegacy:
+        def find_spec(self, name, *args):
+            assert name.split(".")[0] not in ("exllamav3", "exllamav3_ext", "pqx_moe_ext", "optionb_moe_ext")
+            assert name != "pqx_ext._atgq_encode"
+
+    monkeypatch.setattr(sys, "meta_path", [BlockLegacy(), *sys.meta_path])
+    data = payload("proj")
+    checkpoint(tmp_path, data, {"proj": descriptor(6.5)})
+    layer = runtime.linear.ReplicatedLinear()
+    method = load_linear(runtime, tmp_path, layer, "proj", data, k=16, widths=[32], ids={"proj": None})
+    assert method.apply(layer, torch.ones((1, 16), dtype=torch.half)).isfinite().all()
+    for package in ("exllamav3", "exllamav3_ext", "pqx_ext._atgq_encode"):
+        assert package not in sys.modules
+
+
+@pytest.mark.parametrize("sibling", ["bf16", "rtq1"])
+def test_gate_up_stacks_compile_with_one_atgq_node(runtime, atgq_native, vllm_ops, tmp_path, sibling):
+    gate, up = "gate_proj", "up_proj"
+    k = n = 128 if sibling == "rtq1" else 16
+    data = payload(gate, k, n, 6.5)
+    leaves = {gate: descriptor(6.5)}
+    if sibling == "bf16":
+        value = torch.eye(n, dtype=torch.bfloat16)
+        data[up + ".weight"] = ("BF16", [n, k], value.view(torch.int16).numpy().tobytes())
+        leaves[up] = {"quant_format": "bf16"}
+    else:
+        data.update(dense(up, k=3, ext=True))
+
+        def reconstruct(out, b, su, sv, rate, *args):
+            out.fill_(rate)
+
+        def matmul(x, w, out):
+            out.fill_(w[0, 0])
+
+        def gemm(x, b, out, *args):
+            out.fill_(b.shape[-1] / 16)
+
+        atgq_native.reconstruct_had_slice = reconstruct
+        atgq_native.hgemm_recon = matmul
+        atgq_native.exl3_gemm = gemm
+        leaves[up] = dict(quant_format="rtq1", bits_per_weight=3, mul1_multiplier=2212286765)
+    legacy = sibling == "rtq1"
+    checkpoint(tmp_path, data, leaves, legacy=legacy, tokens=("rtq1",) if legacy else ())
+    layer = runtime.linear.MergedColumnParallelLinear()
+    method = load_linear(runtime, tmp_path, layer, "gate_up_proj", data, k=k, widths=[n, n], ids={gate: 0, up: 1},
+                         dtype=torch.half if legacy else torch.bfloat16)
+    method._is_cuda = True  # The CPU custom-op doubles exercise the production dispatch path.
+    graphs = []
+
+    def backend(gm, inputs):
+        graphs.append(gm.graph)
+        return gm.forward
+
+    fn = torch.compile(lambda x, bias: method.apply(layer, x, bias), backend=backend, fullgraph=True)
+    x = torch.arange(2 * k, dtype=method.params_dtype).view(2, k) / 16
+    bias = torch.arange(2 * n, dtype=method.params_dtype) / 8
+    w = tensors(data)
+    cg = weight(w[gate + ".ext.trellis"], w[gate + ".su"], w[gate + ".sv"], 13)
+    expected = (x.float() @ cg).to(x.dtype)
+    tail = x.new_full((2, n), 3) if legacy else x
+    out = fn(x, bias)
+    assert out.dtype == x.dtype
+    torch.testing.assert_close(out, torch.cat((expected, tail), dim=-1) + bias, rtol=0, atol=0)
+    calls = [str(node.target) for graph in graphs for node in graph.nodes if node.op == "call_function"]
+    assert sum("pqx_atgq1_linear_fwd" in call for call in calls) == 1
+
+
+def test_atgq_workspace_isolated_by_stream_and_graph(monkeypatch):
+    pool = ops.Atgq1WorkspacePool()
+    x = torch.empty(1, 16, dtype=torch.half)
+    state = SimpleNamespace(stream=1, capture=False)
+    monkeypatch.setattr(ops, "stream_id", lambda device: state.stream)
+    monkeypatch.setattr(ops, "_capturing", lambda tensor: state.capture)
+    pool.reserve(x.device, 128)
+    one = pool.workspace(x, 64)
+    one.fill_(13)
+    state.stream = 2
+    two = pool.workspace(x, 64)
+    two.fill_(29)
+    assert one.untyped_storage().data_ptr() != two.untyped_storage().data_ptr()
+    state.stream = 1
+    assert torch.equal(pool.workspace(x, 64), torch.full_like(one, 13))
+    state.capture = True
+    graph = pool.workspace(x, 64)
+    graph.fill_(41)
+    assert torch.equal(one, torch.full_like(one, 13)) and torch.equal(two, torch.full_like(two, 29))
+    assert pool.workspace_bytes() == 256
+    with pytest.raises(ValueError, match="reserved bound"):
+        pool.workspace(x, 129)
+
+
+def test_atgq_loader_refuses_invalid_bound_data(runtime, atgq_native, tmp_path):
+    data = payload("proj")
+    checkpoint(tmp_path, data, {"proj": descriptor(6.5)})
+    cfg = configured(runtime, tmp_path)
+    layer = runtime.linear.ReplicatedLinear()
+    method = cfg.get_quant_method(layer, "proj")
+    method.create_weights(layer, 16, [32], 16, 32, torch.bfloat16)
+    raw = tensors(data)
+    b = layer.atgq1_trellis
+    u = layer.su
+    with pytest.raises(ValueError, match="unexpected .* shard"):
+        b.weight_loader(b, raw["proj.ext.trellis"], "v")
+    with pytest.raises(ValueError, match="invalid dtype"):
+        u.weight_loader(u, raw["proj.su"].view(torch.int16))
+    with pytest.raises(ValueError, match="nonfinite scale"):
+        u.weight_loader(u, torch.full((16,), float("inf"), dtype=torch.half))
+    b.weight_loader(b, raw["proj.ext.trellis"])
+    with pytest.raises(ValueError, match="duplicate"):
+        b.weight_loader(b, raw["proj.ext.trellis"])
+    with pytest.raises(ValueError, match="missing shards"):
+        method.process_weights_after_loading(layer)
+    assert not layer._pqx_ready

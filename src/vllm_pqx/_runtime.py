@@ -48,6 +48,41 @@ def get_ext():
     return exllamav3_ext
 
 
+ATGQ1_ABI_VERSION = 1
+_ATGQ1_METHODS = {
+    "Atgq1LinearPlan": ("workspace_bytes", "run_into", "columns_into", "decode_tiles_into",
+                       "resident_tensors", "info"),
+    "Atgq1MoePlan": ("workspace_bytes", "run_into", "resident_tensors"),
+}
+
+
+def get_atgq_ext(device):
+    import torch
+
+    _seed_int8_gemv_env()
+    try:
+        import pqx_ext
+    except ImportError as error:
+        raise ImportError("ATGQ1 requires pqx_ext with the ATGQ1 ABI") from error
+    abi = getattr(pqx_ext, "ATGQ1_ABI_VERSION", None)
+    if type(abi) is not int or abi != ATGQ1_ABI_VERSION:
+        raise ImportError(f"ATGQ1 requires pqx_ext ABI {ATGQ1_ABI_VERSION}, found {abi!r}")
+    for name, methods in _ATGQ1_METHODS.items():
+        cls = getattr(pqx_ext, name, None)
+        if not callable(cls) or not all(callable(getattr(cls, method, None)) for method in methods):
+            raise ImportError(f"ATGQ1 requires pqx_ext.{name} with {methods}")
+    target = getattr(pqx_ext, "atgq1_target", None)
+    if not callable(target):
+        raise ImportError("ATGQ1 requires pqx_ext.atgq1_target")
+    if device.type != "cuda":
+        raise ValueError(f"ATGQ1 cannot serve on {device}")
+    expected = "gfx1201" if torch.version.hip else "sm_121a"
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    if (actual := target(index)) != expected:
+        raise ValueError(f"ATGQ1 target for {device} is {actual!r}, expected {expected}")
+    return pqx_ext
+
+
 def get_ext_rates_ext():
     _seed_int8_gemv_env()
     cause = None

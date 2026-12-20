@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from typing import Literal, get_args
 
+from .spec_ext import QUANT_FORMAT_ATGQ1, require
 from .tp_spans import validate_shard_groups
 
 PartitionMode = Literal["column", "kv", "replicated", "row"]
@@ -52,3 +53,23 @@ def lookup_stacked_linear(layer) -> StackedLinearSpec | None:
         if cls.__name__ in _REGISTRY:
             return _REGISTRY[cls.__name__]
     return None
+
+def atgq1_stack_leaves(leaves):
+    if not any(leaf.quant_format == QUANT_FORMAT_ATGQ1 for leaf in leaves):
+        return leaves
+    # The partition planner needs the plain slot's exact physical dimensions.
+    from dataclasses import replace
+
+    from .spec_ext import LEGACY_TRELLIS_FORMATS
+
+    result = []
+    for leaf in leaves:
+        if leaf.quant_format != QUANT_FORMAT_ATGQ1 and leaf.quant_format not in LEGACY_TRELLIS_FORMATS:
+            desc = leaf.stored_tensors.get(f"{leaf.raw_name}.weight", {})
+            dims = desc.get("shape", ())
+            require(leaf.quant_format in (None, "bf16") and desc.get("dtype") == "BF16"
+                    and len(dims) == 2 and min(dims) > 0, f"{leaf.name} ATGQ1 stack needs a plain BF16 slot")
+            n, k = dims
+            leaf = replace(leaf, quant_format="bf16", in_pad=k, out_pad=n, logical_shape=(k, n))
+        result.append(leaf)
+    return result

@@ -59,6 +59,20 @@ def _stock_config(kind, args):
     return CompressedTensorsConfig.from_config(args)
 
 
+def load_stacked_bf16(param, weight, leaf, dim, ranges, params_dtype):
+    """Load a plain BF16 slot in its normal linear weight orientation."""
+    import torch
+
+    require(weight.dtype == torch.bfloat16 and weight.shape == (leaf.out_pad, leaf.in_pad)
+            and not weight.is_neg() and not weight.is_conj() and dim == 1, f"{leaf.name} invalid BF16 slot storage")
+    if len(ranges) == 1:
+        start, end = ranges[0]
+        weight = weight[start:end]
+    else:
+        weight = torch.cat([weight[start:end] for start, end in ranges], dim=0)
+    return weight.to(device=param.device, dtype=params_dtype, copy=True, memory_format=torch.contiguous_format)
+
+
 class NativeDelegationRegistry:
     def __init__(self, must_understand, *, config_factory=None):
         require(not isinstance(must_understand, str), "expected must_understand tokens")

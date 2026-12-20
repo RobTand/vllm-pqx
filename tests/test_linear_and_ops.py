@@ -566,7 +566,8 @@ def test_op_registration(runtime):
                                    "pqx_ring_embedding", "pqx_reconstruct_fwd", "pqx_ext_rates_fwd",
                                    "pqx_bf16_linear_fwd", "pqx_bf16_rescale_fwd", "pqx_bf16_unscale_fwd",
                                    "pqx_moe_bf16_prep_fwd", "pqx_moe_swiglu_clamp_fwd",
-                                   "pqx_moe_weighted_reduce_bf16_fwd"}
+                                   "pqx_moe_weighted_reduce_bf16_fwd", "pqx_atgq1_linear_fwd",
+                                   "pqx_atgq1_columns_fwd", "pqx_atgq1_tiles_fwd", "pqx_atgq1_moe_fwd"}
     args = tuple(t.to("meta") for t in inputs(2))
     x = args[0].bfloat16()
 
@@ -574,6 +575,8 @@ def test_op_registration(runtime):
         return torch.empty(shape, dtype=dtype, device="meta")
 
     for name, (run, fake) in runtime.custom.items():
+        if name.startswith("pqx_atgq1_"):
+            continue  # ATGQ plan, fake shapes, and compilation are covered in test_atgq1_runtime.
         if name.startswith("pqx_bf16"):
             assert run is getattr(ops, name)
         if name == "pqx_bf16_linear_fwd":

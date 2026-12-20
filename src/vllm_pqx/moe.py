@@ -12,17 +12,21 @@ from vllm.model_executor.utils import set_weight_attrs
 
 from . import ops
 from ._runtime import env_with_fallback, recommend_moe_backend
-from .spec_ext import DEFAULT_TRELLIS_ROTATION, PAD_TO, QUANT_FORMAT_EXL3, QUANT_FORMAT_MUL1, TILE
+from .runtime_contract import (SHARED_SLAB_BYTES as _MOE_SLAB_BYTES, SLAB_ALIGNMENT as _MOE_SLAB_ALIGN,
+                               aligned_slab_slot, moe_slab_capacity)
+from .spec_ext import (ATGQ1_WEIGHT, DEFAULT_TRELLIS_ROTATION, PAD_TO, QUANT_FORMAT_ATGQ1, QUANT_FORMAT_EXL3,
+                       QUANT_FORMAT_MUL1, QUANT_FORMAT_RTQ1, TILE, require)
 from .tp_spans import require_tp
 
 # Both native MoE kernels implement tanh-approximate GELU (not exact erf GELU).
 _ACTIVATIONS = {"silu": (0, "silu", True), "gelu_tanh": (1, "gelu", True),
                 "relu2_no_mul": (2, "relu2", False)}
 _PLANES = ("trellis", "suh", "svh")
+_ROLE_ALIASES = {"w1": "gate_proj", "w3": "up_proj", "w2": "down_proj"}
+_ROTATION_CODES = {"none": 0, "in_only": 1, "out_only": 2, "in_out": 3}
 _PQX_EXPERT_SUFFIXES = frozenset((*ops.WIRE_DTYPES, "ext.trellis"))
 _INPUT_DTYPES = (torch.half, torch.bfloat16)
 MTILE_T1, MTILE_T2, FUSED_ROWS = 16, 32, 256
-_MOE_SLAB_BYTES, _MOE_SLAB_ALIGN = 128 * 1024 * 1024, 256
 _OFF = ("0", "false", "no", "off")
 _F16_MIN, _F16_MAX = torch.finfo(torch.float16).tiny, torch.finfo(torch.float16).max
 
@@ -39,10 +43,6 @@ def _has_pqx_suffix(name):
 def _keep(layer, name, tensor):
     layer.register_buffer("_pqx_moe_" + name, tensor, persistent=False)
     return tensor
-
-
-def _align_up(nbytes):
-    return -(-nbytes // _MOE_SLAB_ALIGN) * _MOE_SLAB_ALIGN
 
 
 class _MoESlabArena:
@@ -65,12 +65,12 @@ class _MoESlabArena:
 
     def __call__(self, shape, dtype, device):
         nbytes = math.prod(shape) * dtype.itemsize
-        need = _align_up(nbytes)
+        need = aligned_slab_slot(nbytes)
         if need > _MOE_SLAB_BYTES:
             slab, start = self._new_slab(need, device)
         else:
             if self.slab is None or self.slab.device != device or self.offset + need > self.end:
-                cap = max(min(self.remaining, _MOE_SLAB_BYTES), need)
+                cap = moe_slab_capacity(self.remaining, need, _MOE_SLAB_BYTES)
                 self.slab, self.offset = self._new_slab(cap, device)
                 self.end = self.offset + cap
             slab, start = self.slab, self.offset
@@ -158,14 +158,18 @@ class PqxMoEMethod(FusedMoEMethodBase):
         super().__init__(moe)
         self.prefix, self.config, self.mixed_moe_ext = prefix, config, mixed_moe_ext
         self.leaves, self.shards = expert_leaves, {}
+        self._atgq1 = any(s.quant_format == QUANT_FORMAT_ATGQ1 for s in expert_leaves.values())
+        self._atgq_pool = (config._atgq_pool if config else ops.Atgq1WorkspacePool()) if self._atgq1 else None
         self.global_num_experts, self.local_num_experts = moe.num_experts, moe.num_local_experts
         self.topk = moe.experts_per_token
-        if not 0 < self.local_num_experts <= self.global_num_experts or not 1 <= self.topk <= 32:
+        if not (int(not self._atgq1) <= self.local_num_experts <= self.global_num_experts
+                and self.global_num_experts > 0 and 1 <= self.topk <= 32):
             raise ValueError(f"{prefix} invalid expert count or topk (PQX gather supports 1..32)")
         activation = getattr(moe.activation, "value", moe.activation)
         if activation not in _ACTIVATIONS:
             raise NotImplementedError(f"{prefix} unsupported activation {activation}")
         self.act_id, self.act_name, self.gated = _ACTIVATIONS[activation]
+        self._native_activation = activation
         self.bsz_max = min(32, 256 // self.topk)
         self._ready, self.rdna_bsz_max = False, 0
 
@@ -183,10 +187,10 @@ class PqxMoEMethod(FusedMoEMethodBase):
                 if getattr(owner, key, None) is not None:
                     raise NotImplementedError(f"{self.prefix} unsupported {key}")
             if (value := getattr(owner, "swiglu_limit", None)) is not None:
-                limits[value] = _swiglu_limit(self.prefix, value)
+                limits[value] = ops.moe_swiglu_limit(value) if self._atgq1 else _swiglu_limit(self.prefix, value)
         if len(limits) > 1:
             raise ValueError(f"{self.prefix} conflicting swiglu_limit")
-        if limits and not (self.act_name == "silu" and self.gated):
+        if (any(limits.values()) if self._atgq1 else limits) and not (self.act_name == "silu" and self.gated):
             raise NotImplementedError(f"{self.prefix} swiglu_limit requires silu activation")
         self.swiglu_limit = next(iter(limits.values()), None)
         self.act_limit = self.swiglu_limit or 0.0
@@ -197,34 +201,54 @@ class PqxMoEMethod(FusedMoEMethodBase):
                  "w2": getattr(layer, "ckpt_down_proj_name", "down_proj")}
         if self.gated:
             roles["w3"] = up
+        aliases = {r: {p, r, _ROLE_ALIASES[r]} if self._atgq1 else {p} for r, p in roles.items()}
+        require(sum(map(len, aliases.values())) == len(set().union(*aliases.values())),
+                f"{self.prefix} ambiguous expert role names")
         shards, rates = {}, []
         for e in range(self.global_num_experts):
             for role, proj in roles.items():
                 name = f"{self.prefix}.{e}.{proj}"
-                s = self.leaves.get(name)
-                if s is None:
+                hits = [self.leaves[n] for part in sorted(aliases[role])
+                        if (n := f"{self.prefix}.{e}.{part}") in self.leaves]
+                require(len(hits) <= 1, f"{name} duplicate expert role aliases")
+                if not hits:
                     raise ValueError(f"missing expert leaf {name}")
+                s, = hits
                 if s.has_bias:
                     raise NotImplementedError(f"{name} expert bias")
-                if (s.is_ring_embedding or not s.has_mul1 or s.rotation != DEFAULT_TRELLIS_ROTATION
-                        or s.quant_format not in (QUANT_FORMAT_MUL1, QUANT_FORMAT_EXL3)):
+                if self._atgq1:
+                    require(not s.is_ring_embedding and (s.quant_format == QUANT_FORMAT_ATGQ1
+                            or s.has_mul1 and s.quant_format in (QUANT_FORMAT_MUL1, QUANT_FORMAT_EXL3, QUANT_FORMAT_RTQ1)),
+                            f"{name} unsupported ATGQ1 expert codec")
+                elif (s.is_ring_embedding or not s.has_mul1 or s.rotation != DEFAULT_TRELLIS_ROTATION
+                      or s.quant_format not in (QUANT_FORMAT_MUL1, QUANT_FORMAT_EXL3)):
                     raise ValueError(f"{name} expected a mul1 expert projection")
-                shards[role, e] = s, ops.wire_kinds(s)
+                shards[role, e] = s, ops.wire_kinds(s, allow_extended_half=self._atgq1, atgq_moe=self._atgq1)
             gu = shards["w1", e][0].bits_per_weight
             if self.gated and gu != shards["w3", e][0].bits_per_weight:
-                raise ValueError(f"{self.prefix}.{e} K_gate != K_up")
+                if not self._atgq1:
+                    raise ValueError(f"{self.prefix}.{e} K_gate != K_up")
+                if self.config:
+                    require("split_gate_up_k" in self.config.checkpoint.must_understand,
+                            f"{self.prefix}.{e} undeclared split_gate_up_k")
             rates.append((round(2 * gu), round(2 * shards["w2", e][0].bits_per_weight)))
         if len(shards) != len(self.leaves) or len(set(roles.values())) != len(roles):
             raise ValueError(f"{self.prefix} unexpected expert projections")
         self.is_mixed = len(set(rates)) > 1
-        if self.is_mixed:
+        if self._atgq1:
+            mixed_roles = any(len({shards[r, e][0].bits_per_weight for e in range(self.global_num_experts)}) > 1
+                              for r in roles)
+            if self.config and mixed_roles:
+                require("per_expert_mixed_k" in self.config.checkpoint.must_understand,
+                        f"{self.prefix} undeclared per_expert_mixed_k")
+        elif self.is_mixed:
             if self.config and "per_expert_mixed_k" not in self.config.checkpoint.must_understand:
                 raise ValueError(f"{self.prefix} undeclared per_expert_mixed_k")
             if self.mixed_moe_ext is None:
                 self.mixed_moe_ext = ops.get_mixed_moe_ext()
         self.roles, self.shards, self.rates = roles, shards, rates
-        self._proj_by_len = tuple(sorted(((proj, role) for role, proj in roles.items()),
-                                         key=lambda item: -len(item[0])))
+        self._proj_by_len = tuple(sorted(((proj, role) for role, projs in aliases.items() for proj in projs),
+                                         key=lambda item: (-len(item[0]), item[0])))
 
     def _capture_hint(self):
         limit = self.decode_max_b if self.is_mixed else self.bsz_max
@@ -258,18 +282,21 @@ class PqxMoEMethod(FusedMoEMethodBase):
         require_tp(rank, size)
         if not self.shards:
             self.bind(layer)
-        if self.is_mixed:
+        if self.is_mixed and not self._atgq1:
             self.decode_max_b = int(env_with_fallback("PQX_MOE_MAX_B", "EXL3_MOE_OPTIONB_MAX_B", "8"))
             if not 1 <= self.decode_max_b <= self.bsz_max:
                 raise ValueError(f"PQX_MOE_MAX_B must be in 1..{self.bsz_max}")
-        self._check_capture_limit()
+        if not self._atgq1:
+            self._check_capture_limit()
+        self._params_dtype = params_dtype
         width = intermediate_size_per_partition
         if num_experts != self.local_num_experts or type(width) is not int or width <= 0:
             raise ValueError(f"{self.prefix} invalid local expert count or TP partition")
         if hidden_size <= 0 or hidden_size % 4:
             raise ValueError(f"{self.prefix} hidden_size must be a positive multiple of 4")
         self.first = rank * width
-        if size > 1 and width % PAD_TO:
+        if (size > 1 and width % PAD_TO
+                and any(s.quant_format != QUANT_FORMAT_ATGQ1 for s, _ in self.shards.values())):
             raise ValueError(f"{self.prefix} MoE TP split needs block_size={PAD_TO} alignment for intermediate "
                              f"dim={width * size} (first={self.first} width={width} tp_size={size}). "
                              f"Pick a smaller tp_size or keep intermediate_size per rank divisible by {PAD_TO}")
@@ -278,18 +305,27 @@ class PqxMoEMethod(FusedMoEMethodBase):
         params = {}
         for (role, _), (s, kinds) in self.shards.items():
             full = (width * size, hidden_size) if role == "w2" else (hidden_size, width * size)
-            if ((s.in_pad, s.out_pad) != tuple(map(ops.pad_128, full))
-                    or (s.logical_shape and tuple(s.logical_shape) != full)):
+            atgq = s.quant_format == QUANT_FORMAT_ATGQ1
+            expected = full if atgq else tuple(map(ops.pad_128, full))
+            if ((s.in_pad, s.out_pad) != expected or (s.logical_shape and tuple(s.logical_shape) != full)):
                 raise ValueError(f"{s.name} shape does not match {full}")
+            if atgq:
+                require(all(n % TILE == 0 for n in (hidden_size, width, self.first)),
+                        f"{s.name} atgq1_unaligned_shard")
             group = "w2" if role == "w2" else "w13"
             for kind in kinds:
                 params[group, kind] = ops.WIRE_DTYPES[kind]
         self._expert_map = self._read_expert_map(layer)
         layer._pqx_ready = False
         self.loaded, self._plane_views = set(), {}
+        role_order = ("w1", "w3", "w2") if self.gated else ("w1", "w2")
+        self._active_experts = tuple(e for i, e in sorted((i, e) for e, i in enumerate(self._expert_map) if i != -1))
+        self._ordered_roles = tuple((r, e) for e in self._active_experts for r in role_order)
+        self._expected = {(role, norm, self._expert_map[e]) for role, e in self._ordered_roles
+                          for norm in self.shards[role, e][1].values()}
         self._arena = _MoESlabArena(layer, (
-            _align_up(math.prod(self._plane_shape(role, plane, e)) * ops.WIRE_DTYPES[plane].itemsize)
-            for e, local in enumerate(self._expert_map) if local != -1 for role in self.roles for plane in _PLANES))
+            aligned_slab_slot(math.prod(self._plane_shape(role, plane, e)) * ops.WIRE_DTYPES[plane].itemsize)
+            for role, e in self._ordered_roles for plane in _PLANES))
         for (group, kind), dtype in params.items():
             param = nn.Parameter(torch.empty(0, dtype=dtype), requires_grad=False)
             set_weight_attrs(param, {"weight_loader": self._loader(layer, group, kind)})
@@ -316,7 +352,11 @@ class PqxMoEMethod(FusedMoEMethodBase):
                 if rest.startswith(prefix):
                     suffix = rest[len(prefix):]
                     if suffix in _PQX_EXPERT_SUFFIXES:
-                        return int(expert_str), role, suffix
+                        e = int(expert_str)
+                        entry = self.shards.get((role, e))
+                        if self._atgq1 and entry and entry[0].name.rsplit(".", 1)[-1] != proj:
+                            raise ValueError(f"{self.prefix} unexpected expert role name {expert_name!r}")
+                        return e, role, suffix
                     break
         if _has_pqx_suffix(clean):
             raise ValueError(f"{self.prefix} unexpected PQX expert weight {expert_name!r}")
@@ -339,7 +379,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
                 if suffix == "ext.trellis":
                     if s.trellis_suffix != "ext.trellis":
                         raise ValueError(f"{s.name} unexpected {suffix} shard")
-                    kind = "trellis"
+                    kind = ATGQ1_WEIGHT if s.quant_format == QUANT_FORMAT_ATGQ1 else "trellis"
                 else:
                     kind = suffix
                 if kind not in kinds:
@@ -370,10 +410,21 @@ class PqxMoEMethod(FusedMoEMethodBase):
 
     def _plane_shape(self, role, plane, expert):
         """Local (TP-sliced) shape of one normalized expert plane."""
-        d, n = (self.inter, self.hi) if role == "w2" else (self.hi, self.inter)
+        s = self.shards[role, expert][0]
+        inter, hi = (self.inter_logical, self.hidden_size) if s.quant_format == QUANT_FORMAT_ATGQ1 else (self.inter, self.hi)
+        d, n = (inter, hi) if role == "w2" else (hi, inter)
         if plane == "trellis":
-            return d // TILE, n // TILE, int(TILE * self.shards[role, expert][0].bits_per_weight)
+            return d // TILE, n // TILE, int(TILE * s.bits_per_weight)
         return (d,) if plane == "suh" else (n,)
+
+    def _atgq1_load_planes(self, device):
+        # Plan and load in local-ID, gate/up/down, trellis/su/sv order, regardless of shard arrival order.
+        for role, e in self._ordered_roles:
+            s, _ = self.shards[role, e]
+            local = self._expert_map[e]
+            for plane in _PLANES:
+                dtype = torch.bfloat16 if plane != "trellis" and s.rotation["scale_dtype"] == "bf16" else ops.WIRE_DTYPES[plane]
+                self._plane_views[role, plane, local] = self._arena(self._plane_shape(role, plane, e), dtype, device)
 
     def _loader(self, layer, group, kind):
         def weight_loader(param, loaded_weight, weight_name="", shard_id=None, expert_id=None, return_success=False):
@@ -396,13 +447,25 @@ class PqxMoEMethod(FusedMoEMethodBase):
                 raise ValueError(f"{s.name} duplicate {kind} shard")
             if kind == "mul1":
                 ops.validate_mul1(loaded_weight, s.name)
+            elif kind == "atgq1":
+                ops.validate_atgq1_marker(loaded_weight, s.name)
             else:
                 dim = 0 if group == "w2" else 1
-                t = ops.load_shard(param, loaded_weight, s, kind, norm, dim, ((self.first, self.first + self.inter),),
-                                   alloc=self._arena)
+                size = self.inter_logical if s.quant_format == QUANT_FORMAT_ATGQ1 else self.inter
+                alloc = self._arena
+                if self._atgq1:
+                    if not self._plane_views:
+                        self._atgq1_load_planes(param.device)
+                    slot = self._plane_views[key]
+                    def alloc(shape, dtype, device):
+                        require(slot.shape == shape and slot.dtype == dtype and slot.device == device,
+                                f"{s.name} unexpected expert plane storage")
+                        return slot
+                t = ops.load_shard(param, loaded_weight, s, kind, norm, dim, ((self.first, self.first + size),),
+                                   alloc=alloc)
             if self.config:
                 self.config._record_shard(s, kind, f"{self.prefix}.{group}_{kind}", shard_id)
-            if kind != "mul1":
+            if kind not in ("mul1", "atgq1"):
                 # A plain attribute: the slab buffer owns the storage, so state_dict and named_buffers skip it.
                 self._plane_views[key] = t
                 setattr(layer, f"_pqx_moe_{shard_id}_{norm}_{local}", t)
@@ -418,7 +481,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
         self._split_swiglu_ok = False
         mode = ops.moe_fused_mode()
         local = range(self.local_num_experts)
-        missing = {(r, k, i) for r in self.roles for k in (*_PLANES, "mul1") for i in local} - self.loaded
+        missing = self._expected - self.loaded
         if missing:
             raise ValueError(f"{self.prefix} missing {len(missing)} expert shards including {min(missing)}")
         if self.config:
@@ -426,6 +489,10 @@ class PqxMoEMethod(FusedMoEMethodBase):
         g2l = self._read_expert_map(layer)
         if g2l != self._expert_map:
             raise ValueError(f"{self.prefix} global to local expert map changed after create_weights")
+        if self._atgq1:
+            self._bind_atgq1_plan(layer, g2l)
+            self._ready = layer._pqx_ready = True
+            return
         try:
             ext = self.mixed_moe_ext if self.is_mixed else ops.get_ext()
         except ImportError:
@@ -460,6 +527,45 @@ class PqxMoEMethod(FusedMoEMethodBase):
             rdna = self._select_rdna(ext) if self.moe_backend == "rdna_moe" else None
             self._prepare_coop(layer, device, ext, rdna=rdna)
         self._ready = layer._pqx_ready = True
+
+    def _bind_atgq1_plan(self, layer, g2l):
+        require(not getattr(layer, "_pqx_atgq1_plans", ()), f"{self.prefix} ATGQ1 requires a fresh layer binding")
+        _outside_capture()
+        param = next(p for name, p in layer.named_parameters(recurse=False)
+                     if name.endswith(("_atgq1_trellis", "_trellis")))
+        device = self._device = param.device
+        ops.get_atgq_ext(device)
+        self._atgq_handle = None
+        layer._pqx_atgq1_workspace = self._atgq_pool
+        if not self.local_num_experts:
+            layer._pqx_atgq1_plans = ()
+            return
+        g2l_tensor = _keep(layer, "g2l", torch.tensor(g2l, dtype=torch.long, device=device))
+        trellises, su, sv, codecs, rates, rotations = [], [], [], [], [], []
+        codec_names = set()
+        for role, e in self._ordered_roles:
+            leaf, _ = self.shards[role, e]
+            name = leaf.quant_format
+            codec_names.add("mul1" if name == QUANT_FORMAT_EXL3 else name)
+            local = g2l[e]
+            for planes, kind in zip((trellises, su, sv), _PLANES):
+                planes.append(self._plane_views[role, kind, local])
+            codecs.append(int(name == QUANT_FORMAT_ATGQ1))
+            rates.append(int(2 * leaf.bits_per_weight))
+            rotations.append(_ROTATION_CODES[leaf.rotation["sides"]])
+        sizes, rows = ops.atgq1_capture_bounds()
+        self._atgq_handle = ops.prepare_atgq1_moe(trellises, su, sv, codecs, rates, rotations, g2l_tensor,
+                                                  self.hidden_size, self.inter_logical, self.topk,
+                                                  self._native_activation, self.act_limit, self._atgq_pool,
+                                                  rows=rows, codecs=tuple(sorted(codec_names)))
+        layer._pqx_atgq1_plans = (self._atgq_handle,)
+        ops.register_custom_ops()
+        # vLLM also warms each capture bucket on its capture stream.
+        for m in sorted({1, min(rows, 5), *sizes}):
+            x = param.new_zeros((m, self.hidden_size), dtype=self._params_dtype)
+            ids = x.new_full((m, self.topk), self._active_experts[0], dtype=torch.int64)
+            ops.pqx_atgq1_moe_fwd(x, ids, torch.full_like(ids, 1 / self.topk, dtype=torch.float32),
+                                 self._atgq_handle.plan_id)
 
     def _prep(self, layer, device, mode):
         """Bind optional fused MoE kernels (prep, clamped SwiGLU, BF16 reduce), split-route GEMM, and decode buffers."""
@@ -615,6 +721,14 @@ class PqxMoEMethod(FusedMoEMethodBase):
             raise ValueError(f"{self.prefix} weights are not ready")
         if x.ndim != 2 or x.shape[1] != self.hidden_size or x.dtype not in _INPUT_DTYPES:
             raise ValueError(f"{self.prefix} expected FP16 or BF16 input of width {self.hidden_size}")
+        if self._atgq1:
+            if self._atgq_handle is None:
+                require(x.device == self._device and topk_ids.device == topk_weights.device == x.device
+                        and topk_ids.shape == topk_weights.shape == (x.shape[0], self.topk),
+                        f"{self.prefix} invalid empty rank routing inputs")
+                return torch.zeros_like(x)
+            kernel = torch.ops.vllm if torch.compiler.is_compiling() else ops
+            return kernel.pqx_atgq1_moe_fwd(x, topk_ids, topk_weights, self._atgq_handle.plan_id)
         bsz, mode = x.shape[0], ops.moe_fused_mode()
         self._check_fused_force(mode)
         if not bsz:
