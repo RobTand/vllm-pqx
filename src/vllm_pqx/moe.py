@@ -19,6 +19,7 @@ from .tp_spans import require_tp
 _ACTIVATIONS = {"silu": (0, "silu", True), "gelu_tanh": (1, "gelu", True),
                 "relu2_no_mul": (2, "relu2", False)}
 _PLANES = ("trellis", "suh", "svh")
+_PQX_EXPERT_SUFFIXES = frozenset((*ops.WIRE_DTYPES, "ext.trellis"))
 _INPUT_DTYPES = (torch.half, torch.bfloat16)
 MTILE_T1, MTILE_T2, FUSED_ROWS = 16, 32, 256
 _MOE_SLAB_BYTES, _MOE_SLAB_ALIGN = 128 * 1024 * 1024, 256
@@ -29,6 +30,10 @@ _F16_MIN, _F16_MAX = torch.finfo(torch.float16).tiny, torch.finfo(torch.float16)
 def _local_id(layer, expert_id):
     mapper = getattr(layer, "_map_global_expert_id_to_local_expert_id", None)
     return mapper(expert_id) if mapper is not None else expert_id
+
+
+def _has_pqx_suffix(name):
+    return any(name == suffix or name.endswith("." + suffix) for suffix in _PQX_EXPERT_SUFFIXES)
 
 
 def _keep(layer, name, tensor):
@@ -218,6 +223,8 @@ class PqxMoEMethod(FusedMoEMethodBase):
             if self.mixed_moe_ext is None:
                 self.mixed_moe_ext = ops.get_mixed_moe_ext()
         self.roles, self.shards, self.rates = roles, shards, rates
+        self._proj_by_len = tuple(sorted(((proj, role) for role, proj in roles.items()),
+                                         key=lambda item: -len(item[0])))
 
     def _capture_hint(self):
         limit = self.decode_max_b if self.is_mixed else self.bsz_max
@@ -287,6 +294,72 @@ class PqxMoEMethod(FusedMoEMethodBase):
             param = nn.Parameter(torch.empty(0, dtype=dtype), requires_grad=False)
             set_weight_attrs(param, {"weight_loader": self._loader(layer, group, kind)})
             layer.register_parameter(f"{group}_{kind}", param)
+        self._wrap_load_weights(layer)
+
+    def _wrap_load_weights(self, layer):
+        """Wrap RoutedExperts.load_weights so 3D per-expert trellis tensors are never misclassified as fused."""
+        orig = layer.__dict__.get("_pqx_orig_load_weights")
+        if orig is None:
+            orig = getattr(layer, "load_weights", None)
+            if not callable(orig):
+                return
+            layer._pqx_orig_load_weights = orig
+        layer.load_weights = self._make_load_weights(layer, orig)
+
+    def _parse_expert_weight(self, expert_name):
+        clean = expert_name.replace(".base_layer.", ".")
+        expert_str, sep, rest = clean.partition(".")
+        if (sep and expert_str.isascii() and expert_str.isdigit()
+                and (expert_str == "0" or not expert_str.startswith("0"))):
+            for proj, role in self._proj_by_len:
+                prefix = proj + "."
+                if rest.startswith(prefix):
+                    suffix = rest[len(prefix):]
+                    if suffix in _PQX_EXPERT_SUFFIXES:
+                        return int(expert_str), role, suffix
+                    break
+        if _has_pqx_suffix(clean):
+            raise ValueError(f"{self.prefix} unexpected PQX expert weight {expert_name!r}")
+        return None
+
+    def _make_load_weights(self, layer, orig_load_weights):
+        def load_weights(weights):
+            layer_name = getattr(layer, "layer_name", "") or self.prefix
+            redirect = getattr(layer, "shared_expert_online_loader", None)
+            for expert_name, loaded_weight in weights:
+                parsed = self._parse_expert_weight(expert_name)
+                if parsed is None:
+                    yield from orig_load_weights(((expert_name, loaded_weight),))
+                    continue
+                expert_id, shard_id, suffix = parsed
+                entry = self.shards.get((shard_id, expert_id))
+                if entry is None:
+                    raise ValueError(f"{self.prefix} invalid expert_id {expert_id}")
+                s, kinds = entry
+                if suffix == "ext.trellis":
+                    if s.trellis_suffix != "ext.trellis":
+                        raise ValueError(f"{s.name} unexpected {suffix} shard")
+                    kind = "trellis"
+                else:
+                    kind = suffix
+                if kind not in kinds:
+                    raise ValueError(f"{s.name} unexpected {suffix} shard")
+                group = "w2" if shard_id == "w2" else "w13"
+                param_name = f"{group}_{kind}"
+                if redirect is not None:
+                    param_name = redirect.redirect_param_name(param_name, shard_id, expert_id)
+                param = getattr(layer, param_name, None)
+                if param is None:
+                    raise AttributeError(
+                        f"Layer {layer_name} has no parameter {param_name!r} "
+                        f"for checkpoint weight {expert_name!r}"
+                    )
+                weight_name = f"{layer_name}.{param_name}" if layer_name else param_name
+                if param.weight_loader(param=param, loaded_weight=loaded_weight, weight_name=weight_name,
+                                       shard_id=shard_id, expert_id=expert_id, return_success=True):
+                    yield param_name
+
+        return load_weights
 
     def _read_expert_map(self, layer):
         g2l = tuple(_local_id(layer, e) for e in range(self.global_num_experts))
