@@ -1306,3 +1306,33 @@ def test_fused_moe_prep_decode_prefill_and_mode(runtime, kernels, monkeypatch):
     monkeypatch.delattr(sys.modules["pqx_ext"], "pqx_moe_bf16_prep")
     with pytest.raises(ValueError, match="force but pqx_ext lacks pqx_moe_bf16_prep"):
         method.process_weights_after_loading(layer)
+
+
+def test_fused_moe_prep_capture_routing_layout(runtime, kernels, monkeypatch):
+    from vllm_pqx import ops
+
+    seen = []
+
+    def prep(x, ids, w, g2l, local_e, hi, out_x16, out_sel, out_rw):
+        for t in (x, ids, w):
+            assert (t.shape[1] <= 1 or t.stride(1) == 1) and (t.shape[0] <= 1 or t.stride(0) >= t.shape[1])
+        seen.append((len(x), out_x16.data_ptr()))
+        ops.moe_bf16_prep(None, x, ids, w, g2l, local_e, hi, out_x16=out_x16, out_sel=out_sel, out_rw=out_rw)
+
+    monkeypatch.setattr(sys.modules["pqx_ext"], "pqx_moe_bf16_prep", prep, raising=False)
+    layer = runtime.experts()
+    method = make_method(layer)
+    load(layer, method)
+    x = (torch.arange(3 * 128) % 7 - 3).view(3, 128).bfloat16()
+    rw = torch.full((3, 2), 0.5)
+    ids_expanded = torch.tensor([[0, 1]]).expand(3, -1)
+    ids_native = ids_expanded.contiguous()
+    monkeypatch.setattr(ops, "_capturing", lambda t: True)
+    # Inside capture, expanded zero-stride routing IDs bypass native prep via _torch_prep without allocating buffers.
+    got_fb = method.apply(layer, x, rw, ids_expanded)
+    assert not seen
+    # Native-stride routing IDs inside capture still run native prep into persistent _prep_bufs.
+    got_native = method.apply(layer, x, rw, ids_native)
+    assert seen == [(3, method._prep_bufs[0].data_ptr())]
+    assert torch.equal(kernels.coop[-1][0], kernels.coop[-2][0]) and torch.equal(kernels.coop[-1][1], kernels.coop[-2][1])
+    assert got_fb.shape == got_native.shape == (3, 128)

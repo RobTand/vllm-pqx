@@ -1179,8 +1179,7 @@ def moe_swiglu_clamp(fn, gate, up=None, *, layout="separate", limit=0.0, slot_w=
         g, u = g[:, 0::2], g[:, 1::2]
     if limit:
         g, u = torch.where(g > limit, limit, g), u.clamp(-limit, limit)
-    safe_g = torch.where(g < -88.72283, 0.0, g)
-    core = torch.where(g < -88.72283, 0.0, safe_g / (1.0 + torch.exp(-safe_g))) * u
+    core = (g / (1.0 + torch.exp(-g))) * u
     if slot_w is not None:
         core = slot_w.resolve_neg().float()[:, None] * core
     if down_suh is not None:

@@ -3051,3 +3051,37 @@ def test_moe_fused_r1_contract_guards_and_fallbacks(monkeypatch):
     v0[:4] = (torch.nn.functional.silu(g_h[0]) * u_h[0]) * suh[0, :4].float()
     recovered = ops._had128(y_h[0].float())
     assert torch.allclose(recovered, v0, atol=5e-3, rtol=5e-3)
+
+
+def test_moe_swiglu_r2_neg_inf_and_independent_hadamard():
+    # R2 P1: -Inf gate (e.g. FP16 overflow -70000.0) must produce NaN (matching native -Inf/Inf), not 0.
+    g_ninf = torch.tensor([[-70000.0], [-70000.0]]).half()
+    u_ones = torch.ones_like(g_ninf)
+    for limit in (0.0, 10.0):
+        y = ops.moe_swiglu_clamp(None, g_ninf[:1], u_ones[:1], limit=limit)
+        assert y[0, 0].isnan().item() and not y[0, 1:].any() and not y[0, 1:].isnan().any()
+    suh_ones = torch.ones((1, 128), dtype=torch.half)
+    y_had = ops.moe_swiglu_clamp(None, g_ninf, u_ones, limit=10.0, sel=torch.tensor([0, -1], dtype=torch.int64),
+                                 down_suh=suh_ones, out_dtype="float16")
+    assert y_had[0].isnan().all() and not y_had[1].any() and not y_had[1].isnan().any()
+    # Finite large negative gates underflow exp(-g) -> Inf and still give finite zero (no spurious NaN).
+    g_neg = torch.tensor([[-100.0, -200.0]], dtype=torch.float32)
+    y_neg = ops.moe_swiglu_clamp(None, g_neg, torch.ones_like(g_neg), limit=10.0)
+    assert (y_neg[0, :2] == 0).all() and not y_neg[0, :2].isnan().any()
+    # Independent Sylvester Hadamard matrix reference H_128 = H_2^(x7) / sqrt(128) (does not call ops._had128).
+    h2 = torch.tensor([[1.0, 1.0], [1.0, -1.0]], dtype=torch.float64)
+    h128 = h2
+    for _ in range(6):
+        h128 = torch.kron(h128, h2)
+    h128 = h128 / math.sqrt(128.0)
+    g = torch.Generator().manual_seed(7)
+    gate = (torch.randn(2, 19, generator=g) * 3.0).float()
+    up = (torch.randn(2, 19, generator=g) * 2.0).float()
+    suh = (torch.randint(0, 2, (3, 128), generator=g) * 2 - 1).half() * 0.75
+    sel = torch.tensor([2, 0], dtype=torch.int64)
+    got = ops.moe_swiglu_clamp(None, gate, up, limit=10.0, sel=sel, down_suh=suh, out_dtype="float16")
+    gc, uc = torch.where(gate > 10.0, 10.0, gate).double(), up.clamp(-10.0, 10.0).double()
+    v = torch.zeros(2, 128, dtype=torch.float64)
+    v[:, :19] = (gc / (1.0 + torch.exp(-gc))) * uc
+    ref = ((v * suh[sel].double()) @ h128.T).half()
+    assert torch.allclose(got.float(), ref.float(), atol=2e-3, rtol=2e-3)
