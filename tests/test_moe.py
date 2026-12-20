@@ -1438,6 +1438,7 @@ def test_prefill_bf16_weighted_reduce_wiring(runtime, kernels, monkeypatch, case
     (10.0, UNIFORM, 128, 128, 4, torch.bfloat16),
     (1.0, UNIFORM, 128, 128, 4, torch.bfloat16),
     (10.0, MIXED, 124, 100, 6, torch.bfloat16),
+    (10.0, UNIFORM, 124, 200, 6, torch.bfloat16),
     (10.0, UNIFORM, 124, 100, 160, torch.bfloat16),
     (10.0, MIXED, 124, 100, 6, torch.half),
 ])
@@ -1452,24 +1453,25 @@ def test_split_pre_silu_swiglu_exact_and_shapes(runtime, kernels, rdna, monkeypa
         role, expert = role_of[trellis.data_ptr()]
         xf = x.float()
         if role == "w1":
-            # Gate: pass row[:, :inter] scaled by (1 + 0.125 * expert); poison padded columns [inter:] with NaN.
+            # Gate: tile active x[:, :hidden] across [0:inter]; poison padded columns [inter:] with NaN.
             c.fill_(math.nan)
-            c[:, :inter] = xf[:, :min(inter, x.shape[1])] * (1.0 + 0.125 * expert)
-            if inter > x.shape[1]:
-                c[:, x.shape[1]:inter] = 0.0
+            for s in range(0, inter, hidden):
+                w = min(hidden, inter - s)
+                c[:, s:s + w] = xf[:, :w] * (1.0 + 0.125 * expert)
         elif role == "w3":
-            # Up: flip active columns of x and scale by (1 - 0.125 * expert); poison padded columns [inter:] with NaN.
+            # Up: tile flipped active x[:, :hidden] across [0:inter]; poison padded columns [inter:] with NaN.
             c.fill_(math.nan)
-            w = min(inter, x.shape[1])
-            c[:, :w] = xf[:, :hidden].flip(-1)[:, :w] * (1.0 - 0.125 * expert)
-            if inter > w:
-                c[:, w:inter] = 0.0
+            x_flip = xf[:, :hidden].flip(-1)
+            for s in range(0, inter, hidden):
+                w = min(hidden, inter - s)
+                c[:, s:s + w] = x_flip[:, :w] * (1.0 - 0.125 * expert)
         else:
-            # Down: verify padded columns [inter:] were zeroed by pqx_moe_swiglu_clamp, then map to hidden.
+            # Down: verify padded columns [inter:] were zeroed by pqx_moe_swiglu_clamp, then fold [0:inter] into hidden.
             assert not x[:, inter:].any() and not x.isnan().any()
-            w = min(inter, c.shape[1])
             c.zero_()
-            c[:, :w] = xf[:, :w] * (1.0 + 0.25 * expert)
+            for s in range(0, inter, hidden):
+                w = min(hidden, inter - s)
+                c[:, :w] += xf[:, s:s + w] * (1.0 + 0.25 * expert)
 
     log = _install_fused_moe_ops(monkeypatch, gemm_fn=fake_gemm)
     ep = len(rates) == 2 and bsz == 6
@@ -1520,20 +1522,21 @@ def test_split_pre_silu_swiglu_exact_and_shapes(runtime, kernels, rdna, monkeypa
         rw[0, 0] = 1.0
         rw[3, 1] = 0.0
 
-    # Snapshot _GEMM_SCRATCH size before large prefill (> MAX_DECODE_ROWS) to verify no persistent pool bloat.
+    # Snapshot _GEMM_SCRATCH size before large prefill (> MAX_DECODE_ROWS) to verify bounded scratch reuse.
     pool_before = {k: v.numel() for k, v in ops._GEMM_SCRATCH.items()}
     got = method.apply(layer, x, rw, ids)
     assert got.dtype == dtype and got.shape == (bsz, hidden)
     assert not kernels.coop and not rdna.runs and not kernels.runs and not kernels.fused and not kernels.gather
     assert len(log.swiglu) == 1 and log.swiglu[0][1:] == (limit, method.inter, "float16")
     assert log.swiglu[0][0][1] == inter
-    assert len(log.gemm) > 0
+    assert len(log.gemm) > 0 and all(shape[0] <= ops.MAX_DECODE_ROWS for shape, _, _ in log.gemm)
     if dtype == torch.bfloat16:
         assert len(log.reduce) == 1 and log.reduce[0] == ((bsz, 2), False, True, hidden)
     else:
         assert not log.reduce
     if bsz > ops.MAX_DECODE_ROWS:
-        assert {k: v.numel() for k, v in ops._GEMM_SCRATCH.items()} == pool_before
+        max_pool = ops.MAX_DECODE_ROWS * max(method.hi, method.inter)
+        assert all(v.numel() <= max(pool_before.get(k, 0), max_pool) for k, v in ops._GEMM_SCRATCH.items())
 
     # Witness check on row 0 (single active slot -> local expert 0 with weight 1.0, scale 1.0).
     if limit == 1.0 and dtype == torch.bfloat16:
@@ -1543,20 +1546,26 @@ def test_split_pre_silu_swiglu_exact_and_shapes(runtime, kernels, rdna, monkeypa
     x16_ref = x.float().clamp(-65504.0, 65504.0).half() if dtype == torch.bfloat16 else x
     g2l = method._expert_map
     ref = torch.zeros((bsz, hidden), dtype=torch.float32)
-    w_lim = min(inter, hidden)
     for r in range(bsz):
         xr = x16_ref[r].float()
+        xr_flip = xr.flip(-1)
         for k_slot in range(2):
             gid = int(ids[r, k_slot].item())
             e = g2l[gid] if 0 <= gid < len(g2l) else -1
             wt = float(rw[r, k_slot].half().item())
             if e < 0 or wt == 0.0:
                 continue
-            g = xr[:w_lim] * (1.0 + 0.125 * e)
-            u = xr.flip(-1)[:w_lim] * (1.0 - 0.125 * e)
+            g = torch.empty(inter, dtype=torch.float32)
+            u = torch.empty(inter, dtype=torch.float32)
+            for s in range(0, inter, hidden):
+                w = min(hidden, inter - s)
+                g[s:s + w] = xr[:w] * (1.0 + 0.125 * e)
+                u[s:s + w] = xr_flip[:w] * (1.0 - 0.125 * e)
             act = (nn.functional.silu(g.clamp(max=limit)) * u.clamp(-limit, limit)).half().float()
             out_e = torch.zeros(hidden, dtype=torch.float32)
-            out_e[:w_lim] = act * (1.0 + 0.25 * e)
+            for s in range(0, inter, hidden):
+                w = min(hidden, inter - s)
+                out_e[:w] += act[s:s + w] * (1.0 + 0.25 * e)
             ref[r] += wt * out_e
     want = ref.to(dtype)
     assert torch.equal(got.view(torch.int16), want.view(torch.int16))
@@ -1669,3 +1678,152 @@ def test_split_pre_silu_guardrails_and_unclamped_decode(runtime, kernels, rdna, 
         ctx.delattr(ext, "pqx_moe_weighted_reduce_bf16")
         with pytest.raises(ValueError, match="pqx_moe_weighted_reduce_bf16"):
             unclamped_m.process_weights_after_loading(unclamped)
+
+
+def test_split_pre_silu_chunks_tokens_and_gemm_rows(runtime, kernels, rdna, monkeypatch):
+    from vllm_pqx import ops
+
+    role_of = {}
+
+    def fake_gemm(x, trellis, c, suh, svh):
+        role, expert = role_of[trellis.data_ptr()]
+        xf = x.float()
+        if role == "w1":
+            c.copy_(xf * (1.0 + 0.125 * expert))
+        elif role == "w3":
+            c.copy_(xf.flip(-1) * (1.0 - 0.125 * expert))
+        else:
+            c.copy_(xf * (1.0 + 0.25 * expert))
+
+    log = _install_fused_moe_ops(monkeypatch, gemm_fn=fake_gemm)
+    layer = runtime.experts()
+    layer.swiglu_limit = 10.0
+    method = make_method(layer, UNIFORM)
+    load(layer, method, UNIFORM)
+    assert method._split_swiglu_ok
+    for (role, plane, e), view in method._plane_views.items():
+        if plane == "trellis":
+            role_of[view.data_ptr()] = (role, e)
+
+    def ref_out(x_in, ids_in, rw_in):
+        x16 = x_in.float().clamp(-65504.0, 65504.0).half() if x_in.dtype == torch.bfloat16 else x_in
+        ref = torch.zeros((x_in.shape[0], 128), dtype=torch.float32)
+        for r in range(x_in.shape[0]):
+            xr = x16[r].float()
+            for k_slot in range(2):
+                e = int(ids_in[r, k_slot].item())
+                wt = float(rw_in[r, k_slot].half().item())
+                if not 0 <= e < 2 or wt == 0.0:
+                    continue
+                g = xr * (1.0 + 0.125 * e)
+                u = xr.flip(-1) * (1.0 - 0.125 * e)
+                act = (nn.functional.silu(g.clamp(max=10.0)) * u.clamp(-10.0, 10.0)).half().float()
+                ref[r] += wt * act * (1.0 + 0.25 * e)
+        return ref.to(x_in.dtype)
+
+    # 1. Large prefill (> FUSED_ROWS = 256) with duplicate routing splits tokens into [256, 44] and bounds GEMM rows.
+    bsz = 300
+    for dtype in (torch.bfloat16, torch.half):
+        x = torch.zeros((bsz, 128), dtype=dtype)
+        for r in range(bsz):
+            x[r, 0] = float((r % 11) - 5) * 2.0
+            x[r, 127] = float(((r + 3) % 9) - 4) * 1.5
+        ids = torch.tensor([[0, 0]] * bsz, dtype=torch.int64)
+        ids[10] = torch.tensor([0, 1])
+        ids[270] = torch.tensor([1, 1])
+        rw = torch.full((bsz, 2), 0.5)
+        log.gemm.clear()
+        log.swiglu.clear()
+        log.reduce.clear()
+        pool_before = {k: v.numel() for k, v in ops._GEMM_SCRATCH.items()}
+        got = method.apply(layer, x, rw, ids)
+        want = ref_out(x, ids, rw)
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+        assert [shape[0] for shape, _, _, _ in log.swiglu] == [512, 88]
+        assert all(xs[0] <= ops.MAX_DECODE_ROWS for xs, _, _ in log.gemm)
+        max_pool = ops.MAX_DECODE_ROWS * max(method.hi, method.inter)
+        assert all(v.numel() <= max(pool_before.get(k, 0), max_pool) for k, v in ops._GEMM_SCRATCH.items())
+        if dtype == torch.bfloat16:
+            assert [shape for shape, _, _, _ in log.reduce] == [(256, 2), (44, 2)]
+        else:
+            assert not log.reduce
+
+        # Second chunk all-inactive: chunk 1 is zeroed without launching GEMM, SwiGLU, or reduce for it.
+        ids_tail_off = ids.clone()
+        ids_tail_off[256:] = -1
+        log.gemm.clear()
+        log.swiglu.clear()
+        log.reduce.clear()
+        got_tail = method.apply(layer, x, rw, ids_tail_off)
+        want_tail = ref_out(x, ids_tail_off, rw)
+        assert torch.equal(got_tail.view(torch.int16), want_tail.view(torch.int16))
+        assert not got_tail[256:].any() and len(log.swiglu) == 1
+
+    # 2. Signed 32-bit M * max(K, N) guard chunks exl3_gemm launches below _INT32_MAX // max(K, N).
+    x_small = torch.zeros((6, 128), dtype=torch.bfloat16)
+    x_small[:, 0] = torch.tensor([12.0, -4.0, 8.0, 2.0, 15.0, -9.0], dtype=torch.bfloat16)
+    x_small[:, 127] = torch.tensor([6.0, 11.0, -3.0, 5.0, -14.0, 7.0], dtype=torch.bfloat16)
+    ids_small = torch.zeros((6, 2), dtype=torch.int64)
+    rw_small = torch.full((6, 2), 0.5)
+    log.gemm.clear()
+    log.swiglu.clear()
+    with monkeypatch.context() as ctx:
+        ctx.setattr(ops, "_INT32_MAX", 256)
+        got_tight = method.apply(layer, x_small, rw_small, ids_small)
+    want_tight = ref_out(x_small, ids_small, rw_small)
+    assert torch.equal(got_tight.view(torch.int16), want_tight.view(torch.int16))
+    assert len(log.gemm) == 18
+    assert all(xs[0] <= 2 and xs[0] * max(xs[1], cs[1]) <= 256 for xs, cs, _ in log.gemm)
+
+
+def test_split_pre_silu_int8_gemv_guard_and_nan(runtime, kernels, rdna, monkeypatch):
+    def fake_gemm(x, trellis, c, suh, svh):
+        c.copy_(x.float())
+
+    log = _install_fused_moe_ops(monkeypatch, gemm_fn=fake_gemm)
+    kernels.act_limit = 10.0
+    layer = runtime.experts()
+    layer.swiglu_limit = 10.0
+    method = make_method(layer, UNIFORM)
+    load(layer, method, UNIFORM)
+    x = torch.ones((4, 128), dtype=torch.bfloat16)
+    ids, rw = torch.tensor([[0, 1]] * 4, dtype=torch.int64), torch.full((4, 2), 0.5)
+
+    # 1. Both PQX_INT8_GEMV and EXL3_INT8_GEMV (with C atoi semantics) exclude the split route at load and runtime.
+    for env_var, val in (("PQX_INT8_GEMV", "2"), ("EXL3_INT8_GEMV", "1"), ("EXL3_INT8_GEMV", "  +2abc")):
+        with monkeypatch.context() as ctx:
+            ctx.setenv(env_var, val)
+            ctx.setenv("VLLM_PQX_MOE_FUSED", "force")
+            with pytest.raises(ValueError, match="PQX_INT8_GEMV=0 and EXL3_INT8_GEMV=0"):
+                method.process_weights_after_loading(layer)
+            assert not layer._pqx_ready
+            ctx.setenv("VLLM_PQX_MOE_FUSED", "auto")
+            method.process_weights_after_loading(layer)
+            assert not method._split_swiglu_ok
+            before = len(rdna.runs)
+            method.apply(layer, x, rw, ids)
+            assert len(rdna.runs) == before + 1 and not log.gemm and not log.swiglu
+
+    # Clean reload with INT8 GEMV disabled restores _split_swiglu_ok; runtime env toggle still fails closed.
+    monkeypatch.setenv("PQX_INT8_GEMV", "0")
+    monkeypatch.setenv("EXL3_INT8_GEMV", "0")
+    monkeypatch.setenv("VLLM_PQX_MOE_FUSED", "auto")
+    method.process_weights_after_loading(layer)
+    assert method._split_swiglu_ok
+
+    for env_var, val in (("PQX_INT8_GEMV", "1"), ("EXL3_INT8_GEMV", "2")):
+        with monkeypatch.context() as ctx:
+            ctx.setenv(env_var, val)
+            before = len(rdna.runs)
+            method.apply(layer, x, rw, ids)
+            assert len(rdna.runs) == before + 1 and not log.gemm and not log.swiglu
+            ctx.setenv("VLLM_PQX_MOE_FUSED", "force")
+            with pytest.raises(ValueError, match="PQX_INT8_GEMV=0 and EXL3_INT8_GEMV=0"):
+                method.apply(layer, x, rw, ids)
+
+    # 2. With INT8 GEMV disabled, NaN input propagates cleanly through the split pre-SiLU route without corrupting peers.
+    x_nan = x.clone()
+    x_nan[0, 0] = math.nan
+    got = method.apply(layer, x_nan, rw, ids)
+    assert log.gemm and log.swiglu and log.reduce
+    assert torch.isnan(got[0, 0]) and torch.isfinite(got[1:]).all()

@@ -2,6 +2,7 @@
 
 import math
 import os
+import re
 import struct
 
 import torch
@@ -131,6 +132,17 @@ def _native_2d_ok(t):
     rows, cols = t.shape
     return (not t.is_neg() and not t.is_conj() and (not t.numel() or t.data_ptr() % t.element_size() == 0)
             and (cols <= 1 or t.stride(1) == 1) and (rows <= 1 or t.stride(0) >= cols))
+
+
+def _atoi_nonzero(raw):
+    match = re.match(r"\s*([+-]?\d+)", raw)
+    return bool(match and int(match.group(1)) != 0)
+
+
+def _int8_gemv_enabled():
+    """True when EXL3_INT8_GEMV or PQX_INT8_GEMV enables the int8-activation exl3_gemm path."""
+    return (_atoi_nonzero(os.environ.get("EXL3_INT8_GEMV", "0"))
+            or _atoi_nonzero(os.environ.get("PQX_INT8_GEMV", "0")))
 
 
 class PqxMoEMethod(FusedMoEMethodBase):
@@ -388,13 +400,13 @@ class PqxMoEMethod(FusedMoEMethodBase):
         reduce_fn = kernels.get("pqx_moe_weighted_reduce_bf16")
         gemm = getattr(ext, "exl3_gemm", None) if ext is not None else None
         gemm_fn = gemm if callable(gemm) else None
-        strict_ok = (self.inter <= ops._MOE_MAX_COLS
+        strict_ok = (max(self.hi, self.inter) <= ops._MOE_MAX_COLS
                      and all(t.shape[2] in ops._STRICT_WORDS
                              for (_, plane, _), t in self._plane_views.items() if plane == "trellis"))
         self._moe_prep_fn, self._moe_swiglu_fn = prep_fn, swiglu_fn
         self._moe_reduce_fn, self._gemm_fn = reduce_fn, gemm_fn
         self._split_swiglu_ok = (self.swiglu_limit is not None and swiglu_fn is not None
-                                 and gemm_fn is not None and strict_ok)
+                                 and gemm_fn is not None and strict_ok and not _int8_gemv_enabled())
         self._check_fused_force(mode)
         self._decode_cap = self.decode_max_b if self.is_mixed else self.bsz_max
         if prep_fn is not None and self.hidden_size == self.hi:
@@ -414,9 +426,12 @@ class PqxMoEMethod(FusedMoEMethodBase):
         if self.swiglu_limit is not None:
             if self._moe_swiglu_fn is None:
                 raise ValueError(f"{self.prefix} VLLM_PQX_MOE_FUSED=force but pqx_ext lacks pqx_moe_swiglu_clamp")
+            if _int8_gemv_enabled():
+                raise ValueError(f"{self.prefix} VLLM_PQX_MOE_FUSED=force with swiglu_limit requires "
+                                 f"PQX_INT8_GEMV=0 and EXL3_INT8_GEMV=0")
             if not self._split_swiglu_ok:
-                raise ValueError(f"{self.prefix} VLLM_PQX_MOE_FUSED=force with swiglu_limit requires exl3_gemm "
-                                 f"and strict rates")
+                raise ValueError(f"{self.prefix} VLLM_PQX_MOE_FUSED=force with swiglu_limit requires exl3_gemm, "
+                                 f"strict rates and PQX_INT8_GEMV=0 / EXL3_INT8_GEMV=0")
 
     def _mixed_plan(self, layer, device, rates):
         self.mixed_moe_mode = env_with_fallback("PQX_MOE_MODE", "EXL3_MOE_OPTIONB_MODE", "auto")
@@ -537,7 +552,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
         capturing = _is_capturing(x)
         split_pre_silu = False
         if self.swiglu_limit is not None and mode != "off":
-            if self._split_swiglu_ok and not capturing:
+            if self._split_swiglu_ok and not capturing and not _int8_gemv_enabled():
                 split_pre_silu = True
             elif mode == "force":
                 raise RuntimeError(
@@ -578,19 +593,34 @@ class PqxMoEMethod(FusedMoEMethodBase):
             sel = self._g2l[sel.clamp(0, self.global_num_experts - 1)]
         return x16, torch.where(valid, sel, self._neg1).contiguous(), _half(topk_weights)
 
-    def _gemm_fp32(self, x_e, role, expert, out_e, had_pool=None):
+    def _gemm_fp32(self, x_e, role, expert, out_e):
         t = self._plane_views[role, "trellis", expert]
         suh = self._plane_views[role, "suh", expert]
         svh = self._plane_views[role, "svh", expert]
-        a_had = ops.gemm_scratch(x_e) if had_pool is None else had_pool[:x_e.shape[0]]
-        self._gemm_fn(x_e, t, out_e, suh, a_had, svh, -1, False, True, 0)
+        # Bound every exl3_gemm launch to MAX_DECODE_ROWS (reusing the stream scratch without growing it)
+        # and to signed 32-bit M * K / M * N indexing in exl3_gemm_kernel.cuh.
+        step = max(1, min(ops.MAX_DECODE_ROWS, ops._INT32_MAX // max(x_e.shape[1], out_e.shape[1])))
+        for start in range(0, x_e.shape[0], step):
+            rows = slice(start, start + step)
+            x_sub = x_e[rows]
+            self._gemm_fn(x_sub, t, out_e[rows], suh, ops.gemm_scratch(x_sub), svh, -1, False, True, 0)
 
     def _split_pre_silu(self, x16, sel, rw, out_dtype):
         """Exact pre-SiLU clamped MoE route outside capture: per-expert w1/w3 exl3_gemm -> pqx_moe_swiglu_clamp
         -> per-expert w2 exl3_gemm -> weighted reduction (pqx_moe_weighted_reduce_bf16 for BF16)."""
-        bsz, experts = x16.shape[0], self.local_num_experts
+        bsz = x16.shape[0]
         if x16.shape[1] < self.hi:
             x16 = nn.functional.pad(x16, (0, self.hi - x16.shape[1]))
+        if bsz <= FUSED_ROWS:
+            return self._split_pre_silu_chunk(x16, sel, rw, out_dtype)
+        out = x16.new_empty((bsz, self.hidden_size), dtype=out_dtype)
+        for start in range(0, bsz, FUSED_ROWS):
+            chunk = slice(start, start + FUSED_ROWS)
+            self._split_pre_silu_chunk(x16[chunk], sel[chunk], rw[chunk], out_dtype, out=out[chunk])
+        return out
+
+    def _split_pre_silu_chunk(self, x16, sel, rw, out_dtype, *, out=None):
+        bsz, experts = x16.shape[0], self.local_num_experts
         ids, weights = sel.reshape(-1), rw.reshape(-1)
         valid = (ids >= 0) & (ids < experts) & (weights != 0)
         flat = torch.where(valid, ids, experts)
@@ -598,6 +628,9 @@ class PqxMoEMethod(FusedMoEMethodBase):
         counts = count[:experts].cpu().tolist()
         total = sum(counts)
         if not total:
+            if out is not None:
+                out.zero_()
+                return out
             return x16.new_zeros((bsz, self.hidden_size), dtype=out_dtype)
         order = flat.argsort(stable=True)
         active_order = order[:total]
@@ -606,9 +639,6 @@ class PqxMoEMethod(FusedMoEMethodBase):
         slot_map.scatter_(0, active_order, torch.arange(total, dtype=torch.int64, device=x16.device))
         slot_map = slot_map.view(bsz, self.topk)
 
-        max_m = max(counts)
-        hi_had = ops.plain(x16.new_empty((max_m, self.hi)), 16) if max_m > ops.MAX_DECODE_ROWS else None
-        inter_had = ops.plain(x16.new_empty((max_m, self.inter)), 16) if max_m > ops.MAX_DECODE_ROWS else None
         x_sorted = ops.plain(x16.index_select(0, tokens), 16)
         gate_buf = ops.plain(x16.new_empty((total, self.inter), dtype=torch.float32), 16)
         up_buf = ops.plain(x16.new_empty((total, self.inter), dtype=torch.float32), 16)
@@ -618,8 +648,8 @@ class PqxMoEMethod(FusedMoEMethodBase):
                 continue
             rows = slice(offset, offset + m_e)
             x_e = x_sorted[rows]
-            self._gemm_fp32(x_e, "w1", e, gate_buf[rows], hi_had)
-            self._gemm_fp32(x_e, "w3", e, up_buf[rows], hi_had)
+            self._gemm_fp32(x_e, "w1", e, gate_buf[rows])
+            self._gemm_fp32(x_e, "w3", e, up_buf[rows])
             offset += m_e
 
         g_in = gate_buf[:, :self.inter_logical] if self.inter_logical < self.inter else gate_buf
@@ -634,21 +664,25 @@ class PqxMoEMethod(FusedMoEMethodBase):
             if not m_e:
                 continue
             rows = slice(offset, offset + m_e)
-            self._gemm_fp32(mid[rows], "w2", e, expert_out[rows], inter_had)
+            self._gemm_fp32(mid[rows], "w2", e, expert_out[rows])
             offset += m_e
 
         sel_active = torch.where(valid, ids, self._neg1).view(bsz, self.topk)
         if out_dtype == torch.bfloat16:
             return ops.moe_weighted_reduce_bf16(
                 self._moe_reduce_fn, expert_out, sel_active, rw,
-                slot_map=slot_map, pre_weighted=False, hidden_size=self.hidden_size)
+                slot_map=slot_map, pre_weighted=False, hidden_size=self.hidden_size, out=out)
         acc = expert_out.new_zeros((bsz, self.hidden_size), dtype=torch.float32)
         for k in range(self.topk):
             active = sel_active[:, k] >= 0
             row = slot_map[:, k].clamp(0, total - 1)
             y = expert_out[row, :self.hidden_size]
             acc = torch.where(active[:, None], acc + rw[:, k, None].float() * y, acc)
-        return acc.to(out_dtype)
+        res = acc.to(out_dtype)
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
 
     def _experts(self, x16, sel, rw, bsz, *, out_dtype=None, reduce_fn=None):
         if self.is_mixed and bsz <= self.decode_max_b:
