@@ -1827,3 +1827,279 @@ def test_split_pre_silu_int8_gemv_guard_and_nan(runtime, kernels, rdna, monkeypa
     got = method.apply(layer, x_nan, rw, ids)
     assert log.gemm and log.swiglu and log.reduce
     assert torch.isnan(got[0, 0]) and torch.isfinite(got[1:]).all()
+
+
+def _make_routed_experts_v030(runtime, num_experts=2, *, topk=2, expert_map=None,
+                              layer_name=PREFIX, names=DEFAULT, extra_non_pqx=None):
+    """Simulate vLLM 0.30.0.dev0 RoutedExperts.load_weights, where dim() == 3 misclassifies 3D trellis as fused."""
+    class RoutedExpertsV030(runtime.experts):
+        def __init__(self):
+            super().__init__(num_experts=num_experts, topk=topk, expert_map=expert_map)
+            self.layer_name = layer_name
+            self.ckpt_gate_proj_name, self.ckpt_up_proj_name, self.ckpt_down_proj_name = names
+            self.shared_expert_online_loader = None
+            self.delegated = []
+
+        def get_expert_mapping(self, include_fused=False):
+            w13, w2 = "experts.w13_", "experts.w2_"
+            gate, up, down = self.ckpt_gate_proj_name, self.ckpt_up_proj_name, self.ckpt_down_proj_name
+            mapping = []
+            if include_fused:
+                if not self.moe_config.is_act_and_mul:
+                    gate_up, w13_shards = gate, ("w1",)
+                elif (gate, up) == ("gate_proj", "up_proj"):
+                    gate_up, w13_shards = "gate_up_proj", ("w1", "w3")
+                elif (gate, up) == ("w1", "w3"):
+                    gate_up, w13_shards = "w13", ("w1", "w3")
+                else:
+                    gate_up, w13_shards = None, ()
+                if gate_up is not None:
+                    mapping.extend((f"{w13}weight", f"experts.{gate_up}", chunk, sid)
+                                   for chunk, sid in enumerate(w13_shards))
+                    mapping.append((f"{w2}weight", f"experts.{down}", 0, "w2"))
+                    if self.moe_config.is_act_and_mul:
+                        mapping.extend((w13, f"experts.{e}.{gate_up}.", e, sid)
+                                       for e in range(self.moe_config.num_experts) for sid in ("w1", "w3"))
+            roles = [("w1", gate), ("w2", down)]
+            if self.moe_config.is_act_and_mul:
+                roles.insert(1, ("w3", up))
+            for e in range(self.moe_config.num_experts):
+                for sid, proj in roles:
+                    mapping.append((w2 if sid == "w2" else w13, f"experts.{e}.{proj}.", e, sid))
+            return mapping
+
+        def load_weights(self, weights):
+            expert_mapping = self.get_expert_mapping(include_fused=True)
+            for expert_name, loaded_weight in weights:
+                self.delegated.append(expert_name)
+                if extra_non_pqx and expert_name in extra_non_pqx:
+                    extra_non_pqx[expert_name](loaded_weight)
+                    yield expert_name
+                    continue
+                qual_name = f"{self.layer_name}.{expert_name.replace('.base_layer.', '.')}"
+                is_fused = loaded_weight.dim() == 3
+                matched = False
+                for param_name, weight_name, expert_id, shard_id in expert_mapping:
+                    if weight_name not in qual_name:
+                        if matched and is_fused:
+                            break
+                        continue
+                    matched = True
+                    mapped = qual_name.replace(weight_name, param_name)
+                    if not mapped.endswith(".bias"):
+                        mapped = mapped.replace(".w13_weight.", ".w13_").replace(".w2_weight.", ".w2_")
+                    attr = mapped.removeprefix(f"{self.layer_name}.")
+                    if self.shared_expert_online_loader is not None:
+                        attr = self.shared_expert_online_loader.redirect_param_name(attr, shard_id, expert_id)
+                    param = getattr(self, attr, None)
+                    if param is None:
+                        if attr.endswith(("w13_bias", "w2_bias")):
+                            continue
+                        raise AttributeError(
+                            f"Layer {self.layer_name} has no parameter {attr!r} for checkpoint weight {qual_name!r}"
+                        )
+                    if is_fused:
+                        if shard_id in {"w1", "w3"} and self.moe_config.is_act_and_mul:
+                            experts_shard = loaded_weight.chunk(2, dim=1)[expert_id]
+                        else:
+                            experts_shard = loaded_weight
+                        start = 0
+                    else:
+                        experts_shard = loaded_weight.unsqueeze(0)
+                        start = expert_id
+                    for eid, loaded_expert in enumerate(experts_shard.unbind(), start=start):
+                        if param.weight_loader(param=param, loaded_weight=loaded_expert, weight_name=mapped,
+                                               shard_id=shard_id, expert_id=eid, return_success=True):
+                            yield attr
+
+    return RoutedExpertsV030()
+
+
+def _expert_stream_items(rates, names, width, *, gated=True, legacy=False, extended=False, lora=False):
+    items = []
+    marker = torch.tensor(-2082680531, dtype=torch.int32)
+    mid = ".base_layer." if lora else "."
+    trellis_suffix = "ext.trellis" if extended else "trellis"
+    for e, (gu, down) in enumerate(rates):
+        for sid, proj, k in zip(("w1", "w3", "w2"), names, (gu, gu, down)):
+            if sid == "w3" and not gated:
+                continue
+            d, n = (width, 128) if sid == "w2" else (128, width)
+            words = int(16 * k)
+            trellis = torch.arange(d * n // 256 * words, dtype=torch.int32).short().view(d // 16, n // 16, words)
+            items.append((f"{e}.{proj}{mid}{trellis_suffix}", trellis))
+            for suffix, length in (("su", d), ("sv", n)):
+                if legacy:
+                    scale = torch.full((length // 16,), -32767, dtype=torch.short)
+                else:
+                    suffix += "h"
+                    scale = torch.arange(length + 1, dtype=torch.half)[1:]
+                items.append((f"{e}.{proj}{mid}{suffix}", scale))
+            items.append((f"{e}.{proj}{mid}mul1", marker))
+    return items
+
+
+@pytest.mark.parametrize("case", ["lfm_uniform", "mixed_ext_mapped", "mixed_ext_direct", "tp_lora", "gateless_legacy"])
+def test_routed_experts_v030_3d_trellis_load_weights(runtime, kernels, tmp_path, case):
+    lfm_prefix = "model.layers.10.feed_forward.experts"
+    if case == "lfm_uniform":
+        prefix, names, rates, gated, legacy, extended, use_mapper, tp, lora = (
+            lfm_prefix, LFM, UNIFORM, True, False, False, False, (1, 0), False)
+    elif case == "mixed_ext_mapped":
+        prefix, names, rates, gated, legacy, extended, use_mapper, tp, lora = (
+            PREFIX, DEFAULT, MIXED, True, False, True, True, (1, 0), False)
+    elif case == "mixed_ext_direct":
+        prefix, names, rates, gated, legacy, extended, use_mapper, tp, lora = (
+            PREFIX, DEFAULT, MIXED, True, False, True, False, (1, 0), False)
+    elif case == "tp_lora":
+        prefix, names, rates, gated, legacy, extended, use_mapper, tp, lora = (
+            PREFIX, ("proj.gate", "proj.up", "proj.down"), UNIFORM, True, False, False, False, (2, 1), True)
+    else:
+        prefix, names, rates, gated, legacy, extended, use_mapper, tp, lora = (
+            PREFIX, ("up_proj", None, "down_proj"), UNIFORM, False, True, False, False, (1, 0), False)
+
+    layer = _make_routed_experts_v030(runtime, len(rates), layer_name=prefix, names=names)
+    layer.moe_config.tp_size, layer.moe_config.tp_rank = tp
+    if not gated:
+        layer.moe_config.activation = SimpleNamespace(value="relu2_no_mul")
+        layer.moe_config.is_act_and_mul = False
+
+    cfg = None
+    if case in ("lfm_uniform", "mixed_ext_mapped", "mixed_ext_direct"):
+        data = expert_data(rates, names=names, prefix=prefix)
+        if extended:
+            data = {k.replace(".trellis", ".ext.trellis"): v for k, v in data.items()}
+        changes = {"must_understand": ["per_expert_mixed_k"]} if rates is MIXED else None
+        cfg = configured(runtime, write(tmp_path, data, extended=extended, changes=changes))
+        method = cfg.get_quant_method(layer, prefix)
+    else:
+        method = make_method(layer, rates, names=names, legacy=legacy)
+    create(layer, method)
+
+    width = layer.moe_config.tp_size * layer.moe_config.intermediate_size_per_partition
+    items = _expert_stream_items(rates, names, width, gated=gated, legacy=legacy, extended=extended, lora=lora)
+    if use_mapper:
+        mapper = cfg.get_checkpoint_weight_mapper()
+        full_stream = ((f"{prefix}.{k}", v) for k, v in items)
+        stream = ((k.removeprefix(f"{prefix}."), v) for k, v in mapper.apply(full_stream))
+    else:
+        stream = (item for item in items)
+
+    loaded = list(layer.load_weights(stream))
+    assert not layer.delegated
+    assert len(loaded) == len(items)
+    expected_params = {("w2_" if sid == "w2" else "w13_") + kind
+                       for sid in (("w1", "w3", "w2") if gated else ("w1", "w2"))
+                       for kind in ("trellis", "su" if legacy else "suh", "sv" if legacy else "svh", "mul1")}
+    assert set(loaded) == expected_params
+    assert all(not key.startswith("_pqx") for key in layer.state_dict())
+
+    method.process_weights_after_loading(layer)
+    assert layer._pqx_ready
+    if cfg is not None:
+        cfg.verify_complete_consumption(layer, require_writes=True)
+    if case == "tp_lora":
+        for role in ("w1", "w3", "w2"):
+            trellis = getattr(layer, f"_pqx_moe_{role}_trellis_0")
+            assert trellis.is_contiguous() and trellis.shape == (8, 8, 48)
+            assert trellis[0, 0, 0] == (3072 if role == "w2" else 384)
+    if case == "lfm_uniform":
+        # Prove the unwrapped vLLM 0.30.0.dev0 RoutedExperts.load_weights fails on the exact 3D trellis tensor.
+        probe = _make_routed_experts_v030(runtime, len(rates), layer_name=prefix, names=names)
+        probe_method = make_method(probe, rates, names=names)
+        create(probe, probe_method)
+        with pytest.raises(ValueError, match="invalid shape"):
+            list(probe._pqx_orig_load_weights([items[0]]))
+        assert not probe_method.loaded
+
+
+def test_routed_experts_v030_ep_non_pqx_and_fail_closed(runtime, kernels, tmp_path):
+    # 1. EP: local experts load and yield, foreign experts return False and yield nothing; mid-load map change fails.
+    ep_rates = UNIFORM * 2
+    ep_layer = _make_routed_experts_v030(runtime, 4, expert_map=[1, -1, 0, -1], names=LFM)
+    ep_method = make_method(ep_layer, ep_rates, names=LFM)
+    create(ep_layer, ep_method)
+    ep_items = _expert_stream_items(ep_rates, LFM, 128)
+    ep_loaded = list(ep_layer.load_weights(item for item in ep_items))
+    assert not ep_layer.delegated
+    assert len(ep_loaded) == 2 * 3 * 4
+    ep_method.process_weights_after_loading(ep_layer)
+    assert ep_layer._pqx_ready and ep_layer._pqx_moe_g2l.tolist() == [1, -1, 0, -1]
+
+    ep_mut = _make_routed_experts_v030(runtime, 4, expert_map=[1, -1, 0, -1], names=LFM)
+    create(ep_mut, make_method(ep_mut, ep_rates, names=LFM))
+    ep_mut.expert_map = [0, -1, 1, -1]
+    with pytest.raises(ValueError, match="expert map changed"):
+        list(ep_mut.load_weights([ep_items[0]]))
+
+    # 2. Non-PQX delegation (missing bias skip, custom non-PQX handler, unknown non-PQX AttributeError) + redirect.
+    seen_aux = []
+    layer = _make_routed_experts_v030(
+        runtime, 2, names=LFM, extra_non_pqx={"aux_scale": lambda t: seen_aux.append(t)}
+    )
+    method = make_method(layer, UNIFORM, names=LFM)
+    create(layer, method)
+    aux_t = torch.ones(4)
+    assert list(layer.load_weights([("0.w1.bias", torch.zeros(128)), ("aux_scale", aux_t)])) == ["aux_scale"]
+    assert layer.delegated == ["0.w1.bias", "aux_scale"] and seen_aux == [aux_t]
+    for bad_non_pqx in (("0.w1.weight", torch.zeros(128, 128)), ("0.w1.unknown", torch.zeros(128))):
+        with pytest.raises(AttributeError):
+            list(layer.load_weights([bad_non_pqx]))
+
+    redir_calls = []
+    redir_param = nn.Parameter(torch.empty(0, dtype=torch.int16), requires_grad=False)
+    redir_param.weight_loader = lambda **kw: (redir_calls.append(kw), True)[1]
+    layer.register_parameter("redir_w13_trellis", redir_param)
+    layer.shared_expert_online_loader = SimpleNamespace(
+        redirect_param_name=lambda name, sid, eid: f"redir_{name}" if eid == 0 and sid == "w1" else "missing_param"
+    )
+    t3d = torch.zeros((8, 8, 48), dtype=torch.int16)
+    assert list(layer.load_weights([("0.w1.trellis", t3d)])) == ["redir_w13_trellis"]
+    assert len(redir_calls) == 1 and redir_calls[0]["shard_id"] == "w1" and redir_calls[0]["expert_id"] == 0
+    with pytest.raises(AttributeError, match="missing_param"):
+        list(layer.load_weights([("1.w1.trellis", t3d)]))
+    layer.shared_expert_online_loader = None
+
+    # 3. Fail-closed PQX matrix: malformed/fused/wrong-suffix/wrong-rank/duplicate/missing never reach orig_load_weights.
+    fc = _make_routed_experts_v030(runtime, 2, names=LFM)
+    fc_method = make_method(fc, UNIFORM, names=LFM)
+    create(fc, fc_method)
+    for bad_name, bad_tensor in (
+        ("w13.trellis", t3d), ("gate_up_proj.trellis", t3d), ("w2.trellis", t3d),
+        ("0.w13.trellis", t3d), ("0.gate_up_proj.trellis", t3d), ("0.w1.foo.trellis", t3d),
+        ("trellis", t3d), ("00.w1.trellis", t3d), ("-1.w1.trellis", t3d),
+        ("0.w4.trellis", t3d), ("0.w1.ext.suh", torch.ones(128, dtype=torch.half)),
+        ("99.w1.trellis", t3d), ("0.w1.ext.trellis", t3d),
+        ("0.w1.su", torch.ones(8, dtype=torch.int16)),
+        ("0.w1.trellis", torch.zeros((8, 384), dtype=torch.int16)),
+        ("0.w1.trellis", torch.zeros((1, 8, 8, 48), dtype=torch.int16)),
+    ):
+        with pytest.raises(ValueError):
+            list(fc.load_weights([(bad_name, bad_tensor)]))
+    assert not fc.delegated and not fc_method.loaded
+
+    # Duplicate shard (including .trellis followed by .ext.trellis on an extended leaf) and missing shard.
+    ext_fc = _make_routed_experts_v030(runtime, 2, names=DEFAULT)
+    ext_method = make_method(ext_fc, UNIFORM, names=DEFAULT)
+    for leaf in ext_method.leaves.values():
+        leaf.trellis_suffix = "ext.trellis"
+    create(ext_fc, ext_method)
+    assert list(ext_fc.load_weights([("0.gate_proj.trellis", t3d)])) == ["w13_trellis"]
+    with pytest.raises(ValueError, match="duplicate"):
+        list(ext_fc.load_weights([("0.gate_proj.ext.trellis", t3d)]))
+    with pytest.raises(ValueError, match="missing"):
+        ext_method.process_weights_after_loading(ext_fc)
+
+    # 4. Backward compatibility (older layer without load_weights) and create_weights idempotency (no double-wrap).
+    legacy_layer = runtime.experts()
+    create(legacy_layer, make_method(legacy_layer, UNIFORM))
+    assert not hasattr(legacy_layer, "load_weights") and not hasattr(legacy_layer, "_pqx_orig_load_weights")
+
+    idem = _make_routed_experts_v030(runtime, 2, names=LFM)
+    idem_method = make_method(idem, UNIFORM, names=LFM)
+    create(idem, idem_method)
+    orig_ref = idem._pqx_orig_load_weights
+    create(idem, idem_method)
+    assert idem._pqx_orig_load_weights is orig_ref
+    assert len(list(idem.load_weights(_expert_stream_items(UNIFORM, LFM, 128)))) == 2 * 3 * 4
+    assert not idem.delegated
