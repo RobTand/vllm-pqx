@@ -13,7 +13,7 @@
 **PQX** (`pqx`) is a standalone **Layer 1** checkpoint wire format built strictly on top of standard Hugging Face `safetensors` (verified against `safetensors 0.8.0`). It defines two interoperability profiles:
 
 1. **`"exllamav3-1.7-strict"`** — strict backward-compatible baseline using the unmodified `mul1` trellis codebook (`0x83DCD12D`), integer bitrates `1..8`, half-rates `{1.5, 2.5, 3.5}`, and `must_understand: []`. Checkpoints emitted with `quant_method: "exl3"` under this profile load unmodified in stock `exllamav3 1.7.4` and `TabbyAPI` (and in `transformers` `Exl3HfQuantizer` strictly when no `mul1_ring` token/n-gram embeddings are present).
-2. **`"pqx-1.0"`** — full PQX v1.0 superset (`quant_method: "pqx"`) adding the `must_understand` fail-closed capability registry, **`.ext.trellis`** / **`.ext.weight`** / **`.ext.weight_packed`** isolation for extended and mixed-rate layouts, `rtq1` extended `mul1` trellis quantization (`4.5/5.5/6.5` half-rates, canonical `period16_mask` `1/16`-bpw rates, `R_IN_ONLY` / unrotated modes, `bf16` scales), `atgq1` cubic trellis quantization, a reserved `rtq2` codebook slot, per-expert mixed-rate and split gate/up MoE, explicit alignment padding tensors, and native `fp8_e4m3`, `mxfp8_e4m3`, `mxfp8_e5m2`, `mxfp4`, and `nvfp4` leaves.
+2. **`"pqx-1.0"`** — full PQX v1.0 superset (`quant_method: "pqx"`) adding the `must_understand` fail-closed capability registry, **`.ext.trellis`** / **`.ext.weight`** / **`.ext.weight_packed`** isolation for extended and mixed-rate layouts, `rtq1` extended `mul1` trellis quantization (`4.5/5.5/6.5` half-rates, canonical `period16_mask` `1/16`-bpw rates, `R_IN_ONLY` / unrotated modes, `bf16` scales), `utq1` cubic trellis quantization, a reserved `rtq2` codebook slot, per-expert mixed-rate and split gate/up MoE, explicit alignment padding tensors, and native `fp8_e4m3`, `mxfp8_e4m3`, `mxfp8_e5m2`, `mxfp4`, and `nvfp4` leaves.
 
 ### 1.1 Zero-`exllama` Layering Diagram
 
@@ -159,7 +159,7 @@ A PQX checkpoint directory contains:
 | `format_version` | Yes | `"1.0"` | Wire specification version. |
 | `compat_profile` | Yes | `"exllamav3-1.7-strict"` \| `"pqx-1.0"` | Profile identifier (§3). |
 | `bits` | Yes | `number > 0` | Average checkpoint bits per weight (booleans forbidden). |
-| `codebook` | Yes | `"mul1"` \| `"rtq1"` \| `"rtq2"` \| `"atgq1_cubic"` | Default trellis codebook. **MUST** be `"mul1"` in `"exllamav3-1.7-strict"`. |
+| `codebook` | Yes | `"mul1"` \| `"rtq1"` \| `"rtq2"` \| `"utq1_cubic"` | Default trellis codebook. **MUST** be `"mul1"` in `"exllamav3-1.7-strict"`. |
 | `must_understand` | Yes | `array<string>` (unique) | Extension tokens a reader **MUST** support before loading (§3.2). **MUST** be `[]` in `"exllamav3-1.7-strict"`. |
 | `version` | No | `string` | Optional upstream format interop version (e.g. `"1.7.4"` for strict checkpoints). |
 | `head_bits` | No | `number` (`1..16`) | Informational `lm_head` bitrate. |
@@ -190,7 +190,7 @@ The sidecar **MUST** use exactly one of these two forms.
 
 Readers group the non-pad tensor keys from all model shards and the optional PLE sidecar once by leaf name (§3.3). The resulting set **MUST** be non-empty. Leaf names are non-empty module paths such as `lm_head` or `model.layers.0.mlp.experts.0.up_proj`. Reject unknown names, padding keys, `ext`, and names ending in `.ext`.
 
-For each physical leaf, copy `leaf_defaults` and replace fields supplied by its override. Merge `rotation` and `compute_hint` one field at a time when both values are objects. If an override explicitly changes `quant_format`, use the override alone. This drops all previous format fields, including `mul1_multiplier` and `bits_per_weight`. An override can set `quant_format` to `null` to select the omitted format. Apply the top-level `rotation_defaults` and `compute_hint` beneath the resulting descriptor in both cases. ATGQ1 gets its complete rotation from the effective leaf descriptor.
+For each physical leaf, copy `leaf_defaults` and replace fields supplied by its override. Merge `rotation` and `compute_hint` one field at a time when both values are objects. If an override explicitly changes `quant_format`, use the override alone. This drops all previous format fields, including `mul1_multiplier` and `bits_per_weight`. An override can set `quant_format` to `null` to select the omitted format. Apply the top-level `rotation_defaults` and `compute_hint` beneath the resulting descriptor in both cases. UTQ1 gets its complete rotation from the effective leaf descriptor.
 
 In `exllamav3-1.7-strict` v1.0, every leaf **MUST** include `stored_tensors`. In `pqx-1.0`, any leaf **MAY** omit it. On omission, readers derive the map from that leaf's physical headers. An explicit map **MUST** be a non-empty object with exactly the same keys, normalized dtypes, shapes, and byte counts as the headers. Reject `null`, `{}`, and partial maps. Validate each resulting leaf and its cohort identically in both forms (§9).
 
@@ -244,9 +244,9 @@ An explicit `tensor_storage` entry can include both the physical tensor map and 
 |---|---|---|
 | `quant_method` | `"exl3"` *(stock interop)* or `"pqx"` | `"pqx"` only |
 | `must_understand` | **MUST** be `[]` | Unique tokens from §3.2 |
-| `codebook` | `"mul1"` only | `"mul1"`, `"rtq1"`, `"rtq2"`, or `"atgq1_cubic"` |
-| Permitted leaf `quant_format` | `"exl3"`, `"mul1"` *(alias when `quant_method=="pqx"`)*, or omitted | `"mul1"`, `"exl3"` *(read-only alias)*, `"rtq1"`, `"rtq2"`, `"atgq1"`, `"mul1_ring"`, `"fp8_e4m3"`, `"mxfp8_e4m3"`, `"mxfp8_e5m2"`, `"mxfp4"`, `"nvfp4"`, `"fp16"`, `"bf16"`, or omitted |
-| Trellis tensor suffix | `.trellis` only (`.ext.*` forbidden) | `.trellis` for unmodified `mul1` outside mixed-`K` cohorts; **`.ext.trellis` REQUIRED** for `rtq1`, `rtq2`, `atgq1`, any leaf in a `per_expert_mixed_k` cohort, or any non-strict rate/mask/rotation/scale |
+| `codebook` | `"mul1"` only | `"mul1"`, `"rtq1"`, `"rtq2"`, or `"utq1_cubic"` |
+| Permitted leaf `quant_format` | `"exl3"`, `"mul1"` *(alias when `quant_method=="pqx"`)*, or omitted | `"mul1"`, `"exl3"` *(read-only alias)*, `"rtq1"`, `"rtq2"`, `"utq1"`, `"mul1_ring"`, `"fp8_e4m3"`, `"mxfp8_e4m3"`, `"mxfp8_e5m2"`, `"mxfp4"`, `"nvfp4"`, `"fp16"`, `"bf16"`, or omitted |
+| Trellis tensor suffix | `.trellis` only (`.ext.*` forbidden) | `.trellis` for unmodified `mul1` outside mixed-`K` cohorts; **`.ext.trellis` REQUIRED** for `rtq1`, `rtq2`, `utq1`, any leaf in a `per_expert_mixed_k` cohort, or any non-strict rate/mask/rotation/scale |
 | Native weight suffix | *(not allowed)* | `.weight` (`fp8`/`mxfp8`) or `.weight_packed` (`mxfp4`/`nvfp4`) when unrotated; **`.ext.weight`** / **`.ext.weight_packed`** **REQUIRED** when rotated |
 | Allowed `mul1` rates `K` | `{1..8} ∪ {1.5, 2.5, 3.5}` | Strict `mul1` + `rtq1` (`{4.5, 5.5, 6.5}` & `period16_mask`) |
 | Trellis rotation | `hadamard`, `block_size=128`, `sides="in_out"`, `scale_dtype="fp16"` only | Any valid rotation (§6) with `custom_rotation` / `bf16_scales` |
@@ -270,7 +270,7 @@ Every compliant PQX reader **MUST** perform a `must_understand` preflight **befo
 | `"bf16_scales"` | Any leaf sets `scale_dtype == "bf16"` or stores `suh`/`svh` in `BF16`. |
 | `"native_fp8_fp4"` | Any leaf has `quant_format` in `{"fp8_e4m3", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "nvfp4"}`. |
 | `"pad_tensors"` | Any shard contains explicit padding tensors (`__pqx_pad__.*`, legacy `__exl3_pad__.*`) or `shard_alignment.pad_tensors == true`. |
-| `"atgq1"` | Any leaf has `quant_format: "atgq1"`. See §5.2.1 for rates, storage, and required tokens. |
+| `"utq1"` | Any leaf has `quant_format: "utq1"`. See §5.2.1 for rates, storage, and required tokens. |
 | `"rtq2"` | **Reserved Phase-3 slot.** Any leaf has `quant_format == "rtq2"` (or `codebook == "rtq2"`). PQX v1.0 readers without a finalized `rtq2` decoder **MUST** reject. |
 
 #### Runtime support
@@ -287,7 +287,7 @@ Every compliant PQX reader **MUST** perform a `must_understand` preflight **befo
 | `custom_rotation` | Partial, native FP8/FP4 via wrapper, no `reconstruct_slice` for trellis | Yes, `reconstruct_slice` and `ExtRatesPlan` | Supported | The plugin uses a native wrapper, `reconstruct_slice` at strict rates or `ExtRatesPlan` at extended half rates. See §6.1 for `in_only`. |
 | `bf16_scales` | Partial, plugin factors in-range scales, no `reconstruct_slice` | Yes, both reconstruction methods support wide ranges | Supported | The plugin factors scales. Wide ranges use `reconstruct_slice` at strict rates or `ExtRatesPlan.reconstruct` at extended half rates. |
 | `native_fp8_fp4` | N/A (delegated) | N/A (delegated) | Supported | `fp8_e4m3`, `mxfp8_e4m3`, `mxfp4`, `nvfp4`. The plugin rejects `mxfp8_e5m2` and stacked or merged native projections. |
-| `atgq1` | No | Yes, ABI 1 | Supported on `sm_121a` and `gfx1201` with a matching native build | See §5.2.1. |
+| `utq1` | No | Yes, ABI 1 | Supported on `sm_121a` and `gfx1201` with a matching native build | See §5.2.1. |
 | `rtq2` | No | No | Rejected | Reserved for Phase 3. |
 
 Source only: the `pqx_ext` v0.2 column reflects staged kernel source, with no wheel build, ROCm compile, or device run yet. The extension repository tracks builds and verification.
@@ -300,7 +300,7 @@ The protection depends on the reader.
 
 1. **Method selection.** Every `"pqx-1.0"` checkpoint **MUST** set `"quant_method": "pqx"`. This prevents automatic selection of `Exl3HfQuantizer`. It does not protect generic `transformers` loaders that ignore an unknown method.
 2. **Suffix isolation.** The stock `exllamav3 1.7.4` core fails closed on `<leaf>.ext.*`. The `.ext.trellis` check in `Exl3HfQuantizer` applies only when selected, for example on an `"exl3"` checkpoint.
-   - **Trellis leaves → `<leaf>.ext.trellis`:** Every `"rtq1"`, `"rtq2"`, or `"atgq1"` leaf, every trellis leaf belonging to a `per_expert_mixed_k` MoE `(layer, projection)` cohort (including experts whose `K` happens to equal expert 0), and any trellis leaf with a rate or mask outside the strict set, `rotation != DEFAULT_TRELLIS_ROT`, or `BF16` `suh`/`svh` **MUST** store its packed trellis under **`<leaf>.ext.trellis`** (never `.trellis` or `.trellis_ext`).
+   - **Trellis leaves → `<leaf>.ext.trellis`:** Every `"rtq1"`, `"rtq2"`, or `"utq1"` leaf, every trellis leaf belonging to a `per_expert_mixed_k` MoE `(layer, projection)` cohort (including experts whose `K` happens to equal expert 0), and any trellis leaf with a rate or mask outside the strict set, `rotation != DEFAULT_TRELLIS_ROT`, or `BF16` `suh`/`svh` **MUST** store its packed trellis under **`<leaf>.ext.trellis`** (never `.trellis` or `.trellis_ext`).
      - *Why `.ext.trellis` instead of `.trellis_ext`:* Stock `exllamav3 1.7.4` core looks for `<leaf>.trellis` (`modules/linear.py:536-540`), fails to find it, and raises `ValueError` (`:595`). When selected, `Exl3HfQuantizer` (`integration/transformers.py:278-302`) scans only keys ending in `.trellis` — it would silently skip `.trellis_ext` and leave `nn.Linear` randomly initialized, whereas for `<leaf>.ext.trellis` it strips `.trellis` to get `<leaf>.ext`, finds no matching `nn.Linear` or expert projection, appends `<leaf>.ext` to `skipped`, and raises `ValueError` (`:299-302`).
      - Unmodified `mul1` leaves **outside** any `per_expert_mixed_k` cohort (including uniform-per-projection `split_gate_up_k`, which stock `exllamav3 1.7.4` guards with a non-strippable `TORCH_CHECK` at `blocksparse_mlp.cpp:493`) **MUST** use `<leaf>.trellis`.
      - PQX parsers **MUST** extract suffixes by matching `<leaf>.` prefixes and known multi-dot suffixes (`.ext.trellis`, `.ext.weight`, `.ext.weight_packed`, `.shard_N.trellis`), **never** via naive `key.rpartition(".")`. Model modules in PQX checkpoints **MUST NOT** have a leaf literally named `ext`.
@@ -369,7 +369,7 @@ Let logical linear dimensions be `(in_f, out_f)` with `in_pad = ceil(in_f / 128)
 |---|---|---|---|---|
 | `mul1` *(alias `exl3`)* | Strict & `pqx-1.0` | `K ∈ {1..8} ∪ {1.5, 2.5, 3.5}` | `.trellis` *(or `.ext.trellis` inside a `per_expert_mixed_k` cohort)* `I16` `[in_pad/16, out_pad/16, 16*K]`; `.suh` `F16` `[in_pad]` *(legacy `.su` `I16` `[in_pad/16]`)*; `.svh` `F16` `[out_pad]` *(legacy `.sv` `I16` `[out_pad/16]`)*; `.mul1` `I32` `[]` (`0x83DCD12D`); opt `.bias` `F16` `[out_pad]` or `[out_f]` | Unmodified `exllamav3 1.7.4` `mul1` baseline. Stored `[in, out]`, `q256 = 256*K`. Exactly one scale per side (`suh XOR su`, `svh XOR sv`); no `.scale` or `.mcg`. New writers **SHOULD** emit `.suh`/`.svh` (legacy `.su`/`.sv` break some CPU offload paths). |
 | `rtq1` | `pqx-1.0` | `K ∈ {1..8}`, `{1.5..6.5}` half, or `period16_mask` `1/16`-bpw (`16 <= tile_words <= 128`) | **`.ext.trellis`** `I16` `[in_pad/16, out_pad/16, tile_words]`; `.suh` `F16`\|`BF16` `[in_pad]`; `.svh` `F16`\|`BF16` `[out_pad]`; `.mul1` `I32` `[]` (`0x83DCD12D`); opt `.bias` `F16`\|`BF16` `[out_pad]` or `[out_f]` | Extended `mul1` trellis with `4.5/5.5/6.5`, `period16_mask` (§5.2), `R_IN_ONLY` / `"out_only"` / `"none"` rotation (§6), and `BF16` scales. Always uses `.ext.trellis` and declares `"rtq1"` plus each applicable token. |
-| `atgq1` | `pqx-1.0` | 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 8 bpw | `.ext.trellis` I16, `.atgq1` I32, `.su` and `.sv` F16 or BF16, optional `.bias` | Cubic codebook and 16-aligned dimensions (§5.2.1). |
+| `utq1` | `pqx-1.0` | 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 8 bpw | `.ext.trellis` I16, `.utq1` I32, `.su` and `.sv` F16 or BF16, optional `.bias` | Cubic codebook and 16-aligned dimensions (§5.2.1). |
 | `rtq2` | `pqx-1.0` *(reserved Phase 3)* | Defined by future `rtq2` spec | **`.ext.trellis`** `I16` `[in_pad/16, out_pad/16, tile_words]`; **`.rtq2`** `I32` `[]` *(not `.mul1`)*; scales/bias per future spec | Reserved slot for a future codebook family distinct from `mul1`. **MUST** declare `"rtq2"` in `must_understand`. No `rtq2` decode math is finalized in v1.0; v1.0 readers **MUST** fail closed. |
 | `mul1_ring` *(embed)* | Strict *(omitted `quant_format`)* & `pqx-1.0` | `K ∈ {1..8}` int | `.trellis` `I16` `[vocab, G * (1 + 16 * K)]` where `G = ceil(H / 256)`; `.signs` `F16` `[G, 256]` | Per 256-dim group `g`: first `I16` is the `F16` group scale; `group = signs[g] * H_256(mul1_decode(states) * scale)`. Not supported by `transformers` `Exl3HfQuantizer`. |
 | `mul1_ring` *(PLE / n-gram)* | Strict *(omitted `quant_format`)* & `pqx-1.0` | `K ∈ {1..8}` int; `0 < dim <= 256`, `dim % 16 == 0` | `.trellis` *(or physically adjacent `.shard_N.trellis`)* `I16` `[rows, 1 + dim * K / 16]`; `.head_bias` `F16` `[H_n, dim]`; `.head_offsets` `I64` `[H_n]`; `.head_vocab_sizes` `I64` `[H_n]`; `.layer_multipliers` `I64` `[L_n]` | Stored in `ngram_embedding.safetensors` (§2.1; selected by `.trellis` suffix — plain `BF16` PLE uses `.weight`). Word 0 of each row is the `F16` row scale. Sidecar `__metadata__` (§5.3). |
@@ -432,21 +432,21 @@ Writers **MUST** use `mask(p)` unless they declare both `period16_mask` and `arb
 
 For dense `rtq1`, the plugin uses `ExtRatesPlan` only for `k2 = 2 * K` in `{9, 11, 13}`, `period16_mask == 0xAAAA` and input and output dimensions in `1..32768`. It rejects `K = 7.5` and other extended masks.
 
-### 5.2.1 ATGQ1 cubic trellis
+### 5.2.1 UTQ1 cubic trellis
 
 Use `quant_method: "pqx"`, `format_version: "1.0"`, and
-`compat_profile: "pqx-1.0"`. Use summary `codebook: "atgq1_cubic"`
-when all trellis leaves use ATGQ1. Use `"mul1"` in a hybrid with legacy
-trellis leaves. Each ATGQ1 leaf has this effective descriptor.
+`compat_profile: "pqx-1.0"`. Use summary `codebook: "utq1_cubic"`
+when all trellis leaves use UTQ1. Use `"mul1"` in a hybrid with legacy
+trellis leaves. Each UTQ1 leaf has this effective descriptor.
 
 ```json
-{"quant_format":"atgq1","codebook":"atgq1_cubic","bits_per_weight":6.5,"rotation":{"kind":"none","block_size":0,"sides":"none","scale_dtype":"fp16"}}
+{"quant_format":"utq1","codebook":"utq1_cubic","bits_per_weight":6.5,"rotation":{"kind":"none","block_size":0,"sides":"none","scale_dtype":"fp16"}}
 ```
 
-Declare `atgq1` and `custom_rotation` in `must_understand`. Add
+Declare `utq1` and `custom_rotation` in `must_understand`. Add
 `bf16_scales` for BF16 scales. Add `per_expert_mixed_k` for different
 rates in one expert projection cohort, and `split_gate_up_k` for
-different gate and up rates in an ATGQ1 MoE layer. The `atgq1` token
+different gate and up rates in a UTQ1 MoE layer. The `utq1` token
 covers all twelve rates. Legacy tokens still apply to legacy leaves.
 Publish compressed release metadata in `quantization_config.json.zst`.
 Omit calibration and encoder provenance from this metadata.
@@ -459,7 +459,7 @@ physical TP shard. If supplied, `logical_shape` must equal `[K,N]` and
 | Leaf suffix | Dtype | Shape |
 | --- | --- | --- |
 | `.ext.trellis` | I16 | `[K/16,N/16,T]` |
-| `.atgq1` | I32 | Scalar `0x31475441`, bytes `41 54 47 31` |
+| `.utq1` | I32 | Scalar `0x31515455`, bytes `55 54 51 31` |
 | `.su` | F16 or BF16 | `[K]` |
 | `.sv` | Same as `.su` | `[N]` |
 | `.bias` (optional) | F16, BF16, or F32 | `[N]` |
@@ -467,7 +467,7 @@ physical TP shard. If supplied, `logical_shape` must equal `[K,N]` and
 Validate `quant_format` before interpreting the two scale tensors. Each
 scale retains its signed finite value and stored bits. Apply §6.3 scale
 balancing before the FP16 cast. If no feasible balance exists, store both
-scales in BF16. An ATGQ1 leaf cannot have `.mul1`, `.trellis`, `.suh`, or
+scales in BF16. A UTQ1 leaf cannot have `.mul1`, `.trellis`, `.suh`, or
 `.svh`. Legacy multiplier and period-mask fields are invalid on this leaf.
 
 For each tile, read each 32-bit little-endian word from its most significant
@@ -488,7 +488,7 @@ unscaled FP16 values. GEMV and selective columns scale the activation
 and accumulate in FP32. The batched FP16 MMA path uses FP32 accumulation
 and a per-row power-of-two exponent after multiplying by `su`. It restores
 the exponent after applying `sv`. The path has no data-dependent FP64
-subnormal fallback. The plugin uses native `pqx_ext` ATGQ1 ABI 1 to serve
+subnormal fallback. The plugin uses native `pqx_ext` UTQ1 ABI 1 to serve
 this format.
 
 Payload bytes are `K*N*k2/16 + 2*(K+N) + 4`, plus any bias. Resident
@@ -497,9 +497,9 @@ leaf bytes omit the marker. For Qwen3.8-27B `in_proj_a` and `in_proj_b`,
 at 24 and fails. At 6 bpw the TP1 required payload is 194,660 bytes.
 The module `vllm_pqx.runtime_contract` publishes machine-readable byte
 rules for leaves, expert plans, and aligned slabs. The plugin reports
-bind-time static route counts through `vllm_pqx.ops.atgq1_route_census`,
+bind-time static route counts through `vllm_pqx.ops.utq1_route_census`,
 eager-only forward dispatch counts (excluding warmup) through
-`vllm_pqx.ops.atgq1_dispatch_counts`, and owning resident storage through
+`vllm_pqx.ops.utq1_dispatch_counts`, and owning resident storage through
 `vllm_pqx.ops.resident_tensors`.
 
 ### 5.3 PLE / N-gram Sidecar `__metadata__`

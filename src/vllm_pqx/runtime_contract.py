@@ -1,20 +1,20 @@
-"""ATGQ1 byte and dispatch accounting for checkpoint planners."""
+"""UTQ1 byte and dispatch accounting for checkpoint planners."""
 
-from .spec_ext import ATGQ1_K2, LEGACY_TRELLIS_FORMATS, NATIVE_FORMATS, QUANT_FORMAT_ATGQ1, TILE, require
+from .spec_ext import UTQ1_K2, LEGACY_TRELLIS_FORMATS, NATIVE_FORMATS, QUANT_FORMAT_UTQ1, TILE, require
 
 SLAB_ALIGNMENT = 256
 SHARED_SLAB_BYTES = 128 * 1024 * 1024
-MAX_ATGQ1_PLAN_LEAVES = 4
+MAX_UTQ1_PLAN_LEAVES = 4
 LEGACY_LINEAR_RESIDENT_MARKER_BYTES = 4
 _LEGACY_CODEC_ALIASES = frozenset((*LEGACY_TRELLIS_FORMATS, "mul1"))
 _PLAIN_CODEC_ALIASES = frozenset(("bf16",))
 
-ATGQ1_RUNTIME_CONTRACT = {
-    "schema": "vllm_pqx.atgq1_runtime_contract.v1",
+UTQ1_RUNTIME_CONTRACT = {
+    "schema": "vllm_pqx.utq1_runtime_contract.v1",
     "abi_version": 1,
-    "codec": "atgq1",
+    "codec": "utq1",
     "tile_size": TILE,
-    "k2": ATGQ1_K2,
+    "k2": UTQ1_K2,
     "activation_contract": "fp16_unquantized",
     "activation_dtypes": ("fp16", "bf16"),
     "wire_payload_scope": "physical_tensor_payload",
@@ -50,10 +50,10 @@ ATGQ1_RUNTIME_CONTRACT = {
         "empty_rank_bytes": 0,
     },
     "stacked_linear": {
-        "max_atgq_leaves_per_plan": MAX_ATGQ1_PLAN_LEAVES,
+        "max_utq_leaves_per_plan": MAX_UTQ1_PLAN_LEAVES,
         "allowed_plain_sibling_dtypes": ("BF16",),
         "packed_native_admitted": False,
-        "legacy_plus_plain_without_atgq_admitted": False,
+        "legacy_plus_plain_without_utq_admitted": False,
         "legacy_leaf_resident_marker_bytes": LEGACY_LINEAR_RESIDENT_MARKER_BYTES,
         "legacy_sibling_buffers": {
             "condition": "any_legacy_leaf_in_fused_reconstruct_or_ext_rates",
@@ -74,12 +74,12 @@ ATGQ1_RUNTIME_CONTRACT = {
     },
     "dispatch": {
         "gate_scope": "bind_time_static_route_census",
-        "route_census_api": "vllm_pqx.ops.atgq1_route_census",
+        "route_census_api": "vllm_pqx.ops.utq1_route_census",
         "counter_scope": "eager_plugin_forward_calls_excluding_warmup",
         "fields": ("native", "fallback", "plain"),
-        "counter_api": "vllm_pqx.ops.atgq1_dispatch_counts",
+        "counter_api": "vllm_pqx.ops.utq1_dispatch_counts",
         "route_taxonomy": {
-            "native": ("atgq1", "fused", "ext_rates", "ext_rates_reconstruct", "ext_rates_wide", "moe_native"),
+            "native": ("utq1", "fused", "ext_rates", "ext_rates_reconstruct", "ext_rates_wide", "moe_native"),
             "fallback": ("fp32_fallback", "reconstruct"),
             "plain": ("bf16",),
         },
@@ -89,16 +89,16 @@ ATGQ1_RUNTIME_CONTRACT = {
 }
 
 
-def atgq1_leaf_bytes(k, n, k2, *, bias_itemsize=0, wire=False):
+def utq1_leaf_bytes(k, n, k2, *, bias_itemsize=0, wire=False):
     require(type(k) is type(n) is type(k2) is int and k > 0 and n > 0 and k % TILE == n % TILE == 0
-            and k2 in ATGQ1_K2 and bias_itemsize in (0, 2, 4), "invalid ATGQ1 byte inventory")
+            and k2 in UTQ1_K2 and bias_itemsize in (0, 2, 4), "invalid UTQ1 byte inventory")
     return k * n * k2 // TILE + 2 * (k + n) + n * bias_itemsize + (
-        ATGQ1_RUNTIME_CONTRACT["leaf"]["marker_bytes"] if wire else 0)
+        UTQ1_RUNTIME_CONTRACT["leaf"]["marker_bytes"] if wire else 0)
 
 
-def atgq1_moe_table_bytes(e, roles, global_e):
+def utq1_moe_table_bytes(e, roles, global_e):
     require(type(e) is type(roles) is type(global_e) is int and 0 <= e <= global_e and roles in (2, 3),
-            "invalid ATGQ1 MoE byte inventory")
+            "invalid UTQ1 MoE byte inventory")
     return 48 * e * roles + 4 * e + 8 * global_e if e else 0
 
 
@@ -112,36 +112,36 @@ def legacy_stack_rescale_buffer_bytes(k_pad, *, has_legacy_peak):
 def stacked_launch_structure(codecs):
     """Return runtime eligibility and launch breakdown for an ordered stacked-linear codec tuple.
 
-    Mirrors PqxConfig._linear (config.py) and atgq1_stack_leaves (stacked_linear.py).
+    Mirrors PqxConfig._linear (config.py) and utq1_stack_leaves (stacked_linear.py).
     """
     items = tuple(codecs)
     require(bool(items) and all(isinstance(c, str) for c in items), "stacked codecs must be non-empty strings")
     native = [c for c in items if c in NATIVE_FORMATS]
-    atgq = [c for c in items if c == QUANT_FORMAT_ATGQ1]
+    utq = [c for c in items if c == QUANT_FORMAT_UTQ1]
     legacy = [c for c in items if c in _LEGACY_CODEC_ALIASES]
     plain = [c for c in items if c in _PLAIN_CODEC_ALIASES]
-    unknown = [c for c in items if c not in NATIVE_FORMATS and c != QUANT_FORMAT_ATGQ1
+    unknown = [c for c in items if c not in NATIVE_FORMATS and c != QUANT_FORMAT_UTQ1
                and c not in _LEGACY_CODEC_ALIASES and c not in _PLAIN_CODEC_ALIASES]
     if unknown:
         return {"admitted": False, "reason": f"unknown_codecs:{','.join(sorted(set(unknown)))}",
-                "atgq_plans": 0, "legacy_leaves": 0, "plain_slots": 0, "native_leaves": 0}
+                "utq_plans": 0, "legacy_leaves": 0, "plain_slots": 0, "native_leaves": 0}
     if native:
         if len(items) != 1:
             return {"admitted": False, "reason": "mixed_or_packed_native_not_admitted",
-                    "atgq_plans": 0, "legacy_leaves": len(legacy), "plain_slots": len(plain),
+                    "utq_plans": 0, "legacy_leaves": len(legacy), "plain_slots": len(plain),
                     "native_leaves": len(native)}
         return {"admitted": True, "reason": None,
-                "atgq_plans": 0, "legacy_leaves": 0, "plain_slots": 0, "native_leaves": 1}
-    if len(atgq) > MAX_ATGQ1_PLAN_LEAVES:
-        return {"admitted": False, "reason": "atgq_leaves_exceed_plan_max",
-                "atgq_plans": 0, "legacy_leaves": len(legacy), "plain_slots": len(plain), "native_leaves": 0}
-    if legacy and plain and not atgq:
-        return {"admitted": False, "reason": "legacy_plus_plain_without_atgq_not_admitted",
-                "atgq_plans": 0, "legacy_leaves": len(legacy), "plain_slots": len(plain), "native_leaves": 0}
+                "utq_plans": 0, "legacy_leaves": 0, "plain_slots": 0, "native_leaves": 1}
+    if len(utq) > MAX_UTQ1_PLAN_LEAVES:
+        return {"admitted": False, "reason": "utq_leaves_exceed_plan_max",
+                "utq_plans": 0, "legacy_leaves": len(legacy), "plain_slots": len(plain), "native_leaves": 0}
+    if legacy and plain and not utq:
+        return {"admitted": False, "reason": "legacy_plus_plain_without_utq_not_admitted",
+                "utq_plans": 0, "legacy_leaves": len(legacy), "plain_slots": len(plain), "native_leaves": 0}
     return {
         "admitted": True,
         "reason": None,
-        "atgq_plans": 1 if atgq else 0,
+        "utq_plans": 1 if utq else 0,
         "legacy_leaves": len(legacy),
         "plain_slots": len(plain),
         "native_leaves": 0,
@@ -160,7 +160,7 @@ def moe_slab_capacity(remaining, need, shared_limit):
     return max(min(remaining, shared_limit), need)
 
 
-def atgq1_moe_slab_bytes(plane_sizes):
+def utq1_moe_slab_bytes(plane_sizes):
     """Compute full backing storage from ordered, unaligned plane byte lengths."""
     slots = [aligned_slab_slot(size) for size in plane_sizes]
     remaining = sum(n for n in slots if n <= SHARED_SLAB_BYTES)

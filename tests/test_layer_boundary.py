@@ -59,7 +59,7 @@ assert not {blocked!r}.intersection(sys.modules)
 
 def test_tracked_text():
     for path in tracked_files():
-        if path.parent == ROOT / "tests" / "fixtures" / "atgq1" and path.suffix == ".zip":
+        if path.parent == ROOT / "tests" / "fixtures" / "utq1" and path.suffix == ".zip":
             with ZipFile(path) as archive:
                 texts = [archive.read(name).decode() for name in archive.namelist()
                          if name.endswith((".py", ".json"))]

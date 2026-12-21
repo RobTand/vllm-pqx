@@ -12,10 +12,10 @@ import pytest
 from jsonschema import Draft202012Validator
 from safetensors.numpy import load_file
 
-from _atgq1 import ASSETS, RATES, byte_sum, checkpoint, cubic, decode, descriptor, payload, windows
+from _utq1 import ASSETS, RATES, byte_sum, checkpoint, cubic, decode, descriptor, payload, windows
 from _checkpoint import dense, write
 from vllm_pqx import spec, tp_spans
-from vllm_pqx.runtime_contract import atgq1_leaf_bytes
+from vllm_pqx.runtime_contract import utq1_leaf_bytes
 
 MANIFEST = json.loads((ASSETS / "fixtures.json").read_text())
 
@@ -34,11 +34,11 @@ def test_ws0_frozen_fixture(tmp_path, label):
     ck = spec.load_and_validate_checkpoint(tmp_path)
     leaf = ck.leaves["proj"]
     assert leaf.logical_shape == (16, 32) and leaf.plan.tile_words == 8 * k2
-    assert ck.must_understand == {"atgq1", "custom_rotation"}
+    assert ck.must_understand == {"utq1", "custom_rotation"}
     assert sum(r["n_bytes"] for r in leaf.stored_tensors.values()) == row["payload_bytes"]
-    assert atgq1_leaf_bytes(16, 32, k2, wire=True) == row["payload_bytes"]
+    assert utq1_leaf_bytes(16, 32, k2, wire=True) == row["payload_bytes"]
     raw = load_file(tmp_path / "model.safetensors")
-    assert raw["proj.atgq1"].tobytes() == b"ATG1"
+    assert raw["proj.utq1"].tobytes() == b"UTQ1"
     assert raw["proj.su"].view("<u2")[0] == 0x8000
     path = tmp_path / "expected.npz"
     trellis = raw["proj.ext.trellis"]
@@ -72,7 +72,7 @@ def test_bf16_wire_and_schema(tmp_path, rate):
     checkpoint(tmp_path, data, {"proj": desc})
     ck = spec.load_and_validate_checkpoint(tmp_path)
     assert ck.leaves["proj"].plan.scale_dtype == "bf16"
-    assert ck.must_understand == {"atgq1", "custom_rotation", "bf16_scales"}
+    assert ck.must_understand == {"utq1", "custom_rotation", "bf16_scales"}
     validator.validate(ck.raw_qcfg)
     default = {key: value for key, value in desc.items() if key != "bits_per_weight"}
     checkpoint(tmp_path, data, {"proj": {"bits_per_weight": rate}}, defaults=default, tokens=("bf16_scales",))
@@ -88,18 +88,18 @@ def test_bf16_wire_and_schema(tmp_path, rate):
                                   "unknown_token", "duplicate_token", "missing_token", "stripped", "extra_field",
                                   "wrong_book", "strict_profile", "index", "duplicate_sidecar", "excluded_bypass",
                                   "summary_calibration", "summary_unknown"])
-def test_bad_atgq1_rejected_before_mapping(tmp_path, case):
+def test_bad_utq1_rejected_before_mapping(tmp_path, case):
     leaf = descriptor(6.5)
     data = payload("proj")
     changes = {}
     if case in ("rate", "bool_rate"):
         leaf["bits_per_weight"] = 7.5 if case == "rate" else True
     if case == "marker" or case == "excluded_bypass":
-        data["proj.atgq1"] = ("I32", [], b"ATG2")
+        data["proj.utq1"] = ("I32", [], b"ATG2")
     if case == "excluded_bypass":
         changes["excluded_components"] = ["proj"]
     if case == "marker_shape":
-        data["proj.atgq1"] = ("I32", [1], b"ATG1")
+        data["proj.utq1"] = ("I32", [1], b"UTQ1")
     if case == "legacy_alias":
         data["proj.trellis"] = data.pop("proj.ext.trellis")
     if case == "legacy_marker":
@@ -122,9 +122,9 @@ def test_bad_atgq1_rejected_before_mapping(tmp_path, case):
     if case == "mask":
         leaf["period16_mask"] = 0xAAAA
     if case in ("unknown_token", "duplicate_token", "missing_token"):
-        changes["must_understand"] = {"unknown_token": ["atgq1", "custom_rotation", "future"],
-                                      "duplicate_token": ["atgq1", "atgq1", "custom_rotation"],
-                                      "missing_token": ["atgq1"]}[case]
+        changes["must_understand"] = {"unknown_token": ["utq1", "custom_rotation", "future"],
+                                      "duplicate_token": ["utq1", "utq1", "custom_rotation"],
+                                      "missing_token": ["utq1"]}[case]
     if case == "stripped":
         leaf = {}
         changes.update(codebook="mul1", must_understand=[])
@@ -150,7 +150,7 @@ def test_bad_atgq1_rejected_before_mapping(tmp_path, case):
         spec.load_and_validate_checkpoint(tmp_path)
 
 
-def test_exact_atgq_spans_for_qwen_narrow_projection(tmp_path):
+def test_exact_utq_spans_for_qwen_narrow_projection(tmp_path):
     data = payload("in_proj_a", k=5120, n=48, rate=6)
     checkpoint(tmp_path, data, {"in_proj_a": descriptor(6)})
     file = tmp_path / "model.safetensors"
@@ -170,11 +170,11 @@ def test_exact_atgq_spans_for_qwen_narrow_projection(tmp_path):
     for tp in (2, 4):
         with pytest.raises(ValueError, match="align=16"):
             tp_spans.plan_leaf_spans(leaf, header, length, axis="col", tp_rank=0, tp_size=tp)
-    with pytest.raises(ValueError, match="atgq1_unaligned_shard"):
+    with pytest.raises(ValueError, match="utq1_unaligned_shard"):
         tp_spans.plan_leaf_spans(leaf, header, length, axis="col", segments=((0, 8), (8, 8)))
 
 
-def test_pinned_reader_rejects_atgq_even_under_optimization(tmp_path):
+def test_pinned_reader_rejects_utq_even_under_optimization(tmp_path):
     reader = tmp_path / "pinned"
     with ZipFile(ASSETS / "pinned-reader.zip") as archive:
         assert archive.comment.decode() == "d7cc2a3c99a3cf20356691529a4d7bc4bfdf72e8"
@@ -183,16 +183,16 @@ def test_pinned_reader_rejects_atgq_even_under_optimization(tmp_path):
         ("pure", "mixed", "stripped", "mislabeled", "swapped", "legacy"))
     for root in (pure, mixed, stripped, mislabeled, swapped, legacy):
         root.mkdir()
-    atgq = payload("proj", k=128, n=128, rate=3)
+    utq = payload("proj", k=128, n=128, rate=3)
     normal = dense("plain")
-    checkpoint(pure, atgq, {"proj": descriptor(3)})
-    checkpoint(mixed, atgq | normal, {"proj": descriptor(3)}, legacy=True)
-    checkpoint(stripped, atgq, {"proj": descriptor(3)}, legacy=True, changes={"must_understand": []})
+    checkpoint(pure, utq, {"proj": descriptor(3)})
+    checkpoint(mixed, utq | normal, {"proj": descriptor(3)}, legacy=True)
+    checkpoint(stripped, utq, {"proj": descriptor(3)}, legacy=True, changes={"must_understand": []})
     legacy_desc = dict(quant_format="rtq1", codebook="mul1", bits_per_weight=3, mul1_multiplier=2212286765)
     changes = {"must_understand": ["rtq1"]}
-    checkpoint(mislabeled, atgq, {"proj": legacy_desc}, legacy=True, changes=changes)
-    swapped_tensors = dict(atgq)
-    swapped_tensors.pop("proj.atgq1")
+    checkpoint(mislabeled, utq, {"proj": legacy_desc}, legacy=True, changes=changes)
+    swapped_tensors = dict(utq)
+    swapped_tensors.pop("proj.utq1")
     swapped_tensors["proj.mul1"] = ("I32", [], struct.pack("<I", 2212286765))
     checkpoint(swapped, swapped_tensors, {"proj": legacy_desc}, legacy=True, changes=changes)
     write(legacy)

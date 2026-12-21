@@ -1,4 +1,4 @@
-"""Independent bitstream and checkpoint fixtures for ATGQ1."""
+"""Independent bitstream and checkpoint fixtures for UTQ1."""
 
 import json
 import struct
@@ -9,14 +9,14 @@ import torch
 
 from _checkpoint import descriptors, write
 
-ASSETS = Path(__file__).parent / "fixtures" / "atgq1"
+ASSETS = Path(__file__).parent / "fixtures" / "utq1"
 RATES = (2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 8)
 DTYPES = {"I16": torch.int16, "I32": torch.int32, "F16": torch.float16,
           "BF16": torch.bfloat16, "F32": torch.float32}
 
 
 def descriptor(rate, scale="fp16"):
-    return dict(quant_format="atgq1", codebook="atgq1_cubic", bits_per_weight=rate,
+    return dict(quant_format="utq1", codebook="utq1_cubic", bits_per_weight=rate,
                 rotation=dict(kind="none", block_size=0, sides="none", scale_dtype=scale))
 
 
@@ -28,16 +28,16 @@ def payload(name, k=16, n=32, rate=6.5, scale="fp16", seed=15, gain=1.0):
     v = torch.tensor(rng.integers(-3, 4, n) / 4, dtype=torch.float32)
     tag = "F16" if scale == "fp16" else "BF16"
     return {name + ".ext.trellis": ("I16", list(tiles.shape), tiles.tobytes()),
-            name + ".atgq1": ("I32", [], b"ATG1"),
+            name + ".utq1": ("I32", [], b"UTQ1"),
             name + ".su": (tag, [k], u.to(DTYPES[tag]).view(torch.int16).numpy().tobytes()),
             name + ".sv": (tag, [n], v.to(DTYPES[tag]).view(torch.int16).numpy().tobytes())}
 
 
 def checkpoint(root, data, leaves, *, legacy=False, tokens=(), changes=None, defaults=None, **kwargs):
-    required = ["atgq1", "custom_rotation", *tokens]
+    required = ["utq1", "custom_rotation", *tokens]
     if any(desc.get("rotation", {}).get("scale_dtype") == "bf16" for desc in leaves.values()):
         required.append("bf16_scales")
-    summary = dict(codebook="mul1" if legacy else "atgq1_cubic", must_understand=sorted(set(required)))
+    summary = dict(codebook="mul1" if legacy else "utq1_cubic", must_understand=sorted(set(required)))
     summary.update(changes or {})
 
     def edit(storage):

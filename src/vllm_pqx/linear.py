@@ -12,7 +12,7 @@ from . import ops, tp_spans
 from ._runtime import env_with_fallback
 from .delegate import load_stacked_bf16
 from .hints import resolve_compute_hint
-from .spec_ext import (ATGQ1_WEIGHT, PAD_TO, QUANT_FORMAT_ATGQ1, QUANT_FORMAT_EXL3, TILE,
+from .spec_ext import (UTQ1_WEIGHT, PAD_TO, QUANT_FORMAT_UTQ1, QUANT_FORMAT_EXL3, TILE,
                        factor_bf16_scales, require)
 
 
@@ -46,8 +46,8 @@ class PqxLinearMethod(LinearMethodBase):
                  partition_modes=None, shard_id_map=None, shard_groups=None):
         self.leaf_specs, self.prefix = leaf_specs, prefix
         self.is_lm_head, self.config = is_lm_head, config
-        self._atgq1 = any(s.quant_format == QUANT_FORMAT_ATGQ1 for s in leaf_specs)
-        self._atgq_pool = (config._atgq_pool if config else ops.Atgq1WorkspacePool()) if self._atgq1 else None
+        self._utq1 = any(s.quant_format == QUANT_FORMAT_UTQ1 for s in leaf_specs)
+        self._utq_pool = (config._utq_pool if config else ops.Utq1WorkspacePool()) if self._utq1 else None
         self._virtual_out = 0
         self.partition_modes, self.shard_groups = partition_modes, shard_groups
         self.shard_id_map = {"q": 0, "k": 1, "v": 2, None: 0} | (shard_id_map or {})
@@ -89,10 +89,10 @@ class PqxLinearMethod(LinearMethodBase):
         segments = tp_spans.partition_segments(full_widths, modes, rank, size, num_kv_head_replicas=replicas)
         total = sum(full_widths)
         full = (self.d, total) if dim else (total, n)
-        if spec.quant_format in (QUANT_FORMAT_ATGQ1, "bf16"):
+        if spec.quant_format in (QUANT_FORMAT_UTQ1, "bf16"):
             require(spec.logical_shape == full, f"{spec.name} shape does not match {full}")
-            if spec.quant_format == QUANT_FORMAT_ATGQ1:
-                return dim, tp_spans.atgq1_ranges(segments)
+            if spec.quant_format == QUANT_FORMAT_UTQ1:
+                return dim, tp_spans.utq1_ranges(segments)
             require(dim == 1, f"{spec.name} BF16 stack needs column or replicated output")
             return dim, tuple((first, first + width) for first, width in tp_spans.coalesce_segments(segments))
 
@@ -118,7 +118,7 @@ class PqxLinearMethod(LinearMethodBase):
         global_width = getattr(layer, "org_vocab_size", output_size)
         require(leaf.logical_shape == (self.d, global_width)
                 and getattr(layer, "num_embeddings", global_width) == global_width,
-                f"{self.prefix} invalid ATGQ1 vocabulary shape or added vocabulary")
+                f"{self.prefix} invalid UTQ1 vocabulary shape or added vocabulary")
         shard = getattr(layer, "shard_indices", None)
         if shard is None:
             require(getattr(layer, "tp_size", 1) == 1, f"{self.prefix} missing original vocabulary shard bounds")
@@ -127,7 +127,7 @@ class PqxLinearMethod(LinearMethodBase):
             start, end = shard.org_vocab_start_index, shard.org_vocab_end_index
         require(type(start) is int and type(end) is int and 0 <= start <= end <= global_width
                 and start % TILE == end % TILE == 0 and end - start <= local_width,
-                f"{self.prefix} invalid or unaligned ATGQ1 vocabulary shard")
+                f"{self.prefix} invalid or unaligned UTQ1 vocabulary shard")
         self._virtual_out = local_width - (end - start)
         return end - start, (1, ((start, end),))
 
@@ -137,7 +137,7 @@ class PqxLinearMethod(LinearMethodBase):
         padding = getattr(layer, "padding_size", 0)
         if self.is_lm_head and hasattr(layer, "num_embeddings_padded"):
             padding = layer.num_embeddings_padded - layer.num_embeddings
-        if padding and not (self._atgq1 and self.is_lm_head):
+        if padding and not (self._utq1 and self.is_lm_head):
             raise ValueError(f"{self.prefix} unsupported padding_size={padding}")
         widths = tuple(output_partition_sizes)
         require(widths and all(type(n) is int and n > 0 for n in (input_size_per_partition, *widths)),
@@ -165,7 +165,7 @@ class PqxLinearMethod(LinearMethodBase):
         full = tuple((self.d if mode == "row" else n) * tp_spans.partition_count(mode, size, replicas)
                      for n, mode in zip(widths, modes))
         groups = self.shard_groups
-        if groups is not None or leaves < count or self._atgq1 and count > 1:
+        if groups is not None or leaves < count or self._utq1 and count > 1:
             self._check_outputs(layer, widths, full, modes, size, replicas)
         if groups is not None or leaves < count:
             require("row" not in modes, f"{self.prefix} row partition cannot split fused outputs")
@@ -184,7 +184,7 @@ class PqxLinearMethod(LinearMethodBase):
             if ops.is_extended_half_rate(s):
                 ops.require_ext_rates_dims(self.in_pad, n)
             group = groups[i]
-            if self._atgq1 and self.is_lm_head:
+            if self._utq1 and self.is_lm_head:
                 local, bounds = self._head_partition(layer, n, output_size)
                 self.ns = (local,)
                 self.slices.append(bounds)
@@ -236,41 +236,41 @@ class PqxLinearMethod(LinearMethodBase):
                 layer.loaded_shard_ids.setdefault(norm, set()).update(ids)
         return weight_loader
 
-    def _bind_atgq(self, layer):
-        self._device = layer.atgq1_trellis.device
+    def _bind_utq(self, layer):
+        self._device = layer.utq1_trellis.device
         self._is_cuda = self._device.type == "cuda"
         # Also check ranks with an empty original-vocabulary shard.
-        ops.get_atgq_ext(self._device)
-        self._atgq_handle = None
-        self._atgq_slots = []
-        self._atgq_width = 0
+        ops.get_utq_ext(self._device)
+        self._utq_handle = None
+        self._utq_slots = []
+        self._utq_width = 0
         legacy_width = 0
         planes = []
         for i, (s, n) in enumerate(zip(self.leaf_specs, self.ns)):
-            if s.quant_format == QUANT_FORMAT_ATGQ1:
-                self._atgq_slots.append(("atgq1", self._atgq_width, self._atgq_width + n, None))
-                self._atgq_width += n
+            if s.quant_format == QUANT_FORMAT_UTQ1:
+                self._utq_slots.append(("utq1", self._utq_width, self._utq_width + n, None))
+                self._utq_width += n
                 if n:
                     planes.append((*[getattr(layer, f"_pqx_{p}_{i}") for p in ("trellis", "suh", "svh")], s.plan.k2))
             elif s.quant_format == "bf16":
-                self._atgq_slots.append(("bf16", 0, n, getattr(layer, f"_pqx_weight_{i}")))
+                self._utq_slots.append(("bf16", 0, n, getattr(layer, f"_pqx_weight_{i}")))
             else:
-                self._atgq_slots.append(("legacy", legacy_width, legacy_width + n, None))
+                self._utq_slots.append(("legacy", legacy_width, legacy_width + n, None))
                 legacy_width += n
         if planes:
-            _, rows = ops.atgq1_capture_bounds()
-            self._atgq_handle = ops.prepare_atgq1_linear(*zip(*planes), self._atgq_pool, rows=rows, head=self.is_lm_head)
-            x = layer.atgq1_trellis.new_zeros((min(rows, self._atgq_handle.info["m_gemv"] + 1), self.d),
+            _, rows = ops.utq1_capture_bounds()
+            self._utq_handle = ops.prepare_utq1_linear(*zip(*planes), self._utq_pool, rows=rows, head=self.is_lm_head)
+            x = layer.utq1_trellis.new_zeros((min(rows, self._utq_handle.info["m_gemv"] + 1), self.d),
                                              dtype=self.params_dtype)
-            with self._atgq_pool.suppress_dispatch():
+            with self._utq_pool.suppress_dispatch():
                 for warm in (x[:1], x):
-                    ops.pqx_atgq1_linear_fwd(warm, self._atgq_handle.plan_id, self._atgq_width, False, None)
+                    ops.pqx_utq1_linear_fwd(warm, self._utq_handle.plan_id, self._utq_width, False, None)
                 if self.is_lm_head:
                     ids = x.new_zeros((1,), dtype=torch.int32)
-                    ops.pqx_atgq1_columns_fwd(x[:1], ids, self._atgq_handle.plan_id, False, None)
-                    ops.pqx_atgq1_tiles_fwd(ids, self._atgq_handle.plan_id, self.d)
-        layer._pqx_atgq1_plans = (self._atgq_handle,) if self._atgq_handle else ()
-        layer._pqx_atgq1_workspace = self._atgq_pool
+                    ops.pqx_utq1_columns_fwd(x[:1], ids, self._utq_handle.plan_id, False, None)
+                    ops.pqx_utq1_tiles_fwd(ids, self._utq_handle.plan_id, self.d)
+        layer._pqx_utq1_plans = (self._utq_handle,) if self._utq_handle else ()
+        layer._pqx_utq1_workspace = self._utq_pool
         ops.register_custom_ops()
 
     def process_weights_after_loading(self, layer):
@@ -282,20 +282,20 @@ class PqxLinearMethod(LinearMethodBase):
             raise ValueError(f"{self.prefix} missing shards {missing}")
         if self.config:
             self.config.verify_complete_consumption()
-        if self._atgq1:
-            require(not getattr(layer, "_pqx_atgq1_plans", ()), f"{self.prefix} ATGQ1 requires a fresh layer binding")
-            self._bind_atgq(layer)
+        if self._utq1:
+            require(not getattr(layer, "_pqx_utq1_plans", ()), f"{self.prefix} UTQ1 requires a fresh layer binding")
+            self._bind_utq(layer)
         self.plan, exts = [], []
         peak, start = None, 0
-        device = self._device = (layer.atgq1_trellis if self._atgq1 else layer.trellis).device
+        device = self._device = (layer.utq1_trellis if self._utq1 else layer.trellis).device
         bf16 = self.params_dtype == torch.bfloat16
         safe = bf16 and self.rescale_mode == "auto"
         self._legacy_dispatch = []
         routes = []
         for i, (s, n) in enumerate(zip(self.leaf_specs, self.ns)):
-            if s.quant_format == QUANT_FORMAT_ATGQ1:
+            if s.quant_format == QUANT_FORMAT_UTQ1:
                 if n:
-                    routes.append(("atgq1", "native"))
+                    routes.append(("utq1", "native"))
                 continue
             if s.quant_format == "bf16":
                 if n:
@@ -347,7 +347,7 @@ class PqxLinearMethod(LinearMethodBase):
                 codec = "mul1" if s.quant_format == QUANT_FORMAT_EXL3 else s.quant_format
                 route = "native" if path == "fused" or path in _RATES_PATHS else "fallback"
                 routes.append((codec, route))
-                if self._atgq1:
+                if self._utq1:
                     self._legacy_dispatch.append((codec, route))
             start += n
         top = None if peak is None else peak.amax().clamp(min=1.0)
@@ -477,38 +477,38 @@ class PqxLinearMethod(LinearMethodBase):
             raise ValueError(f"{self.prefix} expected input on {self._device}, got {x.device}")
         shape = x.shape
         x = x.reshape(-1, self.d)
-        out = self._apply_atgq(x, bias) if self._atgq1 else self._apply_legacy(x, bias)
+        out = self._apply_utq(x, bias) if self._utq1 else self._apply_legacy(x, bias)
         return out.reshape(*shape[:-1], out.shape[-1])
 
-    def _apply_atgq(self, x, bias):
+    def _apply_utq(self, x, bias):
         compiling = torch.compiler.is_compiling()
         kernel = torch.ops.vllm if compiling else ops
-        if self._atgq_handle is None:
+        if self._utq_handle is None:
             return x.new_zeros((x.shape[0], self._virtual_out))
-        pure_atgq = self._atgq_width == sum(self.ns)
+        pure_utq = self._utq_width == sum(self.ns)
         fused_bias, tail_bias = None, bias
-        if pure_atgq and bias is not None:
-            eff_bias = bias[:self._atgq_width] if self._virtual_out else bias
-            if (eff_bias.dtype == x.dtype and eff_bias.shape == (self._atgq_width,)
+        if pure_utq and bias is not None:
+            eff_bias = bias[:self._utq_width] if self._virtual_out else bias
+            if (eff_bias.dtype == x.dtype and eff_bias.shape == (self._utq_width,)
                     and eff_bias.device == self._device
                     and (compiling or (not eff_bias.is_neg() and not eff_bias.is_conj()))):
                 fused_bias, tail_bias = eff_bias, None
-        grouped = kernel.pqx_atgq1_linear_fwd(x, self._atgq_handle.plan_id, self._atgq_width, False, fused_bias)
-        if pure_atgq:
+        grouped = kernel.pqx_utq1_linear_fwd(x, self._utq_handle.plan_id, self._utq_width, False, fused_bias)
+        if pure_utq:
             out = grouped
         else:
             legacy = self._apply_legacy(x, None) if self.plan else None
             if not compiling:
                 for codec, route in self._legacy_dispatch:
-                    self._atgq_pool.record(codec, route)
+                    self._utq_pool.record(codec, route)
             slots = []
-            for codec, start, end, weight in self._atgq_slots:
+            for codec, start, end, weight in self._utq_slots:
                 if codec == "bf16":
                     slots.append(nn.functional.linear(x, weight))
                     if not compiling:
-                        self._atgq_pool.record(codec, "plain")
+                        self._utq_pool.record(codec, "plain")
                 else:
-                    value = grouped if codec == "atgq1" else legacy
+                    value = grouped if codec == "utq1" else legacy
                     slots.append(value[:, start:end])
             if compiling:
                 out = torch.cat(slots, dim=-1)
@@ -519,32 +519,32 @@ class PqxLinearMethod(LinearMethodBase):
                     out[:, start:start + width].copy_(slot)
                     start += width
         if tail_bias is not None:
-            out = out + (tail_bias[:self._atgq_width] if self._virtual_out else tail_bias)
+            out = out + (tail_bias[:self._utq_width] if self._virtual_out else tail_bias)
         return nn.functional.pad(out, (0, self._virtual_out)) if self._virtual_out else out
 
-    def _check_atgq_head(self, layer, ids, ndim):
-        require(self._atgq1 and self.is_lm_head and self._ready and layer._pqx_ready,
-                f"{self.prefix} selective decode requires a ready ATGQ1 head")
+    def _check_utq_head(self, layer, ids, ndim):
+        require(self._utq1 and self.is_lm_head and self._ready and layer._pqx_ready,
+                f"{self.prefix} selective decode requires a ready UTQ1 head")
         require(ids.device == self._device and ids.dtype == torch.int32 and ids.ndim in ndim,
-                f"{self.prefix} invalid ATGQ1 selection IDs")
+                f"{self.prefix} invalid UTQ1 selection IDs")
 
     def decode_tiles(self, layer, tile_ids):
-        self._check_atgq_head(layer, tile_ids, (1,))
-        if self._atgq_handle is None:
+        self._check_utq_head(layer, tile_ids, (1,))
+        if self._utq_handle is None:
             return tile_ids.new_zeros((tile_ids.shape[0], self.d, TILE), dtype=torch.half)
         kernel = torch.ops.vllm if torch.compiler.is_compiling() else ops
-        return kernel.pqx_atgq1_tiles_fwd(tile_ids, self._atgq_handle.plan_id, self.d)
+        return kernel.pqx_utq1_tiles_fwd(tile_ids, self._utq_handle.plan_id, self.d)
 
     def apply_selected(self, layer, x, local_ids, bias=None):
-        self._check_atgq_head(layer, local_ids, (1, 2))
+        self._check_utq_head(layer, local_ids, (1, 2))
         require(x.ndim == 2 and x.shape[-1] == self.d and x.dtype == self.params_dtype and x.device == self._device
                 and (local_ids.ndim == 1 or local_ids.shape[0] == x.shape[0]), f"{self.prefix} invalid selection shape")
-        if self._atgq_handle is None:
+        if self._utq_handle is None:
             return x.new_full((x.shape[0], local_ids.shape[-1]), float("-inf"))
         if bias is not None and self._virtual_out:
-            bias = bias[:self._atgq_width]
+            bias = bias[:self._utq_width]
         kernel = torch.ops.vllm if torch.compiler.is_compiling() else ops
-        return kernel.pqx_atgq1_columns_fwd(x, local_ids, self._atgq_handle.plan_id, False, bias)
+        return kernel.pqx_utq1_columns_fwd(x, local_ids, self._utq_handle.plan_id, False, bias)
 
     def _apply_legacy(self, x, bias):
         if self._need_pad:

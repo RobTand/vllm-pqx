@@ -13,28 +13,28 @@ from types import MappingProxyType
 from . import ring
 from .delegate import DelegateKey
 from .spec_ext import (
-    ALLOWED_HEADER_ALIGNS, ALLOWED_TENSOR_ALIGNS, ATGQ1_CODEBOOK, ATGQ1_MARKER, ATGQ1_WEIGHT, CODEBOOK, CODEBOOKS, COMPAT_PQX,
+    ALLOWED_HEADER_ALIGNS, ALLOWED_TENSOR_ALIGNS, UTQ1_CODEBOOK, UTQ1_MARKER, UTQ1_WEIGHT, CODEBOOK, CODEBOOKS, COMPAT_PQX,
     COMPAT_QUANT_METHOD, COMPAT_STRICT, DEFAULT_NATIVE_ROTATION, DEFAULT_TRELLIS_ROTATION,
     FLOAT_DTYPES, FORMAT_VERSION, HALF_MASK, LEAF_TRELLIS_FORMATS, MUL1_MULTIPLIER,
-    NATIVE_FORMATS, PAD_TO, QUANT_FORMAT_ATGQ1, QUANT_FORMAT_EXL3, QUANT_FORMAT_MUL1, QUANT_FORMAT_RTQ1,
+    NATIVE_FORMATS, PAD_TO, QUANT_FORMAT_UTQ1, QUANT_FORMAT_EXL3, QUANT_FORMAT_MUL1, QUANT_FORMAT_RTQ1,
     QUANT_FORMAT_RTQ2, QUANT_METHOD, QUANT_METHODS, RESERVED_MUST_UNDERSTAND_TOKENS,
     SIDECAR_NGRAM, STRICT_DTYPES, TILE, TORCH_TO_WIRE_DTYPE, WIRE_WIDTH, extract_leaf_suffix, is_pad_key,
     native_rotation_tokens, read_header, read_metadata, require, rotation_tokens, split_tensor_key,
-    valid_shape, validate_atgq1_leaf, validate_extended_tokens, validate_native_leaf, validate_pad_tensors,
+    valid_shape, validate_utq1_leaf, validate_extended_tokens, validate_native_leaf, validate_pad_tensors,
     validate_period16_mask, validate_trellis_ext_leaf, validate_trellis_layout,
 )
 
 SUPPORTED_TOKENS = frozenset({"pad_tensors", "per_expert_mixed_k", "native_fp8_fp4",
-                              "custom_rotation", "bf16_scales", "rtq1", "extended_half_rates", "atgq1", "split_gate_up_k"})
+                              "custom_rotation", "bf16_scales", "rtq1", "extended_half_rates", "utq1", "split_gate_up_k"})
 SIDECAR_ONLY_KEYS = frozenset({"tensor_storage", "leaf_defaults", "leaf_overrides"})
-_ATGQ1_SUMMARY_KEYS = frozenset({
+_UTQ1_SUMMARY_KEYS = frozenset({
     "quant_method", "format_version", "compat_profile", "bits", "codebook", "must_understand", "version",
     "head_bits", "out_scales", "mtp_bits", "rotation_defaults", "shard_alignment", "compute_hint",
     "ngram_sidecars", "excluded_components",
 }) | SIDECAR_ONLY_KEYS
 SIDECAR_CONFIG_NAMES = ("quantization_config.json", "quantization_config.json.zst", "quantization_config.json.gz")
 _EXPERT_LEAF = re.compile(r"((?:.*\.)?experts)\.([0-9]+)\.(.*)")
-_MARKERS = {".mul1": struct.pack("<I", MUL1_MULTIPLIER), ".atgq1": struct.pack("<I", ATGQ1_MARKER)}
+_MARKERS = {".mul1": struct.pack("<I", MUL1_MULTIPLIER), ".utq1": struct.pack("<I", UTQ1_MARKER)}
 _MARKER_DESC = {"dtype": "I32", "shape": [], "n_bytes": 4}
 _MARKER_PREAD_WORKERS = 16
 _MARKER_PREAD_MIN_MARKERS = 256
@@ -50,7 +50,7 @@ COMPONENT_PATTERN = r"^[^\s\x00-\x1f\x7f.*?\[\]]+(?:\.[^\s\x00-\x1f\x7f.*?\[\]]+
 _RESERVED_SUFFIXES = frozenset({
     "weight", "bias", "trellis", "suh", "svh", "su", "sv", "mul1", "signs", "weight_packed",
     "weight_scale", "weight_scale_inv", "input_scale", "input_global_scale", "weight_global_scale",
-    "head_bias", "head_offsets", "head_vocab_sizes", "layer_multipliers", QUANT_FORMAT_ATGQ1, ATGQ1_WEIGHT,
+    "head_bias", "head_offsets", "head_vocab_sizes", "layer_multipliers", QUANT_FORMAT_UTQ1, UTQ1_WEIGHT,
 })
 
 
@@ -217,10 +217,10 @@ def validate_raw_quant_config(cfg_qcfg, *, supported_tokens=SUPPORTED_TOKENS):
     tokens = q.get("must_understand", [])
     require(isinstance(tokens, list), "invalid must_understand")
     required = {"rtq2"} if codebook == QUANT_FORMAT_RTQ2 else (
-        {"atgq1", "custom_rotation"} if codebook == ATGQ1_CODEBOOK else set())
-    require("split_gate_up_k" not in tokens or "atgq1" in tokens, "unsupported split_gate_up_k without atgq1")
-    if "atgq1" in tokens:
-        require(q.keys() <= _ATGQ1_SUMMARY_KEYS, f"invalid ATGQ1 metadata fields {q.keys() - _ATGQ1_SUMMARY_KEYS}")
+        {"utq1", "custom_rotation"} if codebook == UTQ1_CODEBOOK else set())
+    require("split_gate_up_k" not in tokens or "utq1" in tokens, "unsupported split_gate_up_k without utq1")
+    if "utq1" in tokens:
+        require(q.keys() <= _UTQ1_SUMMARY_KEYS, f"invalid UTQ1 metadata fields {q.keys() - _UTQ1_SUMMARY_KEYS}")
     if "leaf_defaults" in q:
         leaf_defaults = _object(q["leaf_defaults"], "leaf_defaults")
         require(not {"stored_tensors", "logical_shape"}.intersection(leaf_defaults),
@@ -370,7 +370,7 @@ def _read_shard(path, *, parallel_markers=True):
                 if not (tensor["dtype"] == "U8" and len(tensor["shape"]) == 1):
                     raise ValueError(f"invalid pad {key}")
                 pads.append((cursor, key, tensor["n_bytes"]))
-            if key.endswith((".mul1", ".atgq1")):
+            if key.endswith((".mul1", ".utq1")):
                 if tensor != _MARKER_DESC:
                     raise ValueError(f"{key} invalid marker descriptor")
                 markers.append((cursor, key, _MARKERS[key[key.rfind("."):]]))
@@ -554,14 +554,14 @@ def _trellis(leaf, meta, parts):
     leaf.needs_ext_trellis_deferred = True
 
 
-def _atgq1(leaf, meta, parts):
+def _utq1(leaf, meta, parts):
     name = leaf.name
     require(meta.keys() <= {"quant_format", "codebook", "bits_per_weight", "rotation", "tile_words",
-                            "logical_shape", "stored_tensors", "compute_hint"}, f"{name} invalid atgq1 fields")
-    require(meta.get("codebook") == ATGQ1_CODEBOOK, f"{name} invalid atgq1 codebook")
+                            "logical_shape", "stored_tensors", "compute_hint"}, f"{name} invalid utq1 fields")
+    require(meta.get("codebook") == UTQ1_CODEBOOK, f"{name} invalid utq1 codebook")
     require(all(key not in meta or meta[key] is not None for key in ("logical_shape", "tile_words")),
-            f"{name} null atgq1 logical_shape or tile_words")
-    plan = leaf.plan = validate_atgq1_leaf(name, parts, leaf.bits_per_weight, leaf.rotation,
+            f"{name} null utq1 logical_shape or tile_words")
+    plan = leaf.plan = validate_utq1_leaf(name, parts, leaf.bits_per_weight, leaf.rotation,
                                           logical=meta.get("logical_shape"), tile_words=meta.get("tile_words"))
     leaf.logical_shape = leaf.in_pad, leaf.out_pad = (plan.in_features, plan.out_features)
     leaf.trellis_suffix, leaf.su_suffix, leaf.sv_suffix = "ext.trellis", "su", "sv"
@@ -662,7 +662,7 @@ def _leaf(name, meta, q, tensors, sidecars, required, auxiliary, *, defaults=Non
     if not trellis and "period16_mask" in meta:
         raise ValueError(f"{name} period16_mask requires trellis")
     trellis_rot, native_rot, hint = defaults or _leaf_defaults(q)
-    rot = {} if fmt == QUANT_FORMAT_ATGQ1 else trellis_rot if trellis else native_rot
+    rot = {} if fmt == QUANT_FORMAT_UTQ1 else trellis_rot if trellis else native_rot
     rot = rot | _object(meta["rotation"], f"{name} rotation") if "rotation" in meta else rot.copy()
     hints = (hint | _object(meta["compute_hint"], f"{name} compute_hint") if "compute_hint" in meta
              else hint.copy())
@@ -685,8 +685,8 @@ def _leaf(name, meta, q, tensors, sidecars, required, auxiliary, *, defaults=Non
         plan = leaf.plan = validate_native_leaf(name, fmt, parts, *layout, rot)
         leaf.delegate_key = DelegateKey(fmt, *layout, plan.weight_scale_name, plan.has_input_global_scale)
         required.update(plan.required_tokens)
-    elif fmt == QUANT_FORMAT_ATGQ1:
-        required.update(_atgq1(leaf, meta, parts))
+    elif fmt == QUANT_FORMAT_UTQ1:
+        required.update(_utq1(leaf, meta, parts))
     elif trellis:
         _trellis(leaf, meta, parts)
     else:
@@ -695,7 +695,7 @@ def _leaf(name, meta, q, tensors, sidecars, required, auxiliary, *, defaults=Non
 
 
 def _cohorts(leaves, required):
-    rates, pairs, cohorts, atgq_groups = {}, {}, {}, set()
+    rates, pairs, cohorts, utq_groups = {}, {}, {}, set()
     roles = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2", "w1": "w1", "w2": "w2", "w3": "w3"}
     for name, leaf in leaves.items():
         if "experts." not in name:
@@ -706,8 +706,8 @@ def _cohorts(leaves, required):
         group, number, proj = expert.groups()
         require(proj in roles, f"{name} unknown expert projection")
         proj = roles[proj]
-        if leaf.quant_format == QUANT_FORMAT_ATGQ1:
-            atgq_groups.add(group)
+        if leaf.quant_format == QUANT_FORMAT_UTQ1:
+            utq_groups.add(group)
         if leaf.quant_format in LEAF_TRELLIS_FORMATS:
             cohorts[name] = (group, proj)
             rates.setdefault((group, proj), set()).add(leaf.bits_per_weight)
@@ -715,7 +715,7 @@ def _cohorts(leaves, required):
                 pairs.setdefault((group, int(number)), set()).add(leaf.bits_per_weight)
     for (group, _), values in pairs.items():
         if len(values) > 1:
-            require(group in atgq_groups, f"{group} unsupported split_gate_up_k without atgq1")
+            require(group in utq_groups, f"{group} unsupported split_gate_up_k without utq1")
             required.add("split_gate_up_k")
     mixed = {name for name, cohort in cohorts.items() if len(rates[cohort]) > 1}
     if mixed:
@@ -769,7 +769,7 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
     grouped = {}
     for key, tensor in physical.items():
         name, suffix = split_tensor_key(key)
-        require(suffix != ATGQ1_WEIGHT, f"{key} reserved internal tensor suffix")
+        require(suffix != UTQ1_WEIGHT, f"{key} reserved internal tensor suffix")
         grouped.setdefault(name, {})[key] = tensor
     require(grouped, "no non-pad physical leaves")
     storage = _storage(q, grouped, shards)
@@ -785,9 +785,9 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
               for n, t in storage.items()}
     formats = {leaf.quant_format for leaf in leaves.values()} & LEAF_TRELLIS_FORMATS
     summary_book = q.get("codebook", CODEBOOK)
-    if QUANT_FORMAT_ATGQ1 in formats or summary_book == ATGQ1_CODEBOOK:
-        expected = ATGQ1_CODEBOOK if formats == {QUANT_FORMAT_ATGQ1} else CODEBOOK
-        require(summary_book == expected, f"atgq1 checkpoint requires summary codebook {expected}")
+    if QUANT_FORMAT_UTQ1 in formats or summary_book == UTQ1_CODEBOOK:
+        expected = UTQ1_CODEBOOK if formats == {QUANT_FORMAT_UTQ1} else CODEBOOK
+        require(summary_book == expected, f"utq1 checkpoint requires summary codebook {expected}")
     profile = q.get("compat_profile", COMPAT_STRICT)
     mixed = _cohorts(leaves, required)
     tokens = q.get("must_understand", [])

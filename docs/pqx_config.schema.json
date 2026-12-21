@@ -35,7 +35,7 @@
         "split_gate_up_k",
         "rtq1",
         "extended_half_rates",
-        "atgq1",
+        "utq1",
         "period16_mask",
         "arbitrary_period16_mask",
         "custom_rotation",
@@ -577,13 +577,13 @@
       ],
       "unevaluatedProperties": false
     },
-    "atgq1Leaf": {
+    "utq1Leaf": {
       "type": "object",
       "additionalProperties": false,
       "required": ["quant_format", "codebook", "bits_per_weight", "rotation"],
       "properties": {
-        "quant_format": { "const": "atgq1" },
-        "codebook": { "const": "atgq1_cubic" },
+        "quant_format": { "const": "utq1" },
+        "codebook": { "const": "utq1_cubic" },
         "bits_per_weight": { "enum": [2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 8] },
         "tile_words": { "enum": [32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 128] },
         "logical_shape": {
@@ -605,14 +605,14 @@
         },
         "compute_hint": { "$ref": "#/$defs/computeHint" },
         "stored_tensors": {
-          "propertyNames": { "pattern": "\\.(ext\\.trellis|atgq1|su|sv|bias)$" },
+          "propertyNames": { "pattern": "\\.(ext\\.trellis|utq1|su|sv|bias)$" },
           "additionalProperties": { "$ref": "#/$defs/strictStoredTensor" }
         }
       }
     },
     "quantFormat": {
       "enum": [
-        "mul1", "exl3", "rtq1", "rtq2", "atgq1", "mul1_ring",
+        "mul1", "exl3", "rtq1", "rtq2", "utq1", "mul1_ring",
         "fp8_e4m3", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "nvfp4",
         "fp16", "bf16"
       ]
@@ -624,7 +624,7 @@
         "quant_format": { "$ref": "#/$defs/quantFormat" },
         "bits_per_weight": { "type": "number", "minimum": 0.5, "maximum": 32, "multipleOf": 0.0625 },
         "mul1_multiplier": { "type": "integer", "const": 2212286765 },
-        "codebook": { "enum": ["mul1", "rtq1", "rtq2", "atgq1_cubic"] },
+        "codebook": { "enum": ["mul1", "rtq1", "rtq2", "utq1_cubic"] },
         "ka": { "type": "integer", "minimum": 0, "maximum": 8 },
         "period16_mask": { "type": "integer", "minimum": 0, "maximum": 65534 },
         "tile_words": { "type": "integer", "minimum": 8, "maximum": 128 },
@@ -676,8 +676,8 @@
           "then": { "$ref": "#/$defs/rtq2Leaf" }
         },
         {
-          "if": { "properties": { "quant_format": { "const": "atgq1" } }, "required": ["quant_format"] },
-          "then": { "$ref": "#/$defs/atgq1Leaf" }
+          "if": { "properties": { "quant_format": { "const": "utq1" } }, "required": ["quant_format"] },
+          "then": { "$ref": "#/$defs/utq1Leaf" }
         },
         {
           "if": { "properties": { "quant_format": { "const": "mul1_ring" } }, "required": ["quant_format"] },
@@ -775,7 +775,7 @@
         },
         "codebook": {
           "type": "string",
-          "enum": ["mul1", "rtq1", "rtq2", "atgq1_cubic"]
+          "enum": ["mul1", "rtq1", "rtq2", "utq1_cubic"]
         },
         "out_scales": {
           "type": "string",
@@ -878,16 +878,16 @@
           }
         },
         {
-          "if": { "properties": { "must_understand": { "contains": { "const": "atgq1" } } } },
+          "if": { "properties": { "must_understand": { "contains": { "const": "utq1" } } } },
           "then": { "not": { "required": ["calibration"] } }
         },
         {
-          "if": { "properties": { "codebook": { "const": "atgq1_cubic" } }, "required": ["codebook"] },
+          "if": { "properties": { "codebook": { "const": "utq1_cubic" } }, "required": ["codebook"] },
           "then": {
             "properties": {
               "must_understand": {
                 "allOf": [
-                  { "contains": { "const": "atgq1" } },
+                  { "contains": { "const": "utq1" } },
                   { "contains": { "const": "custom_rotation" } }
                 ]
               }
