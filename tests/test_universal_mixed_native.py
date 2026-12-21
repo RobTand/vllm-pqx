@@ -150,6 +150,7 @@ class StubNativeFpModule:
             "arch": p["arch"],
             "is_uma": p["is_uma"],
             "has_hw_fp4": p["has_hw_fp4"],
+            "has_hw_mxfp4": p["has_hw_mxfp4"],
             "has_hw_fp8": p["has_hw_fp8"],
             "decode_m_threshold": p["decode_m_threshold"],
             "hw_fp8_m_threshold": p["hw_fp8_m_threshold"],
@@ -180,7 +181,8 @@ class StubNativeFpModule:
             if fmt != "fp8_e4m3_channel" or not caps["has_hw_fp8"] or (k % 16) != 0 or (n % 16) != 0:
                 raise RuntimeError(f"native_fp_linear: backend='hw_fp8' unavailable for fmt={fmt}")
         elif backend == "hw_fp4":
-            if fmt not in ("nvfp4", "mxfp4") or not caps["has_hw_fp4"] or (k % 32) != 0 or (n % 16) != 0:
+            hw_ok = (fmt == "nvfp4" and caps["has_hw_fp4"]) or (fmt == "mxfp4" and caps["has_hw_mxfp4"])
+            if not hw_ok or (k % 32) != 0 or (n % 16) != 0:
                 raise RuntimeError(f"native_fp_linear: backend='hw_fp4' unavailable for fmt={fmt}")
         self.calls.append((fmt, x.shape[0], backend))
         w_ref = dequant_native_reference(_key_for_abi(fmt, scale_strategy), weight, weight_scale, weight_global_scale)
@@ -324,17 +326,17 @@ def _tensors_from_payload(data: dict) -> dict[str, torch.Tensor]:
 # 1. Hardware-Maximal Dispatch Matrix across all 8 silicon profiles
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("arch,want_fp4_pre,want_fp8_ch_pre,want_uma", [
-    ("sm_121a", "hw_fp4", "hw_fp8", True),
-    ("sm_120", "hw_fp4", "hw_fp8", False),
-    ("sm_89", "dequant_blas", "hw_fp8", False),
-    ("sm_86", "dequant_blas", "dequant_blas", False),
-    ("sm_80", "dequant_blas", "dequant_blas", False),
-    ("gfx1201", "dequant_blas", "hw_fp8", False),
-    ("gfx1151", "dequant_blas", "dequant_blas", True),
-    ("apple_metal", "dequant_blas", "dequant_blas", True),
+@pytest.mark.parametrize("arch,want_nvfp4_pre,want_mxfp4_pre,want_fp8_ch_pre,want_uma", [
+    ("sm_121a", "hw_fp4", "dequant_blas", "hw_fp8", True),
+    ("sm_120", "hw_fp4", "hw_fp4", "hw_fp8", False),
+    ("sm_89", "dequant_blas", "dequant_blas", "hw_fp8", False),
+    ("sm_86", "dequant_blas", "dequant_blas", "dequant_blas", False),
+    ("sm_80", "dequant_blas", "dequant_blas", "dequant_blas", False),
+    ("gfx1201", "dequant_blas", "dequant_blas", "hw_fp8", False),
+    ("gfx1151", "dequant_blas", "dequant_blas", "dequant_blas", True),
+    ("apple_metal", "dequant_blas", "dequant_blas", "dequant_blas", True),
 ])
-def test_dispatch_matrix_with_native_fp(arch, want_fp4_pre, want_fp8_ch_pre, want_uma):
+def test_dispatch_matrix_with_native_fp(arch, want_nvfp4_pre, want_mxfp4_pre, want_fp8_ch_pre, want_uma):
     profile = profile_for_arch(arch, has_native_fp=True)
     assert profile.is_uma is want_uma
     nv4 = plan_native_dispatch(DelegateKey("nvfp4", "tensor_group", 16), profile)
@@ -346,30 +348,30 @@ def test_dispatch_matrix_with_native_fp(arch, want_fp4_pre, want_fp8_ch_pre, wan
     for plan in (nv4, mx4, fp8c, fp8b, mx8):
         assert plan.decode_backend == "gemv"
         assert plan.decode_m_threshold == 8
-    assert nv4.prefill_backend == want_fp4_pre
-    assert mx4.prefill_backend == want_fp4_pre
+    assert nv4.prefill_backend == want_nvfp4_pre
+    assert mx4.prefill_backend == want_mxfp4_pre
     assert fp8c.prefill_backend == want_fp8_ch_pre
     # P1-1: WS-16 hw_fp8_gemm_into accepts fp8_e4m3_channel only; block FP8 and MXFP8 route to dequant_blas.
     assert fp8b.prefill_backend == "dequant_blas"
     assert mx8.prefill_backend == "dequant_blas"
 
 
-@pytest.mark.parametrize("arch,admits_fp4,admits_fp8", [
-    ("sm_121a", True, True),
-    ("sm_120", True, True),
-    ("sm_89", False, True),
-    ("sm_86", False, False),
-    ("sm_80", False, False),
-    ("gfx1201", False, True),
-    ("gfx1151", False, False),
-    ("apple_metal", False, False),
+@pytest.mark.parametrize("arch,admits_nvfp4,admits_mxfp4,admits_fp8", [
+    ("sm_121a", True, False, True),
+    ("sm_120", True, True, True),
+    ("sm_89", False, False, True),
+    ("sm_86", False, False, False),
+    ("sm_80", False, False, False),
+    ("gfx1201", False, False, True),
+    ("gfx1151", False, False, False),
+    ("apple_metal", False, False, False),
 ])
-def test_dispatch_fail_closed_without_native_fp(arch, admits_fp4, admits_fp8):
+def test_dispatch_fail_closed_without_native_fp(arch, admits_nvfp4, admits_mxfp4, admits_fp8):
     profile = profile_for_arch(arch, has_native_fp=False)
     for key, ok in (
-        (DelegateKey("nvfp4", "tensor_group", 16), admits_fp4),
-        (DelegateKey("mxfp4", "group", 32), admits_fp4),
-        (DelegateKey("mxfp8_e4m3", "group", 32), admits_fp4),
+        (DelegateKey("nvfp4", "tensor_group", 16), admits_nvfp4),
+        (DelegateKey("mxfp4", "group", 32), admits_mxfp4),
+        (DelegateKey("mxfp8_e4m3", "group", 32), admits_mxfp4),
         (DelegateKey("fp8_e4m3", "channel"), admits_fp8),
         (DelegateKey("fp8_e4m3", "block", None, (128, 128), "weight_scale_inv"), admits_fp8),
     ):
@@ -979,10 +981,13 @@ def test_p0_3_and_p1_8_stream_workspace_pool_and_capture_guards(runtime, tmp_pat
         ids = torch.zeros((4, 1), dtype=torch.int64)
         w = torch.ones((4, 1), dtype=torch.float32)
 
-        # Simulate capture: Bucket C must refuse fail-closed; Bucket B forces decode and allocates graph-owned work!
+        # Simulate capture: Bucket C must refuse fail-closed BEFORE running Bucket B;
+        # Bucket B forces decode and allocates graph-owned work!
         monkeypatch.setattr(ops, "_capturing", lambda _x: True)
+        method._native_fp_plan.calls.clear()
         with pytest.raises(RuntimeError, match="capture-safe"):
             method.apply(layer, x, w, ids)
+        assert method._native_fp_plan.calls == [], "apply() must refuse Bucket C capture before running Bucket B"
         # Call Bucket B directly under capture: must force backend="decode" and leave eager pool untouched.
         method._native_fp_plan.calls.clear()
         method._native_ws_pool._eager.clear()
@@ -1211,17 +1216,27 @@ def test_p1_20_uma_vs_discrete_sm120_sm121_and_mps_selection(monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.version, "hip", None, raising=False)
 
-    # sm_121a without is_integrated attribute -> still authoritative UMA!
+    # sm_121a without is_integrated attribute -> still authoritative UMA, has_hw_fp4=True, has_hw_mxfp4=False!
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda idx: SimpleNamespace(major=12, minor=1))
     with native_fp_override(None):
         p_gb10 = native_dispatch.detect_hardware_profile()
-    assert p_gb10.arch == "sm_121a" and p_gb10.is_uma is True and p_gb10.has_hw_fp4 is True
+    assert (
+        p_gb10.arch == "sm_121a"
+        and p_gb10.is_uma is True
+        and p_gb10.has_hw_fp4 is True
+        and p_gb10.has_hw_mxfp4 is False
+    )
 
-    # sm_120 without is_integrated attribute -> discrete!
+    # sm_120 without is_integrated attribute -> discrete, has_hw_fp4=True, has_hw_mxfp4=True!
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda idx: SimpleNamespace(major=12, minor=0))
     with native_fp_override(None):
         p_5090 = native_dispatch.detect_hardware_profile()
-    assert p_5090.arch == "sm_120" and p_5090.is_uma is False and p_5090.has_hw_fp4 is True
+    assert (
+        p_5090.arch == "sm_120"
+        and p_5090.is_uma is False
+        and p_5090.has_hw_fp4 is True
+        and p_5090.has_hw_mxfp4 is True
+    )
 
     # Implicit MPS: detect_hardware_profile resolves device='mps' BEFORE calling get_native_fp(dev).
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
@@ -1296,3 +1311,372 @@ def test_row_parallel_native_and_gelu_tanh_moe(runtime, tmp_path):
         got_m = method.apply(layer, x, w, ids)
         want_m = _reference_moe_forward(x, ids, w, {0: (rg, ru, rd)}, gated=True, activation="gelu")
         torch.testing.assert_close(got_m, want_m, atol=2e-2, rtol=2e-2)
+
+
+# ---------------------------------------------------------------------------
+# 7. WS-17b Slice A Regression Tests (Live-GPU P1, P1-1 has_hw_mxfp4, P1-8 bind-time)
+# ---------------------------------------------------------------------------
+
+def test_slice_a_delegated_sublayer_matches_compressed_tensors_targets_standalone_and_stacked(runtime, monkeypatch, tmp_path):
+    """Live-GPU P1: _make_delegated_sublayer exposes Linear(ColumnParallelLinear) so stock vLLM
+    CompressedTensorsConfig (targets=['Linear', 'ParallelLMHead']) resolves FP8/NVFP4 on both
+    standalone and stacked slices."""
+    import vllm_pqx.config as config_mod
+
+    sub = native_dispatch._make_delegated_sublayer(128, 64, torch.bfloat16)
+    assert type(sub).__name__ == "Linear"
+    assert isinstance(sub, runtime.linear.LinearBase)
+    assert isinstance(sub, runtime.linear.ColumnParallelLinear)
+    assert sub.output_partition_sizes == [64]
+    assert callable(sub.weight_loader)
+
+    k, n = 128, 128
+    g_data, g_meta, g_ref = _make_fp8_channel("gate_proj", k, n, seed=401)
+    u_data, u_meta, u_ref, _, _ = _make_nvfp4("up_proj", k, n, seed=402)
+    s_data, s_meta, s_ref = _make_fp8_channel("solo_proj", k, n, seed=403)
+    all_data = g_data | u_data | s_data
+
+    def edit(storage):
+        storage["gate_proj"].update(g_meta)
+        storage["up_proj"].update(u_meta)
+        storage["solo_proj"].update(s_meta)
+
+    write(tmp_path, all_data, extended=True, edit=edit, changes=dict(must_understand=["native_fp8_fp4"]))
+    raw = _tensors_from_payload(all_data)
+
+    seen_layers = []
+
+    class StrictCompressedTensorsLinearMethod:
+        def __init__(self, fmt):
+            self.fmt = fmt
+            self.received_weight_loader = False
+
+        def create_weights(self, layer, input_size_per_partition, output_partition_sizes,
+                           input_size, output_size, params_dtype, **extra_weight_attrs):
+            self.received_weight_loader = callable(extra_weight_attrs.get("weight_loader"))
+            wl = extra_weight_attrs.get("weight_loader")
+            out_n = output_partition_sizes[0]
+            if self.fmt == "fp8_e4m3":
+                w = torch.nn.Parameter(torch.empty((out_n, input_size_per_partition), dtype=torch.float8_e4m3fn), requires_grad=False)
+                # Register 1D (N,) scale to also verify (N, 1) -> (N,) channel scale equivalence.
+                sc = torch.nn.Parameter(torch.empty((out_n,), dtype=torch.float32), requires_grad=False)
+                if wl is not None:
+                    w.weight_loader = wl
+                    sc.weight_loader = wl
+                layer.register_parameter("weight", w)
+                layer.register_parameter("weight_scale", sc)
+            else:
+                wp = torch.nn.Parameter(torch.empty((out_n, input_size_per_partition // 2), dtype=torch.uint8), requires_grad=False)
+                sc = torch.nn.Parameter(torch.empty((out_n, input_size_per_partition // 16), dtype=torch.float8_e4m3fn), requires_grad=False)
+                gs = torch.nn.Parameter(torch.empty((1,), dtype=torch.float32), requires_grad=False)
+                if wl is not None:
+                    wp.weight_loader = wl
+                    sc.weight_loader = wl
+                    gs.weight_loader = wl
+                layer.register_parameter("weight_packed", wp)
+                layer.register_parameter("weight_scale", sc)
+                layer.register_parameter("weight_global_scale", gs)
+
+        def process_weights_after_loading(self, layer):
+            layer._processed = True
+
+        def apply(self, layer, x, bias=None):
+            if self.fmt == "fp8_e4m3":
+                w = layer.weight.double() * layer.weight_scale.double().unsqueeze(-1)
+            else:
+                w = dequant_native_reference(
+                    DelegateKey("nvfp4", "tensor_group", 16),
+                    layer.weight_packed, layer.weight_scale, layer.weight_global_scale,
+                )
+            return (x.double() @ w.T).to(x.dtype)
+
+    class StrictTargetMatchingFactory:
+        """Mirrors stock vLLM CompressedTensorsConfig target matching against targets=['Linear', 'ParallelLMHead']."""
+
+        def __init__(self, kind, args):
+            self.kind = kind
+            self.args = args
+
+        def apply_vllm_mapper(self, mapper):
+            pass
+
+        def get_quant_method(self, layer, prefix):
+            assert self.kind == "CompressedTensorsConfig"
+            group = self.args["config_groups"]["native"]
+            targets = set(group["targets"])
+            seen_layers.append((prefix, type(layer).__name__, isinstance(layer, runtime.linear.LinearBase)))
+            if not isinstance(layer, runtime.linear.LinearBase) or type(layer).__name__ not in targets:
+                return runtime.linear.UnquantizedLinearMethod()
+            fmt = "nvfp4" if self.args["format"] == "nvfp4-pack-quantized" else "fp8_e4m3"
+            return StrictCompressedTensorsLinearMethod(fmt)
+
+    # Patch _stock_config so standalone native leaves take the exact production PqxLinearMethod ->
+    # build_native_slice_runner -> _make_delegated_sublayer path as well as stacked layers.
+    monkeypatch.setattr(delegate, "_stock_config", StrictTargetMatchingFactory)
+    monkeypatch.setattr(config_mod, "_stock_config", StrictTargetMatchingFactory)
+
+    with native_fp_override(None), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=False)):
+        cfg = configured(runtime, tmp_path)
+
+        solo = runtime.linear.ColumnParallelLinear()
+        solo.input_size, solo.output_size = k, n
+        m_solo = solo.quant_method = cfg.get_quant_method(solo, "solo_proj")
+        m_solo.create_weights(solo, k, [n], k, n, torch.bfloat16)
+
+        gu = runtime.linear.MergedColumnParallelLinear()
+        m_gu = gu.quant_method = cfg.get_quant_method(gu, "gate_up_proj")
+        m_gu.create_weights(gu, k, [n, n], k, 2 * n, torch.bfloat16)
+
+        for name, val in cfg.get_checkpoint_weight_mapper().apply(raw.items()):
+            prefix, _, kind = name.rpartition(".")
+            if prefix == "solo_proj":
+                p = getattr(solo, kind)
+                p.weight_loader(p, val)
+            else:
+                p = getattr(gu, kind)
+                p.weight_loader(p, val, 0 if prefix == "gate_proj" else 1)
+
+        m_solo.process_weights_after_loading(solo)
+        m_gu.process_weights_after_loading(gu)
+        cfg.verify_complete_consumption(require_writes=True)
+
+        assert all(cls_name == "Linear" and is_lin for _, cls_name, is_lin in seen_layers)
+        assert len(seen_layers) == 3  # solo_proj + gate_proj + up_proj
+        assert solo.quant_method._native_runners[0][1].stock_method.received_weight_loader is True
+        assert all(r.stock_method.received_weight_loader for _, r in gu.quant_method._native_runners)
+
+        gen = torch.Generator().manual_seed(404)
+        x = (torch.randn((4, k), generator=gen) * 0.2).to(torch.bfloat16)
+        torch.testing.assert_close(m_solo.apply(solo, x), (x.double() @ s_ref.T).bfloat16(), atol=1e-2, rtol=1e-2)
+        want_gu = torch.cat([(x.double() @ g_ref.T).bfloat16(), (x.double() @ u_ref.T).bfloat16()], dim=-1)
+        torch.testing.assert_close(m_gu.apply(gu, x), want_gu, atol=1e-2, rtol=1e-2)
+
+
+def test_slice_a_rocm_stock_fp8_falls_back_from_w8a16_to_w8a8_dynamic(runtime, monkeypatch, tmp_path):
+    """Live-GPU P1 (ROCm gfx1201): when stock vLLM W8A16 FP8 has no ScaledMM kernel, retry with
+    dynamic per-token W8A8 FP8 on a fresh Linear(ColumnParallelLinear) sublayer."""
+    import vllm_pqx.config as config_mod
+
+    k, n = 128, 128
+    g_data, g_meta, g_ref = _make_fp8_channel("gate_proj", k, n, seed=411)
+
+    def edit(storage):
+        storage["gate_proj"].update(g_meta)
+
+    write(tmp_path, g_data, extended=True, edit=edit, changes=dict(must_understand=["native_fp8_fp4"]))
+    raw = _tensors_from_payload(g_data)
+
+    seen_schemes = []
+
+    class RocmStockFp8Method:
+        def __init__(self, dynamic_inputs):
+            self.dynamic_inputs = dynamic_inputs
+            # Mirror live CompressedTensorsW8A8Fp8.__init__: captures torch.get_default_dtype() as out_dtype.
+            self.out_dtype = torch.get_default_dtype()
+
+        def create_weights(self, layer, input_size_per_partition, output_partition_sizes,
+                           input_size, output_size, params_dtype, **extra_weight_attrs):
+            assert torch.get_default_dtype() == params_dtype
+            assert layer.orig_dtype == params_dtype
+            if not self.dynamic_inputs:
+                raise ValueError("Failed to find a kernel that can implement the ScaledMM linear layer. Reasons: ")
+            wl = extra_weight_attrs.get("weight_loader")
+            out_n = output_partition_sizes[0]
+            w = torch.nn.Parameter(torch.empty((out_n, input_size_per_partition), dtype=torch.float8_e4m3fn), requires_grad=False)
+            sc = torch.nn.Parameter(torch.empty((out_n, 1), dtype=torch.float32), requires_grad=False)
+            if wl is not None:
+                w.weight_loader = wl
+                sc.weight_loader = wl
+            layer.register_parameter("weight", w)
+            layer.register_parameter("weight_scale", sc)
+
+        def process_weights_after_loading(self, layer):
+            layer._processed = True
+
+        def apply(self, layer, x, bias=None):
+            if self.out_dtype != torch.bfloat16:
+                raise ValueError(f"hipblaslt rowwise _scaled_mm only supports BFloat16 output but got {self.out_dtype}")
+            w = layer.weight.double() * layer.weight_scale.double()
+            return (x.double() @ w.T).to(self.out_dtype)
+
+    class RocmFactory:
+        def __init__(self, kind, args):
+            self.kind = kind
+            self.args = args
+
+        def apply_vllm_mapper(self, mapper):
+            pass
+
+        def get_quant_method(self, layer, prefix):
+            group = self.args["config_groups"]["native"]
+            assert type(layer).__name__ in set(group["targets"])
+            inp = group.get("input_activations")
+            is_dyn = bool(inp and inp.get("dynamic") is True and inp.get("strategy") == "token")
+            seen_schemes.append((prefix, "w8a8_dynamic" if is_dyn else "w8a16"))
+            return RocmStockFp8Method(is_dyn)
+
+    monkeypatch.setattr(delegate, "_stock_config", RocmFactory)
+    monkeypatch.setattr(config_mod, "_stock_config", RocmFactory)
+
+    assert torch.get_default_dtype() == torch.float32
+    with native_fp_override(None), hardware_profile_override(profile_for_arch("gfx1201", has_native_fp=False)):
+        cfg = configured(runtime, tmp_path)
+        layer = runtime.linear.ColumnParallelLinear()
+        layer.input_size, layer.output_size = k, n
+        method = layer.quant_method = cfg.get_quant_method(layer, "gate_proj")
+        method.create_weights(layer, k, [n], k, n, torch.bfloat16)
+        for name, val in cfg.get_checkpoint_weight_mapper().apply(raw.items()):
+            _, _, kind = name.rpartition(".")
+            p = getattr(layer, kind)
+            p.weight_loader(p, val)
+        method.process_weights_after_loading(layer)
+        cfg.verify_complete_consumption(require_writes=True)
+
+        assert torch.get_default_dtype() == torch.float32
+        assert seen_schemes == [("gate_proj.slot_0", "w8a16"), ("gate_proj.slot_0", "w8a8_dynamic")]
+        assert method._native_runners[0][1].stock_method.dynamic_inputs is True
+        assert method._native_runners[0][1].stock_method.out_dtype == torch.bfloat16
+        x = (torch.randn((4, k), generator=torch.Generator().manual_seed(412)) * 0.2).to(torch.bfloat16)
+        torch.testing.assert_close(method.apply(layer, x), (x.double() @ g_ref.T).bfloat16(), atol=1e-2, rtol=1e-2)
+
+
+def test_slice_a_p1_1_gb10_has_hw_fp4_true_and_has_hw_mxfp4_false(monkeypatch):
+    """P1-1: GB10 (sm_121a) tracks has_hw_mxfp4=False separately from has_hw_fp4=True in both
+    SILICON_PROFILES and dynamic native_fp_capabilities discovery."""
+    gb10_contract = SILICON_PROFILES["sm_121a"]
+    assert gb10_contract["has_hw_fp4"] is True
+    assert gb10_contract["has_hw_mxfp4"] is False
+    assert gb10_contract["formats"]["nvfp4"]["prefill"] == "hw_fp4_gemm"
+    assert gb10_contract["formats"]["mxfp4"]["prefill"] == "w4a16_dequant_blas"
+    assert UTQ1_RUNTIME_CONTRACT["native_dispatch"]["hw_fp4_formats"] == ("nvfp4",)
+    assert UTQ1_RUNTIME_CONTRACT["native_dispatch"]["hw_mxfp4_formats"] == ("mxfp4",)
+
+    p_gb10 = profile_for_arch("sm_121a", has_native_fp=True)
+    assert p_gb10.has_hw_fp4 is True and p_gb10.has_hw_mxfp4 is False
+    assert plan_native_dispatch(DelegateKey("nvfp4", "tensor_group", 16), p_gb10).prefill_backend == "hw_fp4"
+    assert plan_native_dispatch(DelegateKey("mxfp4", "group", 32), p_gb10).prefill_backend == "dequant_blas"
+
+    # Dynamic native_fp_capabilities propagates has_hw_mxfp4 independently from has_hw_fp4.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda idx: SimpleNamespace(major=12, minor=1, is_integrated=True))
+    stub_gb10 = StubNativeFpModule("sm_121a")
+    with native_fp_override(stub_gb10):
+        detected = native_dispatch.detect_hardware_profile()
+    assert detected.arch == "sm_121a" and detected.has_hw_fp4 is True and detected.has_hw_mxfp4 is False
+
+
+def test_slice_a_p1_8_bucket_c_refused_at_bind_time_under_cudagraph_config(runtime, tmp_path):
+    """P1-8: Bucket C heterogeneous/rotated MoE fails closed at bind time (process_weights_after_loading)
+    whenever active vLLM config enables CUDA/HIP graph capture, leaving the layer unready with zero
+    allocated plans; eager/NONE/empty-capture and Bucket A/B-only MoE bind cleanly."""
+    stub = StubNativeFpModule("sm_121a")
+    hidden, inter = 128, 128
+    # E0: Bucket B (MXFP4), E1: Bucket C (rotated NVFP4)
+    d0g, m0g, r0g = _make_mxfp4("moe.experts.0.gate_proj", hidden, inter, seed=410)
+    d0u, m0u, r0u = _make_mxfp4("moe.experts.0.up_proj", hidden, inter, seed=411)
+    d0d, m0d, r0d = _make_mxfp4("moe.experts.0.down_proj", inter, hidden, seed=412)
+    d1g, m1g, _, _, _ = _make_nvfp4("moe.experts.1.gate_proj", hidden, inter, seed=413, rotated=True, sides="in_only")
+    d1u, m1u, _, _, _ = _make_nvfp4("moe.experts.1.up_proj", hidden, inter, seed=414, rotated=True, sides="in_only")
+    d1d, m1d, _, _, _ = _make_nvfp4("moe.experts.1.down_proj", inter, hidden, seed=415, rotated=True, sides="in_only")
+
+    mixed_dir = tmp_path / "with_bucket_c"
+    mixed_dir.mkdir()
+    data_c = d0g | d0u | d0d | d1g | d1u | d1d
+    leaves_c = {
+        "moe.experts.0.gate_proj": m0g, "moe.experts.0.up_proj": m0u, "moe.experts.0.down_proj": m0d,
+        "moe.experts.1.gate_proj": m1g, "moe.experts.1.up_proj": m1u, "moe.experts.1.down_proj": m1d,
+    }
+    write(mixed_dir, data_c, extended=True, edit=lambda s: [s[k].update(v) for k, v in leaves_c.items()],
+          changes=dict(must_understand=["native_fp8_fp4", "custom_rotation"]))
+    raw_c = _tensors_from_payload(data_c)
+
+    bucket_b_dir = tmp_path / "bucket_b_only"
+    bucket_b_dir.mkdir()
+    data_b = d0g | d0u | d0d
+    leaves_b = {"moe.experts.0.gate_proj": m0g, "moe.experts.0.up_proj": m0u, "moe.experts.0.down_proj": m0d}
+    write(bucket_b_dir, data_b, extended=True, edit=lambda s: [s[k].update(v) for k, v in leaves_b.items()],
+          changes=dict(must_understand=["native_fp8_fp4"]))
+    raw_b = _tensors_from_payload(data_b)
+
+    mode_pw = SimpleNamespace(name="PIECEWISE", value=1)
+    mode_none = SimpleNamespace(name="NONE", value=0)
+    state = {"cfg": None}
+    runtime.module("vllm.config", get_current_vllm_config_or_none=lambda: state["cfg"])
+
+    def _build_and_load(ckpt_path, raw_tensors, num_experts):
+        layer = runtime.experts(num_experts=num_experts, topk=1)
+        layer.moe_config.hidden_dim = hidden
+        layer.moe_config.intermediate_size_per_partition = inter
+        layer.load_weights = lambda ws: iter(())
+        cfg = configured(runtime, ckpt_path)
+        method = layer.quant_method = cfg.get_quant_method(layer, "moe.experts")
+        method.create_weights(layer, num_experts, hidden, inter, torch.bfloat16)
+        mapped = [(k.removeprefix("moe.experts."), v) for k, v in cfg.get_checkpoint_weight_mapper().apply(raw_tensors.items())]
+        list(layer.load_weights(mapped))
+        return layer, method
+
+    with native_fp_override(stub), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
+        # 1. Active CUDA/HIP graph config (cudagraph_capture_sizes) -> refused at bind time!
+        state["cfg"] = SimpleNamespace(
+            model_config=SimpleNamespace(enforce_eager=False),
+            compilation_config=SimpleNamespace(cudagraph_mode=mode_pw, cudagraph_capture_sizes=[1, 2, 4],
+                                               max_cudagraph_capture_size=4),
+        )
+        layer, method = _build_and_load(mixed_dir, raw_c, 2)
+        with pytest.raises(RuntimeError, match=r"Bucket C.*experts=\[1\].*enforce-eager"):
+            method.process_weights_after_loading(layer)
+        assert layer._pqx_ready is False
+        assert method._ready is False
+        assert method._native_fp_plan is None
+        assert layer._pqx_native_fp_plans == ()
+        assert not method._general_experts
+
+        # 2. Active CUDA/HIP graph config via max_cudagraph_capture_size alone -> refused at bind time!
+        state["cfg"] = SimpleNamespace(
+            model_config=SimpleNamespace(enforce_eager=False),
+            compilation_config=SimpleNamespace(cudagraph_mode=mode_pw, cudagraph_capture_sizes=None,
+                                               max_cudagraph_capture_size=16),
+        )
+        layer2, method2 = _build_and_load(mixed_dir, raw_c, 2)
+        with pytest.raises(RuntimeError, match="Bucket C"):
+            method2.process_weights_after_loading(layer2)
+        assert layer2._pqx_ready is False
+
+        # 3. Bucket B only (zero Bucket C experts) binds cleanly under the exact same CUDA/HIP graph config!
+        layer_b, method_b = _build_and_load(bucket_b_dir, raw_b, 1)
+        method_b.process_weights_after_loading(layer_b)
+        assert layer_b._pqx_ready is True and method_b._native_fp_plan is not None and not method_b._general_experts
+        gen = torch.Generator().manual_seed(416)
+        x = (torch.randn((2, hidden), generator=gen) * 0.2).to(torch.bfloat16)
+        ids = torch.zeros((2, 1), dtype=torch.int64)
+        w = torch.ones((2, 1), dtype=torch.float32)
+        torch.testing.assert_close(
+            method_b.apply(layer_b, x, w, ids),
+            _reference_moe_forward(x, ids, w, {0: (r0g, r0u, r0d)}, gated=True, activation="silu"),
+            atol=2e-2, rtol=2e-2,
+        )
+
+        # 4. enforce_eager=True, cudagraph_mode=NONE, and empty cudagraph_capture_sizes all admit Bucket C!
+        for cfg_ok in (
+            SimpleNamespace(
+                model_config=SimpleNamespace(enforce_eager=True),
+                compilation_config=SimpleNamespace(cudagraph_mode=mode_pw, cudagraph_capture_sizes=[1, 2, 4],
+                                                   max_cudagraph_capture_size=4),
+            ),
+            SimpleNamespace(
+                model_config=SimpleNamespace(enforce_eager=False),
+                compilation_config=SimpleNamespace(cudagraph_mode=mode_none, cudagraph_capture_sizes=[1, 2, 4],
+                                                   max_cudagraph_capture_size=4),
+            ),
+            SimpleNamespace(
+                model_config=SimpleNamespace(enforce_eager=False),
+                compilation_config=SimpleNamespace(cudagraph_mode=mode_pw, cudagraph_capture_sizes=[],
+                                                   max_cudagraph_capture_size=0),
+            ),
+        ):
+            state["cfg"] = cfg_ok
+            layer_ok, method_ok = _build_and_load(mixed_dir, raw_c, 2)
+            method_ok.process_weights_after_loading(layer_ok)
+            assert layer_ok._pqx_ready is True and len(method_ok._general_experts) == 1

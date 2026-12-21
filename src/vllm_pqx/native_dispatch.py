@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import math
+import weakref
 from dataclasses import dataclass
 from typing import Any
 
@@ -35,6 +37,7 @@ class HardwareProfile:
     has_hw_fp4: bool
     has_hw_fp8: bool
     has_native_fp: bool
+    has_hw_mxfp4: bool = False
     decode_m_threshold: int = DECODE_M_THRESHOLD
     hw_fp8_m_threshold: int = HW_FP8_M_THRESHOLD
     hw_fp4_m_threshold: int = HW_FP4_M_THRESHOLD
@@ -118,6 +121,7 @@ def profile_for_arch(arch: str, *, has_native_fp: bool = False) -> HardwareProfi
         backend=entry["backend"],
         is_uma=bool(entry["is_uma"]),
         has_hw_fp4=bool(entry["has_hw_fp4"]),
+        has_hw_mxfp4=bool(entry["has_hw_mxfp4"]),
         has_hw_fp8=bool(entry["has_hw_fp8"]),
         has_native_fp=bool(has_native_fp),
         decode_m_threshold=int(entry["decode_m_threshold"]),
@@ -161,6 +165,7 @@ def detect_hardware_profile(
     backend = "cpu"
     is_uma = False
     has_hw_fp4 = False
+    has_hw_mxfp4 = False
     has_hw_fp8 = False
     decode_m = DECODE_M_THRESHOLD
     fp8_m = HW_FP8_M_THRESHOLD
@@ -177,6 +182,7 @@ def detect_hardware_profile(
             raw_arch = str(getattr(props, "gcnArchName", "") or "")
             arch = raw_arch.split(":", 1)[0] or f"gfx_{props.major}{props.minor}"
             has_hw_fp4 = False
+            has_hw_mxfp4 = False
             # RDNA 4 (gfx12xx) and CDNA3+ (gfx94x/gfx95x) provide hardware FP8 tensor/WMMA ops.
             has_hw_fp8 = arch.startswith(("gfx12", "gfx94", "gfx95"))
             if arch in SILICON_PROFILES and SILICON_PROFILES[arch]["is_uma"]:
@@ -186,6 +192,12 @@ def detect_hardware_profile(
             major, minor = int(props.major), int(props.minor)
             arch = _normalize_cuda_arch(major, minor)
             has_hw_fp4 = major >= 10
+            # GB10 (sm_121a) cuBLASLt supports NVFP4 (VEC16_UE4M3) but not MXFP4 (VEC32_UE8M0).
+            has_hw_mxfp4 = (
+                bool(SILICON_PROFILES[arch]["has_hw_mxfp4"])
+                if arch in SILICON_PROFILES
+                else (major >= 10 and (major, minor) != (12, 1))
+            )
             has_hw_fp8 = major >= 9 or (major == 8 and minor >= 9)
             # Authoritative UMA topology (e.g., GB10 sm_121a): never misclassify as discrete
             # when PyTorch DeviceProperties omits is_integrated.
@@ -196,6 +208,7 @@ def detect_hardware_profile(
         backend = "metal"
         is_uma = True
         has_hw_fp4 = False
+        has_hw_mxfp4 = False
         has_hw_fp8 = False
 
     if mod is not None and callable(getattr(mod, "native_fp_capabilities", None)):
@@ -205,6 +218,10 @@ def detect_hardware_profile(
             if isinstance(caps, dict):
                 if "has_hw_fp4" in caps:
                     has_hw_fp4 = bool(caps["has_hw_fp4"])
+                if "has_hw_mxfp4" in caps:
+                    has_hw_mxfp4 = bool(caps["has_hw_mxfp4"])
+                elif "has_hw_fp4" in caps and not has_hw_fp4:
+                    has_hw_mxfp4 = False
                 if "has_hw_fp8" in caps:
                     has_hw_fp8 = bool(caps["has_hw_fp8"])
                 if "is_uma" in caps:
@@ -224,6 +241,7 @@ def detect_hardware_profile(
         backend=backend,
         is_uma=is_uma,
         has_hw_fp4=has_hw_fp4,
+        has_hw_mxfp4=has_hw_mxfp4,
         has_hw_fp8=has_hw_fp8,
         has_native_fp=has_native_fp,
         decode_m_threshold=decode_m,
@@ -237,11 +255,13 @@ def hw_supports_format(profile: HardwareProfile, key: DelegateKey) -> bool:
     fmt = key.quant_format
     if fmt == "mxfp8_e5m2":
         raise NotImplementedError("vLLM CompressedTensorsW8A8Mxfp8 requires float8_e4m3fn for MXFP8")
-    if fmt in ("nvfp4", "mxfp4"):
+    if fmt == "nvfp4":
         return profile.has_hw_fp4
+    if fmt == "mxfp4":
+        return profile.has_hw_mxfp4
     if fmt == "mxfp8_e4m3":
-        # Hardware UE8M0 microscaling FP8 requires Blackwell-class MX tensor cores.
-        return profile.has_hw_fp4
+        # Hardware UE8M0 microscaling FP8 requires Blackwell-class UE8M0 MX tensor cores.
+        return profile.has_hw_mxfp4
     if fmt == "fp8_e4m3":
         return profile.has_hw_fp8
     raise ValueError(f"unsupported native quant_format {fmt!r}")
@@ -298,7 +318,8 @@ def plan_native_dispatch(
         )
     raise NotImplementedError(
         f"native format {key.quant_format} ({key.scale_strategy}) cannot be served on {profile.arch}: "
-        f"silicon lacks hardware support (has_hw_fp4={profile.has_hw_fp4}, has_hw_fp8={profile.has_hw_fp8}) "
+        f"silicon lacks hardware support (has_hw_fp4={profile.has_hw_fp4}, "
+        f"has_hw_mxfp4={profile.has_hw_mxfp4}, has_hw_fp8={profile.has_hw_fp8}) "
         f"and pqx_ext.native_fp (ABI v{NATIVE_FP_ABI_VERSION}) is unavailable"
     )
 
@@ -493,12 +514,27 @@ def load_native_shard(
     raise ValueError(f"{spec.name} unknown native shard kind {kind!r}")
 
 
-def _make_delegated_sublayer(input_size: int, output_size: int, params_dtype: torch.dtype):
-    """Build a lightweight LinearBase subclass so stock vLLM native quant methods recognize it."""
-    from vllm.model_executor.layers.linear import LinearBase
+_DELEGATED_SUBLAYER_TYPES: weakref.WeakKeyDictionary[type, type] = weakref.WeakKeyDictionary()
 
-    class _DelegatedNativeSlice(LinearBase):
-        def __init__(self):
+
+def _shapes_channel_equiv(a: tuple[int, ...], b: tuple[int, ...]) -> bool:
+    """True when two shapes are 1D/column-vector equivalents: (N,) <-> (N, 1)."""
+    return (
+        len(a) in (1, 2)
+        and len(b) in (1, 2)
+        and a[0] == b[0]
+        and (len(a) == 1 or a[1] == 1)
+        and (len(b) == 1 or b[1] == 1)
+    )
+
+
+def _delegated_sublayer_type(base_cls: type) -> type:
+    cached = _DELEGATED_SUBLAYER_TYPES.get(base_cls)
+    if cached is not None:
+        return cached
+
+    class Linear(base_cls):
+        def __init__(self, input_size: int, output_size: int, params_dtype: torch.dtype):
             nn.Module.__init__(self)
             self.tp_size = 1
             self.tp_rank = 0
@@ -507,12 +543,109 @@ def _make_delegated_sublayer(input_size: int, output_size: int, params_dtype: to
             self.input_size_per_partition = input_size
             self.output_size_per_partition = output_size
             self.output_partition_sizes = [output_size]
+            self.logical_widths = [output_size]
             self.params_dtype = params_dtype
+            self.orig_dtype = params_dtype
             self.skip_bias_add = True
             self.has_bias = False
             self.quant_config = None
+            self.gather_output = False
+            self.return_bias = False
+            self.reduce_results = False
 
-    return _DelegatedNativeSlice()
+        def weight_loader(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor) -> None:
+            if param.dtype != loaded_weight.dtype:
+                raise RuntimeError(
+                    f"delegated weight_loader dtype mismatch: param={param.dtype} vs loaded={loaded_weight.dtype}"
+                )
+            p_shape, l_shape = tuple(param.shape), tuple(loaded_weight.shape)
+            if p_shape == l_shape:
+                param.data.copy_(loaded_weight)
+                return
+            if _shapes_channel_equiv(p_shape, l_shape):
+                param.data.copy_(loaded_weight.reshape(p_shape))
+                return
+            raise RuntimeError(
+                f"delegated weight_loader shape mismatch: param={p_shape} vs loaded={l_shape}"
+            )
+
+    Linear.__qualname__ = "Linear"
+    _DELEGATED_SUBLAYER_TYPES[base_cls] = Linear
+    return Linear
+
+
+@contextlib.contextmanager
+def _default_torch_dtype(dtype: torch.dtype):
+    """Temporarily set torch default dtype to match model params_dtype during stock vLLM scheme init.
+
+    Stock vLLM schemes (e.g., CompressedTensorsW8A8Fp8.__init__) capture `self.out_dtype =
+    torch.get_default_dtype()`, assuming they run inside vLLM's model-init default-dtype guard.
+    Because PqxLinearMethod binds delegated slices lazily inside process_weights_after_loading(),
+    restoring params_dtype as default dtype during get_quant_method/create_weights prevents
+    float32 out_dtype leaks (which hipBLASLt rowwise _scaled_mm rejects on ROCm).
+    """
+    prev = torch.get_default_dtype()
+    if prev == dtype or not dtype.is_floating_point:
+        yield
+        return
+    torch.set_default_dtype(dtype)
+    try:
+        yield
+    finally:
+        torch.set_default_dtype(prev)
+
+
+def _make_delegated_sublayer(input_size: int, output_size: int, params_dtype: torch.dtype):
+    """Build a stock-vLLM-compatible Linear(ColumnParallelLinear) sublayer for native target matching."""
+    from vllm.model_executor.layers import linear as vllm_linear
+
+    base_cls = getattr(vllm_linear, "ColumnParallelLinear", None) or vllm_linear.LinearBase
+    cls = _delegated_sublayer_type(base_cls)
+    return cls(input_size, output_size, params_dtype)
+
+
+def _create_weights_accepts_weight_loader(create_weights_fn) -> bool:
+    try:
+        params = inspect.signature(create_weights_fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.name == "weight_loader" or p.kind == inspect.Parameter.VAR_KEYWORD
+        for p in params
+    )
+
+
+def _build_stock_w8a8_fp8_channel_config(native_registry):
+    """Build stock vLLM dynamic per-token W8A8 FP8 config for ROCm/backends lacking W8A16 FP8 Marlin."""
+    from .delegate import _stock_config
+
+    args = {
+        "format": "float-quantized",
+        "config_groups": {
+            "native": {
+                "targets": ["Linear", "ParallelLMHead"],
+                "weights": {
+                    "type": "float",
+                    "num_bits": 8,
+                    "dynamic": False,
+                    "symmetric": True,
+                    "strategy": "channel",
+                },
+                "input_activations": {
+                    "type": "float",
+                    "num_bits": 8,
+                    "dynamic": True,
+                    "symmetric": True,
+                    "strategy": "token",
+                },
+            },
+        },
+    }
+    factory = getattr(native_registry, "_factory", _stock_config)
+    cfg = factory("CompressedTensorsConfig", args)
+    for mapper in getattr(native_registry, "_mappers", ()):
+        cfg.apply_vllm_mapper(mapper)
+    return cfg
 
 
 def _load_into_sublayer(sub_layer: nn.Module, tensors: dict[str, torch.Tensor], device: torch.device, prefix: str) -> None:
@@ -527,16 +660,20 @@ def _load_into_sublayer(sub_layer: nn.Module, tensors: dict[str, torch.Tensor], 
             raise RuntimeError(f"{prefix}: delegated destination {name!r} is not a Tensor ({type(param).__name__})")
         if param.device != device:
             raise RuntimeError(f"{prefix}: delegated destination {name!r} on {param.device}, expected {device}")
+        p_shape, v_shape = tuple(param.shape), tuple(value.shape)
+        value_to_load = value.reshape(p_shape) if (
+            param.dtype == value.dtype and p_shape != v_shape and _shapes_channel_equiv(p_shape, v_shape)
+        ) else value
         loader = getattr(param, "weight_loader", None)
         if callable(loader):
-            loader(param, value)
+            loader(param, value_to_load)
         else:
-            if tuple(param.shape) != tuple(value.shape) or param.dtype != value.dtype:
+            if tuple(param.shape) != tuple(value_to_load.shape) or param.dtype != value_to_load.dtype:
                 raise RuntimeError(
                     f"{prefix}: delegated destination {name!r} contract mismatch "
-                    f"param=({tuple(param.shape)}, {param.dtype}) vs value=({tuple(value.shape)}, {value.dtype})"
+                    f"param=({tuple(param.shape)}, {param.dtype}) vs value=({tuple(value_to_load.shape)}, {value_to_load.dtype})"
                 )
-            param.data.copy_(value)
+            param.data.copy_(value_to_load)
 
 
 def _format_for_native_fp(key: DelegateKey) -> tuple[str, str | None]:
@@ -654,6 +791,7 @@ def build_native_slice_runner(
         backend=profile.backend,
         is_uma=profile.is_uma,
         has_hw_fp4=profile.has_hw_fp4,
+        has_hw_mxfp4=profile.has_hw_mxfp4,
         has_hw_fp8=profile.has_hw_fp8,
         has_native_fp=mod is not None,
         decode_m_threshold=profile.decode_m_threshold,
@@ -687,10 +825,42 @@ def build_native_slice_runner(
         require(svh.device == device, f"{prefix} svh must reside on {device}")
 
     if plan.decode_backend == "stock_vllm":
-        sub_layer = _make_delegated_sublayer(local_k, local_n, params_dtype)
-        stock_method = native_registry.get_quant_method(key, sub_layer, prefix or spec.name, rotation=None)
-        with torch.device(device):
-            stock_method.create_weights(sub_layer, local_k, [local_n], local_k, local_n, params_dtype)
+        with _default_torch_dtype(params_dtype):
+            sub_layer = _make_delegated_sublayer(local_k, local_n, params_dtype)
+            stock_method = native_registry.get_quant_method(key, sub_layer, prefix or spec.name, rotation=None)
+            cw_kwargs = (
+                {"weight_loader": sub_layer.weight_loader}
+                if _create_weights_accepts_weight_loader(stock_method.create_weights)
+                else {}
+            )
+            try:
+                with torch.device(device):
+                    stock_method.create_weights(
+                        sub_layer, local_k, [local_n], local_k, local_n, params_dtype, **cw_kwargs
+                    )
+            except ValueError:
+                # ROCm gfx1201 stock vLLM has no W8A16 FP8 Marlin kernel; retry with dynamic per-token W8A8 FP8.
+                if not (
+                    key.quant_format == "fp8_e4m3"
+                    and key.scale_strategy == "channel"
+                    and key.weight_scale_name == "weight_scale"
+                    and eff_profile.has_hw_fp8
+                ):
+                    raise
+                sub_layer = _make_delegated_sublayer(local_k, local_n, params_dtype)
+                w8a8_cfg = _build_stock_w8a8_fp8_channel_config(native_registry)
+                stock_method = w8a8_cfg.get_quant_method(sub_layer, prefix or spec.name)
+                if stock_method is None or type(stock_method).__name__.startswith("Unquantized"):
+                    raise NotImplementedError(f"{prefix or spec.name} no native W8A8 FP8 method for {key.quant_format}")
+                cw_kwargs = (
+                    {"weight_loader": sub_layer.weight_loader}
+                    if _create_weights_accepts_weight_loader(stock_method.create_weights)
+                    else {}
+                )
+                with torch.device(device):
+                    stock_method.create_weights(
+                        sub_layer, local_k, [local_n], local_k, local_n, params_dtype, **cw_kwargs
+                    )
         sub_layer.to(device)
         payload = {weight_kind: weight, scale_kind: scale}
         if gscale is not None:

@@ -65,6 +65,45 @@ def _has_expert_suffix(name: str) -> bool:
     return any(name == suffix or name.endswith("." + suffix) for suffix in _ALL_EXPERT_SUFFIXES)
 
 
+def _cudagraph_capture_config_reason() -> str | None:
+    """Return a diagnostic reason when active vLLM config enables CUDA/HIP graph capture."""
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+    except ImportError:
+        return None
+    cfg = get_current_vllm_config_or_none()
+    if cfg is None or getattr(getattr(cfg, "model_config", None), "enforce_eager", False):
+        return None
+    cc = getattr(cfg, "compilation_config", None)
+    if cc is None:
+        return None
+    mode = getattr(cc, "cudagraph_mode", None)
+    if mode is not None:
+        mode_name = getattr(mode, "name", None)
+        mode_val = getattr(mode, "value", mode)
+        if (
+            mode_name == "NONE"
+            or mode_val == 0
+            or mode_val is False
+            or (isinstance(mode_val, str) and mode_val.upper() == "NONE")
+        ):
+            return None
+    sizes = getattr(cc, "cudagraph_capture_sizes", None)
+    max_cap = getattr(cc, "max_cudagraph_capture_size", None)
+    if sizes is not None:
+        peak = max(sizes, default=0)
+        if peak <= 0:
+            return None
+        return f"cudagraph_mode={getattr(mode, 'name', mode)!r}, cudagraph_capture_sizes peak={peak}"
+    if max_cap is not None:
+        if max_cap <= 0:
+            return None
+        return f"cudagraph_mode={getattr(mode, 'name', mode)!r}, max_cudagraph_capture_size={max_cap}"
+    if mode is not None:
+        return f"cudagraph_mode={getattr(mode, 'name', mode)!r}"
+    return None
+
+
 def _normalize_expert_leaf(leaf, full_shape: tuple[int, int]):
     """Normalize plain BF16 and native leaves to carry exact logical_shape=(in, out)."""
     from dataclasses import replace
@@ -561,6 +600,19 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
             else:
                 bucket_c.append((e, local))
 
+        # P1-8: Bucket C uses host routing and is incompatible with CUDA/HIP graph capture.
+        # Refuse fail-closed at bind time before allocating Bucket A/B plans or marking the layer ready.
+        if bucket_c:
+            cg_reason = _cudagraph_capture_config_reason()
+            if cg_reason is not None:
+                bucket_c_ids = [e for e, _ in bucket_c]
+                raise RuntimeError(
+                    f"{self.prefix}: Bucket C heterogeneous/unfused MoE dispatch (experts={bucket_c_ids}) "
+                    f"uses host routing and is not CUDA/HIP graph capture-safe, but active vLLM config "
+                    f"enables graph capture ({cg_reason}); pass --enforce-eager, set cudagraph_mode=NONE, "
+                    f"or place all experts in Bucket A/B"
+                )
+
         routes = []
 
         # --- Bucket A: UTQ1/Trellis MoE Plan ---
@@ -839,6 +891,11 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
             )
         if bsz == 0 or not self.local_num_experts:
             return x.new_zeros((bsz, self.hidden_size))
+        if self._general_experts and ops._capturing(x):
+            raise RuntimeError(
+                f"{self.prefix}: Bucket C heterogeneous/unfused MoE dispatch uses host routing and is "
+                f"not CUDA/HIP graph capture-safe; run eager or place all experts in Bucket A/B"
+            )
 
         partials = []
         if self._utq_handle is not None:
