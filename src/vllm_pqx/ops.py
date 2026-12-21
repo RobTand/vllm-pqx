@@ -737,11 +737,20 @@ def _storage_sizes(tensors):
     return {key: size for key, size, _ in _resident_storages(tensors)}
 
 
-def resident_tensors(mod):
-    """Return one owning tensor per live layer storage. Workspace is a separate scope."""
-    plans = getattr(mod, "_pqx_atgq1_plans", ())
-    tensors = itertools.chain(mod.parameters(recurse=False), mod.buffers(recurse=False),
-                              *(h.plan.resident_tensors() for h in plans))
+def resident_tensors(mod, *, recurse=True):
+    """Return one owning tensor per live storage across mod (and submodules when recurse=True).
+
+    Workspace is a separate scope. Shared backing storage across submodules is deduplicated once.
+    """
+    modules = mod.modules() if recurse else (mod,)
+    tensors = itertools.chain.from_iterable(
+        itertools.chain(
+            sub.parameters(recurse=False),
+            sub.buffers(recurse=False),
+            *(h.plan.resident_tensors() for h in getattr(sub, "_pqx_atgq1_plans", ())),
+        )
+        for sub in modules
+    )
     return tuple(t for _, _, t in _resident_storages(tensors))
 
 

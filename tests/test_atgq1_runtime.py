@@ -10,7 +10,15 @@ from _atgq1 import checkpoint, decode, descriptor, payload, tensors, weight
 from _checkpoint import configured, dense
 from test_linear_and_ops import vllm_ops
 from vllm_pqx import _runtime, ops
-from vllm_pqx.runtime_contract import ATGQ1_RUNTIME_CONTRACT, atgq1_moe_slab_bytes, atgq1_moe_table_bytes
+from vllm_pqx.runtime_contract import (
+    ATGQ1_RUNTIME_CONTRACT,
+    atgq1_leaf_bytes,
+    atgq1_moe_slab_bytes,
+    atgq1_moe_table_bytes,
+    legacy_stack_rescale_buffer_bytes,
+    stacked_codec_set_admitted,
+    stacked_launch_structure,
+)
 from vllm_pqx.stacked_linear import atgq1_stack_leaves
 
 
@@ -599,3 +607,82 @@ def test_atgq_stack_accepts_torch_bfloat16_plain_slot():
     slot = _Slot("v_proj", "v_proj", None, {"v_proj.weight": {"dtype": "torch.bfloat16", "shape": [64, 128]}})
     out = atgq1_stack_leaves([atgq, slot])
     assert out[1].quant_format == "bf16" and out[1].logical_shape == (128, 64)
+
+
+def test_resident_tensors_recurses_and_deduplicates_shared_storage(runtime, atgq_native, tmp_path):
+    gate, up = "model.layers.0.mlp.gate_proj", "model.layers.0.mlp.up_proj"
+    k = n = 128
+    up_data = dense(up, k=3, ext=True)
+    up_desc = dict(quant_format="rtq1", bits_per_weight=3, mul1_multiplier=2212286765,
+                   rotation=dict(kind="hadamard", block_size=128, sides="in_out", scale_dtype="fp16"))
+    data = payload(gate, k, n, 4.0) | up_data
+    atgq_native.exl3_gemm = lambda *args, **kwargs: None
+    checkpoint(tmp_path, data, {gate: descriptor(4.0), up: up_desc}, legacy=True, tokens=("rtq1",))
+
+    mixed = runtime.linear.MergedColumnParallelLinear()
+    load_linear(runtime, tmp_path, mixed, "model.layers.0.mlp.gate_up_proj", data, k=k, widths=[n, n],
+                ids={gate: 0, up: 1}, dtype=torch.bfloat16)
+
+    # Alias one live tensor onto a sibling module to prove cross-module storage deduplication.
+    alias = torch.nn.Module()
+    alias.register_buffer("tied_su", mixed._pqx_suh_0, persistent=False)
+    extra = torch.nn.Module()
+    extra.register_parameter("norm_w", torch.nn.Parameter(torch.ones((k,), dtype=torch.bfloat16)))
+
+    root = torch.nn.Module()
+    root.mixed = mixed
+    root.alias = alias
+    root.extra = extra
+
+    assert ops.resident_tensors(root, recurse=False) == ()
+    mixed_bytes = sum(t.untyped_storage().nbytes() for t in ops.resident_tensors(mixed))
+    expected_atgq = atgq1_leaf_bytes(k, n, 8, wire=False)
+    legacy_marker = ATGQ1_RUNTIME_CONTRACT["stacked_linear"]["legacy_leaf_resident_marker_bytes"]
+    expected_legacy = (k * n * 3) // 8 + 2 * (k + n) + legacy_marker
+    expected_rescale = legacy_stack_rescale_buffer_bytes(k, has_legacy_peak=True)
+    assert legacy_marker == 4
+    assert expected_rescale == 8 * k + 4
+    assert mixed_bytes == expected_atgq + expected_legacy + expected_rescale
+
+    root_bytes = sum(t.untyped_storage().nbytes() for t in ops.resident_tensors(root))
+    assert root_bytes == mixed_bytes + extra.norm_w.untyped_storage().nbytes()
+
+
+def test_runtime_contract_numeric_tables_and_stack_eligibility():
+    c = ATGQ1_RUNTIME_CONTRACT
+    assert c["leaf"]["trellis_bytes_per_elem_per_k2"] == (1, 16)
+    assert c["leaf"]["scale_bytes_per_dim"] == 2
+    assert c["leaf"]["bias_itemsize_by_dtype"] == {"FP16": 2, "BF16": 2, "FP32": 4}
+    assert c["moe"]["device_tables"]["coefficients"] == {
+        "bytes_per_local_expert_role": 48,
+        "bytes_per_local_expert": 4,
+        "bytes_per_global_expert": 8,
+    }
+    assert c["stacked_linear"]["legacy_sibling_buffers"]["bytes_per_k_pad"] == 8
+    assert c["stacked_linear"]["legacy_sibling_buffers"]["fixed_scalar_bytes"] == 4
+    assert c["resident_census"] == {
+        "api": "vllm_pqx.ops.resident_tensors",
+        "default_recurse": True,
+        "deduplicates_storage": True,
+    }
+    assert "reconstruct" in c["dispatch"]["route_taxonomy"]["fallback"]
+    assert "fp32_fallback" in c["dispatch"]["route_taxonomy"]["fallback"]
+    assert c["dispatch"]["ring_embedding_scope"] == "excluded_from_route_census"
+
+    assert stacked_launch_structure(("atgq1", "atgq1", "bf16")) == {
+        "admitted": True, "reason": None, "atgq_plans": 1, "legacy_leaves": 0, "plain_slots": 1, "native_leaves": 0,
+    }
+    assert stacked_launch_structure(("atgq1", "rtq1", "bf16")) == {
+        "admitted": True, "reason": None, "atgq_plans": 1, "legacy_leaves": 1, "plain_slots": 1, "native_leaves": 0,
+    }
+    assert stacked_codec_set_admitted(("rtq1", "rtq1")) is True
+    assert stacked_codec_set_admitted(("fp8_e4m3",)) is True
+    assert stacked_codec_set_admitted(("nvfp4",)) is True
+    # Must match config.py:604-620 refusals.
+    assert stacked_codec_set_admitted(("fp8_e4m3", "fp8_e4m3")) is False
+    assert stacked_codec_set_admitted(("atgq1", "nvfp4")) is False
+    assert stacked_codec_set_admitted(("rtq1", "bf16")) is False
+    assert stacked_codec_set_admitted(("mul1", "bf16")) is False
+    assert stacked_codec_set_admitted(("atgq1",) * 5) is False
+    assert legacy_stack_rescale_buffer_bytes(128, has_legacy_peak=False) == 0
+    assert legacy_stack_rescale_buffer_bytes(128, has_legacy_peak=True) == 1028

@@ -1,9 +1,13 @@
 """ATGQ1 byte and dispatch accounting for checkpoint planners."""
 
-from .spec_ext import ATGQ1_K2, TILE, require
+from .spec_ext import ATGQ1_K2, LEGACY_TRELLIS_FORMATS, NATIVE_FORMATS, QUANT_FORMAT_ATGQ1, TILE, require
 
 SLAB_ALIGNMENT = 256
 SHARED_SLAB_BYTES = 128 * 1024 * 1024
+MAX_ATGQ1_PLAN_LEAVES = 4
+LEGACY_LINEAR_RESIDENT_MARKER_BYTES = 4
+_LEGACY_CODEC_ALIASES = frozenset((*LEGACY_TRELLIS_FORMATS, "mul1"))
+_PLAIN_CODEC_ALIASES = frozenset(("bf16",))
 
 ATGQ1_RUNTIME_CONTRACT = {
     "schema": "vllm_pqx.atgq1_runtime_contract.v1",
@@ -14,19 +18,59 @@ ATGQ1_RUNTIME_CONTRACT = {
     "activation_contract": "fp16_unquantized",
     "activation_dtypes": ("fp16", "bf16"),
     "wire_payload_scope": "physical_tensor_payload",
-    "leaf": {"trellis_bytes": "K*N*k2/16", "scale_bytes": "2*(K+N)", "marker_bytes": 4,
-             "resident_marker_bytes": 0, "bias_bytes": "N*itemsize(bias_dtype)"},
+    "leaf": {
+        "trellis_bytes": "K*N*k2/16",
+        "trellis_bytes_per_elem_per_k2": (1, TILE),
+        "scale_bytes": "2*(K+N)",
+        "scale_bytes_per_dim": 2,
+        "marker_bytes": 4,
+        "resident_marker_bytes": 0,
+        "bias_bytes": "N*itemsize(bias_dtype)",
+        "bias_itemsize_by_dtype": {"FP16": 2, "BF16": 2, "FP32": 4},
+    },
     "moe": {
         "device_tables": {
-            "addresses": {"dtype": "I64", "shape": ("E", "R", 3), "bytes": "24*E*R"},
-            "roles": {"dtype": "I32", "shape": ("E", "R", 6), "bytes": "24*E*R"},
-            "cohort_order": {"dtype": "I32", "shape": ("E",), "bytes": "4*E"},
-            "g2l": {"dtype": "I64", "shape": ("E_global",), "bytes": "8*E_global"},
+            "addresses": {"dtype": "I64", "shape": ("E", "R", 3), "bytes": "24*E*R",
+                          "bytes_per_local_expert_role": 24},
+            "roles": {"dtype": "I32", "shape": ("E", "R", 6), "bytes": "24*E*R",
+                      "bytes_per_local_expert_role": 24},
+            "cohort_order": {"dtype": "I32", "shape": ("E",), "bytes": "4*E",
+                             "bytes_per_local_expert": 4},
+            "g2l": {"dtype": "I64", "shape": ("E_global",), "bytes": "8*E_global",
+                    "bytes_per_global_expert": 8},
+            "coefficients": {
+                "bytes_per_local_expert_role": 48,
+                "bytes_per_local_expert": 4,
+                "bytes_per_global_expert": 8,
+            },
         },
         "slab": {"slot_alignment": SLAB_ALIGNMENT, "base_slack_per_allocation": SLAB_ALIGNMENT,
                  "shared_limit": SHARED_SLAB_BYTES,
                  "order": ("local_expert_id", "gate_up_down", "trellis_su_sv")},
         "empty_rank_bytes": 0,
+    },
+    "stacked_linear": {
+        "max_atgq_leaves_per_plan": MAX_ATGQ1_PLAN_LEAVES,
+        "allowed_plain_sibling_dtypes": ("BF16",),
+        "packed_native_admitted": False,
+        "legacy_plus_plain_without_atgq_admitted": False,
+        "legacy_leaf_resident_marker_bytes": LEGACY_LINEAR_RESIDENT_MARKER_BYTES,
+        "legacy_sibling_buffers": {
+            "condition": "any_legacy_leaf_in_fused_reconstruct_or_ext_rates",
+            "buffers": {
+                "_pqx_suh_abs": {"dtype": "FP32", "shape": ("K_pad",), "bytes_per_k_pad": 4},
+                "_pqx_suh_max": {"dtype": "FP32", "shape": (), "fixed_bytes": 4},
+                "_pqx_suh_norm": {"dtype": "FP32", "shape": ("K_pad",), "bytes_per_k_pad": 4},
+            },
+            "total_bytes_formula": "8*K_pad + 4",
+            "bytes_per_k_pad": 8,
+            "fixed_scalar_bytes": 4,
+        },
+    },
+    "resident_census": {
+        "api": "vllm_pqx.ops.resident_tensors",
+        "default_recurse": True,
+        "deduplicates_storage": True,
     },
     "dispatch": {
         "gate_scope": "bind_time_static_route_census",
@@ -34,6 +78,12 @@ ATGQ1_RUNTIME_CONTRACT = {
         "counter_scope": "eager_plugin_forward_calls_excluding_warmup",
         "fields": ("native", "fallback", "plain"),
         "counter_api": "vllm_pqx.ops.atgq1_dispatch_counts",
+        "route_taxonomy": {
+            "native": ("atgq1", "fused", "ext_rates", "ext_rates_reconstruct", "ext_rates_wide", "moe_native"),
+            "fallback": ("fp32_fallback", "reconstruct"),
+            "plain": ("bf16",),
+        },
+        "ring_embedding_scope": "excluded_from_route_census",
     },
     "workspace_scope": "separate_from_resident_weights",
 }
@@ -50,6 +100,56 @@ def atgq1_moe_table_bytes(e, roles, global_e):
     require(type(e) is type(roles) is type(global_e) is int and 0 <= e <= global_e and roles in (2, 3),
             "invalid ATGQ1 MoE byte inventory")
     return 48 * e * roles + 4 * e + 8 * global_e if e else 0
+
+
+def legacy_stack_rescale_buffer_bytes(k_pad, *, has_legacy_peak):
+    """Resident bytes added by PqxLinearMethod rescale buffers (_pqx_suh_abs/_max/_norm)."""
+    require(type(k_pad) is int and k_pad > 0 and type(has_legacy_peak) is bool,
+            "invalid legacy rescale buffer inventory")
+    return 8 * k_pad + 4 if has_legacy_peak else 0
+
+
+def stacked_launch_structure(codecs):
+    """Return runtime eligibility and launch breakdown for an ordered stacked-linear codec tuple.
+
+    Mirrors PqxConfig._linear (config.py) and atgq1_stack_leaves (stacked_linear.py).
+    """
+    items = tuple(codecs)
+    require(bool(items) and all(isinstance(c, str) for c in items), "stacked codecs must be non-empty strings")
+    native = [c for c in items if c in NATIVE_FORMATS]
+    atgq = [c for c in items if c == QUANT_FORMAT_ATGQ1]
+    legacy = [c for c in items if c in _LEGACY_CODEC_ALIASES]
+    plain = [c for c in items if c in _PLAIN_CODEC_ALIASES]
+    unknown = [c for c in items if c not in NATIVE_FORMATS and c != QUANT_FORMAT_ATGQ1
+               and c not in _LEGACY_CODEC_ALIASES and c not in _PLAIN_CODEC_ALIASES]
+    if unknown:
+        return {"admitted": False, "reason": f"unknown_codecs:{','.join(sorted(set(unknown)))}",
+                "atgq_plans": 0, "legacy_leaves": 0, "plain_slots": 0, "native_leaves": 0}
+    if native:
+        if len(items) != 1:
+            return {"admitted": False, "reason": "mixed_or_packed_native_not_admitted",
+                    "atgq_plans": 0, "legacy_leaves": len(legacy), "plain_slots": len(plain),
+                    "native_leaves": len(native)}
+        return {"admitted": True, "reason": None,
+                "atgq_plans": 0, "legacy_leaves": 0, "plain_slots": 0, "native_leaves": 1}
+    if len(atgq) > MAX_ATGQ1_PLAN_LEAVES:
+        return {"admitted": False, "reason": "atgq_leaves_exceed_plan_max",
+                "atgq_plans": 0, "legacy_leaves": len(legacy), "plain_slots": len(plain), "native_leaves": 0}
+    if legacy and plain and not atgq:
+        return {"admitted": False, "reason": "legacy_plus_plain_without_atgq_not_admitted",
+                "atgq_plans": 0, "legacy_leaves": len(legacy), "plain_slots": len(plain), "native_leaves": 0}
+    return {
+        "admitted": True,
+        "reason": None,
+        "atgq_plans": 1 if atgq else 0,
+        "legacy_leaves": len(legacy),
+        "plain_slots": len(plain),
+        "native_leaves": 0,
+    }
+
+
+def stacked_codec_set_admitted(codecs):
+    return stacked_launch_structure(codecs)["admitted"]
 
 
 def aligned_slab_slot(size):
