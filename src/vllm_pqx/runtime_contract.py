@@ -24,7 +24,8 @@ SILICON_PROFILES = {
             "nvfp4": {"decode": "w4a16_gemv", "prefill": "hw_fp4_gemm"},
             "mxfp4": {"decode": "w4a16_gemv", "prefill": "hw_fp4_gemm"},
             "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "hw_fp8_gemm"},
-            "mxfp8_e4m3": {"decode": "w8a16_gemv", "prefill": "hw_fp8_gemm"},
+            "fp8_e4m3_block": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
+            "mxfp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
         },
     },
@@ -42,7 +43,8 @@ SILICON_PROFILES = {
             "nvfp4": {"decode": "w4a16_gemv", "prefill": "hw_fp4_gemm"},
             "mxfp4": {"decode": "w4a16_gemv", "prefill": "hw_fp4_gemm"},
             "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "hw_fp8_gemm"},
-            "mxfp8_e4m3": {"decode": "w8a16_gemv", "prefill": "hw_fp8_gemm"},
+            "fp8_e4m3_block": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
+            "mxfp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
         },
     },
@@ -60,6 +62,7 @@ SILICON_PROFILES = {
             "nvfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
             "mxfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
             "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "hw_fp8_gemm"},
+            "fp8_e4m3_block": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "mxfp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
         },
@@ -78,6 +81,7 @@ SILICON_PROFILES = {
             "nvfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
             "mxfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
             "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
+            "fp8_e4m3_block": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "mxfp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
         },
@@ -96,6 +100,7 @@ SILICON_PROFILES = {
             "nvfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
             "mxfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
             "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
+            "fp8_e4m3_block": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "mxfp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
         },
@@ -114,6 +119,7 @@ SILICON_PROFILES = {
             "nvfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
             "mxfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
             "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "hw_fp8_gemm"},
+            "fp8_e4m3_block": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "mxfp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
         },
@@ -132,6 +138,7 @@ SILICON_PROFILES = {
             "nvfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
             "mxfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
             "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
+            "fp8_e4m3_block": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "mxfp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
         },
@@ -150,6 +157,7 @@ SILICON_PROFILES = {
             "nvfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
             "mxfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
             "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
+            "fp8_e4m3_block": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "mxfp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
         },
@@ -244,7 +252,16 @@ UTQ1_RUNTIME_CONTRACT = {
     "native_dispatch": {
         "abi_version": NATIVE_FP_ABI_VERSION,
         "decode_m_threshold": DECODE_M_THRESHOLD,
+        "hw_fp8_m_threshold": HW_FP8_M_THRESHOLD,
+        "hw_fp4_m_threshold": HW_FP4_M_THRESHOLD,
         "formats": ("nvfp4", "mxfp4", "fp8_e4m3", "mxfp8_e4m3"),
+        "hw_fp8_formats": ("fp8_e4m3_channel",),
+        "hw_fp4_formats": ("nvfp4", "mxfp4"),
+        "bucket_b_table_bytes_per_expert": 128,
+        "bucket_b_g2l_bytes_per_global_expert": 4,
+        "bucket_b_decode_capture_safe": True,
+        "bucket_b_prefill_capture_safe": False,
+        "bucket_c_capture_safe": False,
     },
     "silicon_profiles": SILICON_PROFILES,
     "workspace_scope": "separate_from_resident_weights",
@@ -264,11 +281,21 @@ def utq1_moe_table_bytes(e, roles, global_e):
     return 48 * e * roles + 4 * e + 8 * global_e if e else 0
 
 
+def native_fp_moe_table_bytes(e_bucket_b, global_e):
+    """Exact GPU metadata bytes of WS-16 NativeFpMoeDevicePlan (128 * E_B entry table + 4 * E_global int32 map)."""
+    require(type(e_bucket_b) is type(global_e) is int and 0 <= e_bucket_b <= global_e,
+            "invalid native_fp MoE byte inventory")
+    return 128 * e_bucket_b + 4 * global_e if e_bucket_b else 0
+
+
 def legacy_stack_rescale_buffer_bytes(k_pad, *, has_legacy_peak):
     """Resident bytes added by PqxLinearMethod rescale buffers (_pqx_suh_abs/_max/_norm)."""
     require(type(k_pad) is int and k_pad > 0 and type(has_legacy_peak) is bool,
             "invalid legacy rescale buffer inventory")
     return 8 * k_pad + 4 if has_legacy_peak else 0
+
+
+_NATIVE_CODEC_ALIASES = frozenset((*NATIVE_FORMATS, "fp8_e4m3_channel", "fp8_e4m3_block"))
 
 
 def stacked_launch_structure(codecs):
@@ -278,11 +305,11 @@ def stacked_launch_structure(codecs):
     """
     items = tuple(codecs)
     require(bool(items) and all(isinstance(c, str) for c in items), "stacked codecs must be non-empty strings")
-    native = [c for c in items if c in NATIVE_FORMATS]
+    native = [c for c in items if c in _NATIVE_CODEC_ALIASES]
     utq = [c for c in items if c == QUANT_FORMAT_UTQ1]
     legacy = [c for c in items if c in _LEGACY_CODEC_ALIASES]
     plain = [c for c in items if c in _PLAIN_CODEC_ALIASES]
-    unknown = [c for c in items if c not in NATIVE_FORMATS and c != QUANT_FORMAT_UTQ1
+    unknown = [c for c in items if c not in _NATIVE_CODEC_ALIASES and c != QUANT_FORMAT_UTQ1
                and c not in _LEGACY_CODEC_ALIASES and c not in _PLAIN_CODEC_ALIASES]
     if unknown:
         return {"admitted": False, "reason": f"unknown_codecs:{','.join(sorted(set(unknown)))}",

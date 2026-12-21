@@ -71,20 +71,26 @@ class StubNativeFpMoePlan:
         self.activation = activation
         self.limit = float(limit)
         self.g2l = g2l
+        # Enforce WS-16 ABI dtype contracts for passthrough formats (P1-7) and block-FP8 scale shapes (P0-1).
+        for w_gu, w_d, s_gu, fmt in zip(self.gu_w, self.d_w, self.gu_s, self.fmts):
+            if fmt == "bf16":
+                assert w_gu.dtype == torch.bfloat16 and w_d.dtype == torch.bfloat16, "WS-16 bf16 requires bfloat16"
+            elif fmt == "fp16":
+                assert w_gu.dtype == torch.float16 and w_d.dtype == torch.float16, "WS-16 fp16 requires float16"
+            elif fmt == "fp8_e4m3_block":
+                expected_n_blks = (w_gu.shape[0] + 127) // 128
+                assert s_gu.shape[0] == expected_n_blks, f"WS-16 fp8_block scale rows {s_gu.shape[0]} != {expected_n_blks}"
         self.table = torch.zeros(128 * len(self.gu_w), dtype=torch.uint8)
         self.calls = []
 
     def workspace_bytes(self, rows, topk):
-        return max(64, rows * topk * 16)
+        return max(512, rows * topk * 16)
 
     def resident_tensors(self):
+        # Match WS-16 NativeFpMoeDevicePlan::resident_tensors() EXACTLY: only table_ and g2l_ (NOT weights!).
         tensors = [self.table]
         if self.g2l is not None:
             tensors.append(self.g2l)
-        for seq in (self.gu_w, self.gu_s, self.d_w, self.d_s, self.gu_gs, self.d_gs):
-            for t in seq:
-                if t is not None:
-                    tensors.append(t)
         return tensors
 
     def _dequant(self, w, s, gs, fmt, strat):
@@ -118,8 +124,10 @@ class StubNativeFpMoePlan:
                     if self.limit:
                         g = g.clamp(max=self.limit)
                         u = u.clamp(-self.limit, self.limit)
-                    if self.activation in ("silu", "swiglu_oai"):
+                    if self.activation == "silu":
                         h = F.silu(g) * u
+                    elif self.activation == "swiglu_oai":
+                        h = (g * torch.sigmoid(1.702 * g)) * (u + 1.0)
                     else:
                         h = F.gelu(g, approximate="tanh") * u
                 acc[row] += (h @ w_d.T) * w_r
@@ -164,6 +172,16 @@ class StubNativeFpModule:
         backend="auto",
         validate_scales=False,
     ):
+        # Enforce WS-16 native_fp_host.cu exact forced-backend eligibility checks (P1-1).
+        caps = self.native_fp_capabilities()
+        n = int(weight.shape[0])
+        k = int(weight.shape[1]) * (2 if fmt in ("nvfp4", "mxfp4") else 1)
+        if backend == "hw_fp8":
+            if fmt != "fp8_e4m3_channel" or not caps["has_hw_fp8"] or (k % 16) != 0 or (n % 16) != 0:
+                raise RuntimeError(f"native_fp_linear: backend='hw_fp8' unavailable for fmt={fmt}")
+        elif backend == "hw_fp4":
+            if fmt not in ("nvfp4", "mxfp4") or not caps["has_hw_fp4"] or (k % 32) != 0 or (n % 16) != 0:
+                raise RuntimeError(f"native_fp_linear: backend='hw_fp4' unavailable for fmt={fmt}")
         self.calls.append((fmt, x.shape[0], backend))
         w_ref = dequant_native_reference(_key_for_abi(fmt, scale_strategy), weight, weight_scale, weight_global_scale)
         y = (x.double() @ w_ref.T).to(x.dtype)
@@ -306,17 +324,17 @@ def _tensors_from_payload(data: dict) -> dict[str, torch.Tensor]:
 # 1. Hardware-Maximal Dispatch Matrix across all 8 silicon profiles
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("arch,want_fp4_pre,want_fp8_pre,want_mx8_pre,want_uma", [
-    ("sm_121a", "hw_fp4", "hw_fp8", "hw_fp8", True),
-    ("sm_120", "hw_fp4", "hw_fp8", "hw_fp8", False),
-    ("sm_89", "dequant_blas", "hw_fp8", "dequant_blas", False),
-    ("sm_86", "dequant_blas", "dequant_blas", "dequant_blas", False),
-    ("sm_80", "dequant_blas", "dequant_blas", "dequant_blas", False),
-    ("gfx1201", "dequant_blas", "hw_fp8", "dequant_blas", False),
-    ("gfx1151", "dequant_blas", "dequant_blas", "dequant_blas", True),
-    ("apple_metal", "dequant_blas", "dequant_blas", "dequant_blas", True),
+@pytest.mark.parametrize("arch,want_fp4_pre,want_fp8_ch_pre,want_uma", [
+    ("sm_121a", "hw_fp4", "hw_fp8", True),
+    ("sm_120", "hw_fp4", "hw_fp8", False),
+    ("sm_89", "dequant_blas", "hw_fp8", False),
+    ("sm_86", "dequant_blas", "dequant_blas", False),
+    ("sm_80", "dequant_blas", "dequant_blas", False),
+    ("gfx1201", "dequant_blas", "hw_fp8", False),
+    ("gfx1151", "dequant_blas", "dequant_blas", True),
+    ("apple_metal", "dequant_blas", "dequant_blas", True),
 ])
-def test_dispatch_matrix_with_native_fp(arch, want_fp4_pre, want_fp8_pre, want_mx8_pre, want_uma):
+def test_dispatch_matrix_with_native_fp(arch, want_fp4_pre, want_fp8_ch_pre, want_uma):
     profile = profile_for_arch(arch, has_native_fp=True)
     assert profile.is_uma is want_uma
     nv4 = plan_native_dispatch(DelegateKey("nvfp4", "tensor_group", 16), profile)
@@ -330,9 +348,10 @@ def test_dispatch_matrix_with_native_fp(arch, want_fp4_pre, want_fp8_pre, want_m
         assert plan.decode_m_threshold == 8
     assert nv4.prefill_backend == want_fp4_pre
     assert mx4.prefill_backend == want_fp4_pre
-    assert fp8c.prefill_backend == want_fp8_pre
-    assert fp8b.prefill_backend == want_fp8_pre
-    assert mx8.prefill_backend == want_mx8_pre
+    assert fp8c.prefill_backend == want_fp8_ch_pre
+    # P1-1: WS-16 hw_fp8_gemm_into accepts fp8_e4m3_channel only; block FP8 and MXFP8 route to dequant_blas.
+    assert fp8b.prefill_backend == "dequant_blas"
+    assert mx8.prefill_backend == "dequant_blas"
 
 
 @pytest.mark.parametrize("arch,admits_fp4,admits_fp8", [
@@ -406,16 +425,18 @@ def test_stacked_qkv_mixed_utq1_nvfp4_fp8_block_tp2_and_kv_replication(runtime, 
             cfg.verify_complete_consumption(require_writes=True)
 
             # Decode (M=2 <= 8) routes native slices to zero-spill GEMV
+            gen_x = torch.Generator().manual_seed(4200 + rank)
             stub.calls.clear()
-            x_dec = torch.randn((2, k), dtype=torch.bfloat16)
+            x_dec = torch.randn((2, k), generator=gen_x, dtype=torch.bfloat16)
             y_dec = method.apply(layer, x_dec)
             assert [b for _, _, b in stub.calls] == ["gemv", "gemv"]
 
-            # Prefill (M=64 >= hw_fp4_m_threshold) routes nvfp4 -> hw_fp4, fp8_block -> hw_fp8
+            # Prefill (M=64 >= hw_fp4_m_threshold): nvfp4 delegates to WS-16 auto (hw_fp4 with capture-safe fallback),
+            # while fp8_e4m3_block routes to dequant_blas (WS-16 hw_fp8 accepts channel FP8 only).
             stub.calls.clear()
-            x_pre = torch.randn((64, k), dtype=torch.bfloat16)
+            x_pre = torch.randn((64, k), generator=gen_x, dtype=torch.bfloat16)
             y_pre = method.apply(layer, x_pre)
-            assert stub.calls == [("nvfp4", 64, "hw_fp4"), ("fp8_e4m3_block", 64, "hw_fp8")]
+            assert stub.calls == [("nvfp4", 64, "auto"), ("fp8_e4m3_block", 64, "dequant_blas")]
 
             q_slice = q_ref[rank * (nq // 2):(rank + 1) * (nq // 2)]
             want_dec = torch.cat([
@@ -423,7 +444,13 @@ def test_stacked_qkv_mixed_utq1_nvfp4_fp8_block_tp2_and_kv_replication(runtime, 
                 (x_dec.double() @ k_ref.T).to(torch.bfloat16),
                 (x_dec.double() @ v_ref.T).to(torch.bfloat16),
             ], dim=-1)
+            want_pre = torch.cat([
+                (x_pre.double() @ q_slice.T).to(torch.bfloat16),
+                (x_pre.double() @ k_ref.T).to(torch.bfloat16),
+                (x_pre.double() @ v_ref.T).to(torch.bfloat16),
+            ], dim=-1)
             torch.testing.assert_close(y_dec, want_dec, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(y_pre, want_pre, atol=2e-2, rtol=2e-2)
             assert ops.utq1_route_census(layer) == {
                 "utq1": {"native": 1, "fallback": 0, "plain": 0},
                 "nvfp4": {"native": 1, "fallback": 0, "plain": 0},
@@ -807,9 +834,465 @@ def test_all_native_moe_relu2_non_gated(runtime, tmp_path):
         method.process_weights_after_loading(layer)
         cfg.verify_complete_consumption(require_writes=True)
 
-        x = torch.randn((3, hidden), dtype=torch.float16)
+        g_x = torch.Generator().manual_seed(204)
+        x = torch.randn((3, hidden), generator=g_x, dtype=torch.float16)
         ids = torch.tensor([[0, 1], [1, 0], [0, 1]], dtype=torch.int64)
         w = torch.tensor([[0.7, 0.3], [0.6, 0.4], [0.5, 0.5]], dtype=torch.float32)
         got = method.apply(layer, x, w, ids)
         want = _reference_moe_forward(x, ids, w, refs, gated=False, activation="relu2")
         torch.testing.assert_close(got, want, atol=2e-2, rtol=2e-2)
+
+
+# ---------------------------------------------------------------------------
+# 6. R1 Anti-Sabotage Regression Tests (P0-1..P0-3, P1-1..P1-20, P3)
+# ---------------------------------------------------------------------------
+
+def test_p0_1_gated_block_fp8_non_128_inter_routes_bucket_c_and_matches_reference(runtime, tmp_path):
+    """P0-1: I=96, H=128 gated block-FP8 must NOT fuse gate+up scales into Bucket B; Bucket C matches reference."""
+    stub = StubNativeFpModule("sm_121a")
+    hidden, inter = 128, 96
+    d1, m1, r1 = _make_fp8_block("moe.experts.0.gate_proj", hidden, inter, seed=301)
+    d3, m3, r3 = _make_fp8_block("moe.experts.0.up_proj", hidden, inter, seed=302)
+    d2, m2, r2 = _make_fp8_block("moe.experts.0.down_proj", inter, hidden, seed=303)
+    data = d1 | d3 | d2
+    leaves = {
+        "moe.experts.0.gate_proj": m1,
+        "moe.experts.0.up_proj": m3,
+        "moe.experts.0.down_proj": m2,
+    }
+    write(tmp_path, data, extended=True, edit=lambda s: [s[k].update(v) for k, v in leaves.items()],
+          changes=dict(must_understand=["native_fp8_fp4"]))
+    raw = _tensors_from_payload(data)
+
+    with native_fp_override(stub), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
+        layer = runtime.experts(num_experts=1, topk=1)
+        layer.moe_config.hidden_dim = hidden
+        layer.moe_config.intermediate_size_per_partition = inter
+        layer.load_weights = lambda w: iter(())
+        cfg = configured(runtime, tmp_path)
+        method = layer.quant_method = cfg.get_quant_method(layer, "moe.experts")
+        method.create_weights(layer, 1, hidden, inter, torch.bfloat16)
+        mapped = [(k.removeprefix("moe.experts."), v) for k, v in cfg.get_checkpoint_weight_mapper().apply(raw.items())]
+        list(layer.load_weights(mapped))
+        method.process_weights_after_loading(layer)
+        assert method._native_fp_plan is None  # Must NOT fuse misaligned block-FP8 gate/up into Bucket B
+        assert len(method._general_experts) == 1  # Executed separately in Bucket C
+
+        gen = torch.Generator().manual_seed(304)
+        x = (torch.randn((4, hidden), generator=gen) * 0.25).to(torch.bfloat16)
+        ids = torch.zeros((4, 1), dtype=torch.int64)
+        w = torch.ones((4, 1), dtype=torch.float32)
+        got = method.apply(layer, x, w, ids)
+        want = _reference_moe_forward(x, ids, w, {0: (r1, r3, r2)}, gated=True, activation="silu")
+        torch.testing.assert_close(got, want, atol=2e-2, rtol=2e-2)
+
+
+def test_p0_2_limited_silu_vs_swiglu_oai_separate_formulas(runtime, tmp_path):
+    """P0-2: silu with limit=7 on (g=1, u=0) MUST produce 0.0, whereas swiglu_oai with limit=7 produces ~0.846."""
+    stub = StubNativeFpModule("sm_121a")
+    hidden, inter = 128, 128
+    w_gate = torch.zeros((inter, hidden), dtype=torch.bfloat16)
+    w_gate[:, 0] = 1.0  # g = x[:, 0] = 1.0
+    w_up = torch.zeros((inter, hidden), dtype=torch.bfloat16)  # u = 0.0
+    w_down = torch.zeros((hidden, inter), dtype=torch.bfloat16)
+    w_down[0, 0] = 1.0  # out[:, 0] = act(g=1.0, u=0.0)
+    data = {
+        "moe.experts.0.gate_proj.weight": ("BF16", [inter, hidden], _to_bytes(w_gate)),
+        "moe.experts.0.up_proj.weight": ("BF16", [inter, hidden], _to_bytes(w_up)),
+        "moe.experts.0.down_proj.weight": ("BF16", [hidden, inter], _to_bytes(w_down)),
+    }
+    # Add a dummy native expert 1 so PqxMixedMoEMethod is selected.
+    d1, m1, _ = _make_mxfp4("moe.experts.1.gate_proj", hidden, inter, seed=310)
+    d3, m3, _ = _make_mxfp4("moe.experts.1.up_proj", hidden, inter, seed=311)
+    d2, m2, _ = _make_mxfp4("moe.experts.1.down_proj", inter, hidden, seed=312)
+    data |= d1 | d3 | d2
+    leaves = {
+        "moe.experts.0.gate_proj": {"quant_format": "bf16"},
+        "moe.experts.0.up_proj": {"quant_format": "bf16"},
+        "moe.experts.0.down_proj": {"quant_format": "bf16"},
+        "moe.experts.1.gate_proj": m1,
+        "moe.experts.1.up_proj": m3,
+        "moe.experts.1.down_proj": m2,
+    }
+    write(tmp_path, data, extended=True, edit=lambda s: [s[k].update(v) for k, v in leaves.items()],
+          changes=dict(must_understand=["native_fp8_fp4"]))
+    raw = _tensors_from_payload(data)
+
+    x = torch.zeros((1, hidden), dtype=torch.bfloat16)
+    x[0, 0] = 1.0
+    ids = torch.zeros((1, 1), dtype=torch.int64)
+    w = torch.ones((1, 1), dtype=torch.float32)
+
+    with native_fp_override(stub), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
+        for act_name, expected_val in (("silu", 0.0), ("swiglu_oai", 1.0 / (1.0 + math.exp(-1.702)))):
+            layer = runtime.experts(num_experts=2, topk=1)
+            layer.moe_config.activation = act_name
+            layer.moe_config.hidden_dim = hidden
+            layer.moe_config.intermediate_size_per_partition = inter
+            layer.swiglu_limit = 7.0
+            layer.load_weights = lambda ws: iter(())
+            cfg = configured(runtime, tmp_path)
+            method = layer.quant_method = cfg.get_quant_method(layer, "moe.experts")
+            method.create_weights(layer, 2, hidden, inter, torch.bfloat16)
+            mapped = [(k.removeprefix("moe.experts."), v) for k, v in cfg.get_checkpoint_weight_mapper().apply(raw.items())]
+            list(layer.load_weights(mapped))
+            method.process_weights_after_loading(layer)
+            assert method._native_fp_plan.activation == act_name
+            got = method.apply(layer, x, w, ids)
+            assert abs(float(got[0, 0].item()) - expected_val) < 1e-2
+
+
+def test_p0_3_and_p1_8_stream_workspace_pool_and_capture_guards(runtime, tmp_path, monkeypatch):
+    """P0-3 & P1-8: Bucket B uses stream workspace pool & forces decode under capture; Bucket C refuses capture."""
+    stub = StubNativeFpModule("sm_121a")
+    hidden, inter = 128, 128
+    # E0: Bucket B (MXFP4), E1: Bucket C (rotated NVFP4)
+    d0g, m0g, _ = _make_mxfp4("moe.experts.0.gate_proj", hidden, inter, seed=320)
+    d0u, m0u, _ = _make_mxfp4("moe.experts.0.up_proj", hidden, inter, seed=321)
+    d0d, m0d, _ = _make_mxfp4("moe.experts.0.down_proj", inter, hidden, seed=322)
+    d1g, m1g, _, _, _ = _make_nvfp4("moe.experts.1.gate_proj", hidden, inter, seed=323, rotated=True, sides="in_only")
+    d1u, m1u, _, _, _ = _make_nvfp4("moe.experts.1.up_proj", hidden, inter, seed=324, rotated=True, sides="in_only")
+    d1d, m1d, _, _, _ = _make_nvfp4("moe.experts.1.down_proj", inter, hidden, seed=325, rotated=True, sides="in_only")
+    data = d0g | d0u | d0d | d1g | d1u | d1d
+    leaves = {
+        "moe.experts.0.gate_proj": m0g, "moe.experts.0.up_proj": m0u, "moe.experts.0.down_proj": m0d,
+        "moe.experts.1.gate_proj": m1g, "moe.experts.1.up_proj": m1u, "moe.experts.1.down_proj": m1d,
+    }
+    write(tmp_path, data, extended=True, edit=lambda s: [s[k].update(v) for k, v in leaves.items()],
+          changes=dict(must_understand=["native_fp8_fp4", "custom_rotation"]))
+    raw = _tensors_from_payload(data)
+
+    with native_fp_override(stub), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
+        layer = runtime.experts(num_experts=2, topk=1)
+        layer.moe_config.hidden_dim = hidden
+        layer.moe_config.intermediate_size_per_partition = inter
+        layer.load_weights = lambda ws: iter(())
+        cfg = configured(runtime, tmp_path)
+        method = layer.quant_method = cfg.get_quant_method(layer, "moe.experts")
+        method.create_weights(layer, 2, hidden, inter, torch.bfloat16)
+        mapped = [(k.removeprefix("moe.experts."), v) for k, v in cfg.get_checkpoint_weight_mapper().apply(raw.items())]
+        list(layer.load_weights(mapped))
+        method.process_weights_after_loading(layer)
+
+        gen = torch.Generator().manual_seed(326)
+        x = torch.randn((4, hidden), generator=gen, dtype=torch.bfloat16)
+        ids = torch.zeros((4, 1), dtype=torch.int64)
+        w = torch.ones((4, 1), dtype=torch.float32)
+
+        # Simulate capture: Bucket C must refuse fail-closed; Bucket B forces decode and allocates graph-owned work!
+        monkeypatch.setattr(ops, "_capturing", lambda _x: True)
+        with pytest.raises(RuntimeError, match="capture-safe"):
+            method.apply(layer, x, w, ids)
+        # Call Bucket B directly under capture: must force backend="decode" and leave eager pool untouched.
+        method._native_fp_plan.calls.clear()
+        method._native_ws_pool._eager.clear()
+        method._apply_native_fp_plan(x, ids, w)
+        assert method._native_fp_plan.calls == [(4, "decode")]
+        assert len(method._native_ws_pool._eager) == 0
+
+
+def test_p1_2_and_p1_5_exact_zero_byte_resident_reconciliation(runtime, tmp_path):
+    """P1-2 & P1-5: resident_tensors(layer) matches exact independent byte formula to 0 B (including Bucket B weights)."""
+    stub = StubNativeFpModule("sm_121a")
+    hidden, inter = 128, 128
+    d1, m1, _ = _make_mxfp4("moe.experts.0.gate_proj", hidden, inter, seed=330)
+    d3, m3, _ = _make_mxfp4("moe.experts.0.up_proj", hidden, inter, seed=331)
+    d2, m2, _ = _make_mxfp4("moe.experts.0.down_proj", inter, hidden, seed=332)
+    data = d1 | d3 | d2
+    leaves = {
+        "moe.experts.0.gate_proj": m1,
+        "moe.experts.0.up_proj": m3,
+        "moe.experts.0.down_proj": m2,
+    }
+    write(tmp_path, data, extended=True, edit=lambda s: [s[k].update(v) for k, v in leaves.items()],
+          changes=dict(must_understand=["native_fp8_fp4"]))
+    raw = _tensors_from_payload(data)
+
+    with native_fp_override(stub), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
+        layer = runtime.experts(num_experts=1, topk=1)
+        layer.moe_config.hidden_dim = hidden
+        layer.moe_config.intermediate_size_per_partition = inter
+        layer.load_weights = lambda ws: iter(())
+        cfg = configured(runtime, tmp_path)
+        method = layer.quant_method = cfg.get_quant_method(layer, "moe.experts")
+        method.create_weights(layer, 1, hidden, inter, torch.bfloat16)
+        mapped = [(k.removeprefix("moe.experts."), v) for k, v in cfg.get_checkpoint_weight_mapper().apply(raw.items())]
+        list(layer.load_weights(mapped))
+        method.process_weights_after_loading(layer)
+
+        # Independent exact byte calculation for 1 gated MXFP4 expert (H=128, I=128):
+        # gate_up weight: (256 * 64) = 16,384 B; gate_up scale: (256 * 4) = 1,024 B
+        # down weight:    (128 * 64) =  8,192 B; down scale:    (128 * 4) =   512 B
+        # Bucket B table: 128 * 1 = 128 B; g2l int32: 4 * 1 = 4 B
+        expected_bytes = (2 * inter * (hidden // 2) + 2 * inter * (hidden // 32)
+                          + hidden * (inter // 2) + hidden * (inter // 32)
+                          + 128 * 1 + 4 * 1)
+        actual_bytes = sum(t.untyped_storage().nbytes() for t in ops.resident_tensors(layer))
+        assert actual_bytes == expected_bytes, f"0-byte reconciliation mismatch: {actual_bytes} != {expected_bytes}"
+        assert not method._native_tensors, "All staging dict references must be released after Bucket B bind"
+
+
+def test_p1_6_stock_delegation_refuses_missing_destination_param():
+    """P1-6: _load_into_sublayer must fail closed if stock sublayer is missing an expected parameter."""
+    sub = torch.nn.Module()
+    sub.register_parameter("weight", torch.nn.Parameter(torch.empty((4, 4), dtype=torch.float32), requires_grad=False))
+    with pytest.raises(RuntimeError, match="missing required destination"):
+        native_dispatch._load_into_sublayer(
+            sub,
+            {"weight": torch.zeros((4, 4)), "weight_scale": torch.ones((4,))},
+            torch.device("cpu"),
+            "test_layer",
+        )
+
+
+def test_p1_7_fp16_passthrough_moe_declares_fp16_format(runtime, tmp_path):
+    """P1-7: BF16 expert weights cast to FP16 params_dtype must pass fmt='fp16' to WS-16 (not 'bf16')."""
+    stub = StubNativeFpModule("sm_121a")
+    hidden, inter = 128, 128
+    d0g, m0g, _ = _make_bf16("moe.experts.0.gate_proj", hidden, inter, seed=340)
+    d0u, m0u, _ = _make_bf16("moe.experts.0.up_proj", hidden, inter, seed=341)
+    d0d, m0d, _ = _make_bf16("moe.experts.0.down_proj", inter, hidden, seed=342)
+    d1g, m1g, _ = _make_mxfp4("moe.experts.1.gate_proj", hidden, inter, seed=343)
+    d1u, m1u, _ = _make_mxfp4("moe.experts.1.up_proj", hidden, inter, seed=344)
+    d1d, m1d, _ = _make_mxfp4("moe.experts.1.down_proj", inter, hidden, seed=345)
+    data = d0g | d0u | d0d | d1g | d1u | d1d
+    leaves = {
+        "moe.experts.0.gate_proj": m0g, "moe.experts.0.up_proj": m0u, "moe.experts.0.down_proj": m0d,
+        "moe.experts.1.gate_proj": m1g, "moe.experts.1.up_proj": m1u, "moe.experts.1.down_proj": m1d,
+    }
+    write(tmp_path, data, extended=True, edit=lambda s: [s[k].update(v) for k, v in leaves.items()],
+          changes=dict(must_understand=["native_fp8_fp4"]))
+    raw = _tensors_from_payload(data)
+
+    with native_fp_override(stub), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
+        layer = runtime.experts(num_experts=2, topk=1)
+        layer.moe_config.hidden_dim = hidden
+        layer.moe_config.intermediate_size_per_partition = inter
+        layer.load_weights = lambda ws: iter(())
+        cfg = configured(runtime, tmp_path)
+        method = layer.quant_method = cfg.get_quant_method(layer, "moe.experts")
+        method.create_weights(layer, 2, hidden, inter, torch.float16)
+        mapped = [(k.removeprefix("moe.experts."), v) for k, v in cfg.get_checkpoint_weight_mapper().apply(raw.items())]
+        list(layer.load_weights(mapped))
+        method.process_weights_after_loading(layer)
+        assert method._native_fp_plan.fmts == ["fp16", "mxfp4"]
+
+
+def test_p1_9_rejects_float_topk_ids(runtime, tmp_path):
+    """P1-9: Floating-point topk_ids must fail closed BEFORE any bucket executes."""
+    stub = StubNativeFpModule("sm_121a")
+    hidden, inter = 128, 128
+    d1, m1, _ = _make_mxfp4("moe.experts.0.gate_proj", hidden, inter, seed=350)
+    d3, m3, _ = _make_mxfp4("moe.experts.0.up_proj", hidden, inter, seed=351)
+    d2, m2, _ = _make_mxfp4("moe.experts.0.down_proj", inter, hidden, seed=352)
+    data = d1 | d3 | d2
+    leaves = {"moe.experts.0.gate_proj": m1, "moe.experts.0.up_proj": m3, "moe.experts.0.down_proj": m2}
+    write(tmp_path, data, extended=True, edit=lambda s: [s[k].update(v) for k, v in leaves.items()],
+          changes=dict(must_understand=["native_fp8_fp4"]))
+    raw = _tensors_from_payload(data)
+
+    with native_fp_override(stub), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
+        layer = runtime.experts(num_experts=1, topk=1)
+        layer.moe_config.hidden_dim = hidden
+        layer.moe_config.intermediate_size_per_partition = inter
+        layer.load_weights = lambda ws: iter(())
+        cfg = configured(runtime, tmp_path)
+        method = layer.quant_method = cfg.get_quant_method(layer, "moe.experts")
+        method.create_weights(layer, 1, hidden, inter, torch.bfloat16)
+        mapped = [(k.removeprefix("moe.experts."), v) for k, v in cfg.get_checkpoint_weight_mapper().apply(raw.items())]
+        list(layer.load_weights(mapped))
+        method.process_weights_after_loading(layer)
+
+        x = torch.zeros((2, hidden), dtype=torch.bfloat16)
+        bad_ids = torch.tensor([[0.9], [0.1]], dtype=torch.float32)
+        w = torch.ones((2, 1), dtype=torch.float32)
+        with pytest.raises(ValueError, match="int32/int64"):
+            method.apply(layer, x, w, bad_ids)
+
+
+def test_p1_10_native_padded_lm_head_uses_org_vocab_size(runtime, tmp_path):
+    """P1-10: Native ParallelLMHead with org_vocab_size=129 padded to 192 must bind cleanly and pad virtual output."""
+    stub = StubNativeFpModule("sm_121a")
+    hidden, org_vocab, padded_vocab = 128, 129, 192
+    d, m, ref = _make_fp8_channel("lm_head", hidden, org_vocab, seed=360)
+    write(tmp_path, d, extended=True, edit=lambda s: s["lm_head"].update(m),
+          changes=dict(must_understand=["native_fp8_fp4"]),
+          config=dict(tie_word_embeddings=False))
+    raw = _tensors_from_payload(d)
+
+    with native_fp_override(stub), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
+        head = runtime.head()
+        head.input_size = hidden
+        head.embedding_dim = hidden
+        head.org_vocab_size = org_vocab
+        head.num_embeddings = org_vocab
+        head.num_embeddings_padded = padded_vocab
+        head.output_size = padded_vocab
+        head.padding_size = 64
+        head.tp_size = 1
+        head.tp_rank = 0
+        cfg = configured(runtime, tmp_path)
+        method = head.quant_method = cfg.get_quant_method(head, "lm_head")
+        method.create_weights(head, hidden, [padded_vocab], hidden, padded_vocab, torch.bfloat16)
+        for name, val in cfg.get_checkpoint_weight_mapper().apply(raw.items()):
+            _, _, kind = name.rpartition(".")
+            p = getattr(head, kind)
+            p.weight_loader(p, val)
+        method.process_weights_after_loading(head)
+        cfg.verify_complete_consumption(require_writes=True)
+
+        gen = torch.Generator().manual_seed(361)
+        x = torch.randn((2, hidden), generator=gen, dtype=torch.bfloat16)
+        y = method.apply(head, x)
+        assert y.shape == (2, padded_vocab)
+        torch.testing.assert_close(y[:, :org_vocab], (x.double() @ ref.T).to(torch.bfloat16), atol=2e-2, rtol=2e-2)
+        assert torch.equal(y[:, org_vocab:], torch.zeros((2, padded_vocab - org_vocab), dtype=torch.bfloat16))
+
+
+def test_p1_11_native_linear_bias_records_consumption(runtime, tmp_path):
+    """P1-11: Loading bias via layer.bias.weight_loader records write so verify_complete_consumption(require_writes=True) passes."""
+    stub = StubNativeFpModule("sm_121a")
+    k, n = 128, 128
+    d, m, ref = _make_fp8_channel("proj", k, n, seed=370)
+    bias_val = torch.linspace(-0.5, 0.5, n, dtype=torch.bfloat16)
+    d["proj.bias"] = ("BF16", [n], _to_bytes(bias_val))
+    write(tmp_path, d, extended=True, edit=lambda s: s["proj"].update(m),
+          changes=dict(must_understand=["native_fp8_fp4"]))
+    raw = _tensors_from_payload(d)
+
+    with native_fp_override(stub), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
+        layer = runtime.linear.ColumnParallelLinear()
+        layer.has_bias = True
+        layer.input_size = k
+        layer.output_size = n
+        layer.weight_loader = lambda param, loaded: param.data.copy_(loaded)
+        cfg = configured(runtime, tmp_path)
+        method = layer.quant_method = cfg.get_quant_method(layer, "proj")
+        method.create_weights(layer, k, [n], k, n, torch.bfloat16)
+        # Simulate vLLM registering layer.bias AFTER create_weights using layer.weight_loader
+        bias_param = torch.nn.Parameter(torch.empty(n, dtype=torch.bfloat16), requires_grad=False)
+        bias_param.weight_loader = layer.weight_loader
+        layer.register_parameter("bias", bias_param)
+
+        for name, val in cfg.get_checkpoint_weight_mapper().apply(raw.items()):
+            _, _, kind = name.rpartition(".")
+            p = getattr(layer, kind)
+            p.weight_loader(p, val)
+        method.process_weights_after_loading(layer)
+        cfg.verify_complete_consumption(require_writes=True)
+
+        gen = torch.Generator().manual_seed(371)
+        x = torch.randn((2, k), generator=gen, dtype=torch.bfloat16)
+        y = method.apply(layer, x, bias=layer.bias)
+        want = (x.double() @ ref.T).to(torch.bfloat16) + bias_val
+        torch.testing.assert_close(y, want, atol=2e-2, rtol=2e-2)
+
+
+def test_p1_19_rejects_nonfinite_fp8_and_scales(runtime, tmp_path):
+    """P1-19: Non-finite FP8 weights and FP32 scales must be rejected at shard admission."""
+    k, n = 128, 128
+    d, m, _ = _make_fp8_channel("proj", k, n, seed=380)
+    write(tmp_path, d, extended=True, edit=lambda s: s["proj"].update(m),
+          changes=dict(must_understand=["native_fp8_fp4"]))
+    cfg = configured(runtime, tmp_path)
+    spec = cfg.checkpoint.leaves["proj"]
+    dummy_param = torch.empty(0)
+    bad_w = torch.full((n, k), float("nan"), dtype=torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="non-finite"):
+        native_dispatch.load_native_shard(dummy_param, bad_w, spec, "weight", 1, ((0, n),))
+    bad_s = torch.full((n,), float("inf"), dtype=torch.float32)
+    with pytest.raises(ValueError, match="non-finite"):
+        native_dispatch.load_native_shard(dummy_param, bad_s, spec, "weight_scale", 1, ((0, n),))
+
+
+def test_p1_20_uma_vs_discrete_sm120_sm121_and_mps_selection(monkeypatch):
+    """P1-20: sm_121a stays UMA even if is_integrated is absent; sm_120 stays discrete; implicit MPS resolves before extension."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+
+    # sm_121a without is_integrated attribute -> still authoritative UMA!
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda idx: SimpleNamespace(major=12, minor=1))
+    with native_fp_override(None):
+        p_gb10 = native_dispatch.detect_hardware_profile()
+    assert p_gb10.arch == "sm_121a" and p_gb10.is_uma is True and p_gb10.has_hw_fp4 is True
+
+    # sm_120 without is_integrated attribute -> discrete!
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda idx: SimpleNamespace(major=12, minor=0))
+    with native_fp_override(None):
+        p_5090 = native_dispatch.detect_hardware_profile()
+    assert p_5090.arch == "sm_120" and p_5090.is_uma is False and p_5090.has_hw_fp4 is True
+
+    # Implicit MPS: detect_hardware_profile resolves device='mps' BEFORE calling get_native_fp(dev).
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    seen_devs = []
+    monkeypatch.setattr(native_dispatch, "get_native_fp", lambda d=None: (seen_devs.append(d), None)[1])
+    fake_mps = SimpleNamespace(is_available=lambda: True)
+    monkeypatch.setattr(torch.backends, "mps", fake_mps, raising=False)
+    p_mps = native_dispatch.detect_hardware_profile()
+    assert p_mps.arch == "apple_metal" and p_mps.is_uma is True
+    assert seen_devs == [torch.device("mps")]
+
+
+def test_row_parallel_native_and_gelu_tanh_moe(runtime, tmp_path):
+    """P3: Direct RowParallelLinear native TP=2 sharding and gelu_tanh gated MoE parity."""
+    stub = StubNativeFpModule("sm_89")
+    k, n = 256, 128
+    d, m, ref = _make_mxfp4("down_proj", k, n, seed=390)
+    (tmp_path / "row").mkdir()
+    write(tmp_path / "row", d, extended=True, edit=lambda s: s["down_proj"].update(m),
+          changes=dict(must_understand=["native_fp8_fp4"]))
+    raw = _tensors_from_payload(d)
+
+    gen = torch.Generator().manual_seed(391)
+    x_full = (torch.randn((4, k), generator=gen) * 0.25).to(torch.bfloat16)
+    with native_fp_override(stub), hardware_profile_override(profile_for_arch("sm_89", has_native_fp=True)):
+        partials = []
+        for rank in (0, 1):
+            layer = runtime.linear.RowParallelLinear()
+            layer.tp_size, layer.tp_rank = 2, rank
+            layer.input_size, layer.output_size = k, n
+            cfg = configured(runtime, tmp_path / "row")
+            method = layer.quant_method = cfg.get_quant_method(layer, "down_proj")
+            method.create_weights(layer, k // 2, [n], k, n, torch.bfloat16)
+            for name, val in cfg.get_checkpoint_weight_mapper().apply(raw.items()):
+                _, _, kind = name.rpartition(".")
+                p = getattr(layer, kind)
+                p.weight_loader(p, val)
+            method.process_weights_after_loading(layer)
+            cfg.verify_complete_consumption(require_writes=True)
+            x_shard = x_full[:, rank * (k // 2):(rank + 1) * (k // 2)]
+            partials.append(method.apply(layer, x_shard).float())
+        got = (partials[0] + partials[1]).to(torch.bfloat16)
+        want = (x_full.double() @ ref.T).to(torch.bfloat16)
+        torch.testing.assert_close(got, want, atol=2e-2, rtol=2e-2)
+
+    # gelu_tanh MoE with Bucket B (mxfp4)
+    hidden, inter = 128, 128
+    dg, mg, rg = _make_mxfp4("moe.experts.0.gate_proj", hidden, inter, seed=392)
+    du, mu, ru = _make_mxfp4("moe.experts.0.up_proj", hidden, inter, seed=393)
+    dd, md, rd = _make_mxfp4("moe.experts.0.down_proj", inter, hidden, seed=394)
+    mdata = dg | du | dd
+    mleaves = {"moe.experts.0.gate_proj": mg, "moe.experts.0.up_proj": mu, "moe.experts.0.down_proj": md}
+    (tmp_path / "gelu").mkdir()
+    write(tmp_path / "gelu", mdata, extended=True, edit=lambda s: [s[k].update(v) for k, v in mleaves.items()],
+          changes=dict(must_understand=["native_fp8_fp4"]))
+    mraw = _tensors_from_payload(mdata)
+    with native_fp_override(stub), hardware_profile_override(profile_for_arch("sm_89", has_native_fp=True)):
+        layer = runtime.experts(num_experts=1, topk=1)
+        layer.moe_config.activation = "gelu_tanh"
+        layer.moe_config.hidden_dim = hidden
+        layer.moe_config.intermediate_size_per_partition = inter
+        layer.load_weights = lambda ws: iter(())
+        cfg = configured(runtime, tmp_path / "gelu")
+        method = layer.quant_method = cfg.get_quant_method(layer, "moe.experts")
+        method.create_weights(layer, 1, hidden, inter, torch.bfloat16)
+        mapped = [(k.removeprefix("moe.experts."), v) for k, v in cfg.get_checkpoint_weight_mapper().apply(mraw.items())]
+        list(layer.load_weights(mapped))
+        method.process_weights_after_loading(layer)
+        x = (torch.randn((3, hidden), generator=gen) * 0.25).to(torch.bfloat16)
+        ids = torch.zeros((3, 1), dtype=torch.int64)
+        w = torch.ones((3, 1), dtype=torch.float32)
+        got_m = method.apply(layer, x, w, ids)
+        want_m = _reference_moe_forward(x, ids, w, {0: (rg, ru, rd)}, gated=True, activation="gelu")
+        torch.testing.assert_close(got_m, want_m, atol=2e-2, rtol=2e-2)

@@ -673,8 +673,9 @@ class PqxConfig(QuantizationConfig):
             if len(components) == 1 and stacked is None:
                 s = native[0]
                 d, n = s.plan.in_features, s.plan.out_features
-                actual = (getattr(layer, "input_size", getattr(layer, "embedding_dim", d)),
-                          getattr(layer, "output_size", getattr(layer, "org_vocab_size", n)))
+                out_dim = (getattr(layer, "org_vocab_size", getattr(layer, "output_size", n))
+                           if head else getattr(layer, "output_size", getattr(layer, "org_vocab_size", n)))
+                actual = (getattr(layer, "input_size", getattr(layer, "embedding_dim", d)), out_dim)
                 if actual != (d, n):
                     raise ValueError(f"{prefix} native shape {(d, n)} does not match {actual}")
                 if self.native._factory is not _stock_config:

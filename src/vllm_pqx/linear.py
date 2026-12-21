@@ -235,8 +235,10 @@ class PqxLinearMethod(LinearMethodBase):
             param = nn.Parameter(torch.empty(0, dtype=dtype), requires_grad=False)
             set_weight_attrs(param, {"weight_loader": self._make_weight_loader(layer, kind)})
             layer.register_parameter(kind, param)
+        if self.config is not None and any(s.has_bias for s in self.leaf_specs):
+            self._wrap_bias_loader(layer)
 
-    def _make_weight_loader(self, layer, kind):
+    def _shard_index_map(self):
         by_id = {g if len(g) > 1 else g[0]: i for i, g in enumerate(self.shard_groups)}
         for alias, i in self.shard_id_map.items():
             if type(alias) is tuple or (type(alias) is int and len(self.ns) < len(self.partition_modes)
@@ -244,6 +246,48 @@ class PqxLinearMethod(LinearMethodBase):
                 continue
             if i < len(self.ns) and (len(self.shard_groups[i]) == 1 or alias is None and len(self.ns) == 1):
                 by_id[alias] = i
+        return by_id
+
+    def _wrap_bias_loader(self, layer):
+        by_id = self._shard_index_map()
+
+        def wrap_fn(orig):
+            if getattr(orig, "_pqx_bias_wrapped", False):
+                return orig
+
+            def wrapped(param, loaded_weight, *args, **kwargs):
+                res = orig(param, loaded_weight, *args, **kwargs)
+                bias_param = getattr(layer, "bias", None)
+                if bias_param is not None and param is bias_param and self.config is not None:
+                    raw = kwargs.get("loaded_shard_id")
+                    if raw is None and args:
+                        raw = args[0]
+                    if raw is None:
+                        raw = getattr(loaded_weight, "shard_id", None)
+                    valid = raw is None or type(raw) in (int, str) or (
+                        type(raw) is tuple and all(type(j) is int for j in raw)
+                    )
+                    idx = by_id.get(raw) if valid else None
+                    if type(idx) is int and self.leaf_specs[idx].has_bias:
+                        if ("bias", idx) not in layer._pqx_loaded_shards:
+                            self.config._record_shard(self.leaf_specs[idx], "bias", f"{self.prefix}.bias", raw)
+                            layer._pqx_loaded_shards.add(("bias", idx))
+                return res
+
+            wrapped._pqx_bias_wrapped = True
+            return wrapped
+
+        layer_wl = getattr(layer, "weight_loader", None)
+        if callable(layer_wl):
+            layer.weight_loader = wrap_fn(layer_wl)
+        bias_param = getattr(layer, "bias", None)
+        if bias_param is not None:
+            bias_wl = getattr(bias_param, "weight_loader", None)
+            if callable(bias_wl):
+                set_weight_attrs(bias_param, {"weight_loader": wrap_fn(bias_wl)})
+
+    def _make_weight_loader(self, layer, kind):
+        by_id = self._shard_index_map()
 
         def weight_loader(param, loaded_weight, loaded_shard_id=None):
             raw = loaded_shard_id if loaded_shard_id is not None else getattr(loaded_weight, "shard_id", None)

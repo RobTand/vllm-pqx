@@ -140,10 +140,8 @@ def detect_hardware_profile(
     """Dynamically detect active silicon capabilities (zero hardcoded hostnames)."""
     if _PROFILE_OVERRIDE is not None:
         return _PROFILE_OVERRIDE
-    mod = _validate_native_fp_module(native_fp_mod) if native_fp_mod is not None else get_native_fp(device)
-    has_native_fp = mod is not None
 
-    dev: torch.device | None = None
+    dev: torch.device
     if isinstance(device, torch.device):
         dev = device
     elif isinstance(device, int) and device >= 0 and torch.cuda.is_available():
@@ -154,6 +152,10 @@ def detect_hardware_profile(
         dev = torch.device("mps")
     else:
         dev = torch.device("cpu")
+
+    # Resolve the active device BEFORE selecting the extension so implicit MPS loads pqx_metal.native_fp.
+    mod = _validate_native_fp_module(native_fp_mod) if native_fp_mod is not None else get_native_fp(dev)
+    has_native_fp = mod is not None
 
     arch = "cpu"
     backend = "cpu"
@@ -168,7 +170,8 @@ def detect_hardware_profile(
         idx = dev.index if dev.index is not None else torch.cuda.current_device()
         props = torch.cuda.get_device_properties(idx)
         is_hip = bool(getattr(torch.version, "hip", None))
-        is_uma = bool(getattr(props, "is_integrated", False))
+        prop_integrated = getattr(props, "is_integrated", None)
+        is_uma = bool(prop_integrated) if prop_integrated is not None else False
         if is_hip:
             backend = "rocm"
             raw_arch = str(getattr(props, "gcnArchName", "") or "")
@@ -176,7 +179,7 @@ def detect_hardware_profile(
             has_hw_fp4 = False
             # RDNA 4 (gfx12xx) and CDNA3+ (gfx94x/gfx95x) provide hardware FP8 tensor/WMMA ops.
             has_hw_fp8 = arch.startswith(("gfx12", "gfx94", "gfx95"))
-            if arch == "gfx1151":
+            if arch in SILICON_PROFILES and SILICON_PROFILES[arch]["is_uma"]:
                 is_uma = True
         else:
             backend = "cuda"
@@ -184,6 +187,10 @@ def detect_hardware_profile(
             arch = _normalize_cuda_arch(major, minor)
             has_hw_fp4 = major >= 10
             has_hw_fp8 = major >= 9 or (major == 8 and minor >= 9)
+            # Authoritative UMA topology (e.g., GB10 sm_121a): never misclassify as discrete
+            # when PyTorch DeviceProperties omits is_integrated.
+            if arch in SILICON_PROFILES and SILICON_PROFILES[arch]["is_uma"]:
+                is_uma = True
     elif dev.type == "mps":
         arch = "apple_metal"
         backend = "metal"
@@ -201,7 +208,8 @@ def detect_hardware_profile(
                 if "has_hw_fp8" in caps:
                     has_hw_fp8 = bool(caps["has_hw_fp8"])
                 if "is_uma" in caps:
-                    is_uma = bool(caps["is_uma"])
+                    # Never downgrade authoritative UMA silicon (e.g. sm_121a / gfx1151 / mps) to discrete.
+                    is_uma = bool(caps["is_uma"]) or (arch in SILICON_PROFILES and bool(SILICON_PROFILES[arch]["is_uma"]))
                 if "decode_m_threshold" in caps:
                     decode_m = int(caps["decode_m_threshold"])
                 if "hw_fp8_m_threshold" in caps:
@@ -260,10 +268,12 @@ def plan_native_dispatch(
     hw_ok = hw_supports_format(profile, key)
     if profile.has_native_fp:
         fmt = key.quant_format
+        # WS-16 native_fp hw_fp8_gemm_into supports fp8_e4m3_channel only;
+        # block-128 FP8 and MXFP8 route prefill to dequant_blas (W8A16).
         if fmt in ("nvfp4", "mxfp4") and hw_ok:
             prefill = "hw_fp4"
             hw_m = profile.hw_fp4_m_threshold
-        elif fmt in ("fp8_e4m3", "mxfp8_e4m3") and hw_ok:
+        elif fmt == "fp8_e4m3" and key.scale_strategy == "channel" and hw_ok:
             prefill = "hw_fp8"
             hw_m = profile.hw_fp8_m_threshold
         else:
@@ -399,6 +409,8 @@ def load_native_shard(
         require(fmt in ("fp8_e4m3", "mxfp8_e4m3", "mxfp8_e5m2") and loaded_weight.dtype == expected_dtype
                 and tuple(loaded_weight.shape) == (n_full, d_full),
                 f"{spec.name}.{kind} invalid FP8 weight storage")
+        require(bool(torch.isfinite(loaded_weight.float()).all().item()),
+                f"{spec.name}.{kind} non-finite FP8 weight values")
         if discard:
             return None
         t = _slice_along(loaded_weight, 0 if dim == 1 else 1, ranges)
@@ -409,6 +421,8 @@ def load_native_shard(
             require(loaded_weight.dtype == torch.float32
                     and tuple(loaded_weight.shape) in ((n_full,), (n_full, 1)),
                     f"{spec.name}.{kind} invalid FP8 channel scale storage")
+            require(bool(torch.isfinite(loaded_weight).all().item()),
+                    f"{spec.name}.{kind} non-finite FP8 channel scale")
             if discard:
                 return None
             t = _slice_along(loaded_weight, 0, ranges) if dim == 1 else loaded_weight
@@ -417,6 +431,8 @@ def load_native_shard(
             require(loaded_weight.dtype == torch.float8_e4m3fn
                     and tuple(loaded_weight.shape) == (n_full, d_full // 16),
                     f"{spec.name}.{kind} invalid NVFP4 scale storage")
+            require(bool(torch.isfinite(loaded_weight.float()).all().item()),
+                    f"{spec.name}.{kind} non-finite NVFP4 group scale")
             if discard:
                 return None
             if dim == 1:
@@ -444,6 +460,8 @@ def load_native_shard(
         require(fmt == "fp8_e4m3" and loaded_weight.dtype == torch.float32
                 and tuple(loaded_weight.shape) == expected_shape,
                 f"{spec.name}.{kind} invalid FP8 block scale storage")
+        require(bool(torch.isfinite(loaded_weight).all().item()),
+                f"{spec.name}.{kind} non-finite FP8 block scale")
         if discard:
             return None
         blk_ranges = tuple((s // PAD_TO, math.ceil(e / PAD_TO)) for s, e in ranges)
@@ -497,15 +515,27 @@ def _make_delegated_sublayer(input_size: int, output_size: int, params_dtype: to
     return _DelegatedNativeSlice()
 
 
-def _load_into_sublayer(sub_layer: nn.Module, tensors: dict[str, torch.Tensor]) -> None:
+def _load_into_sublayer(sub_layer: nn.Module, tensors: dict[str, torch.Tensor], device: torch.device, prefix: str) -> None:
+    """Transfer every required native tensor into a stock-delegated sublayer, failing closed on missing targets."""
     for name, value in tensors.items():
         if not hasattr(sub_layer, name):
-            continue
+            raise RuntimeError(
+                f"{prefix}: delegated stock sublayer is missing required destination parameter/buffer {name!r}"
+            )
         param = getattr(sub_layer, name)
+        if not isinstance(param, torch.Tensor):
+            raise RuntimeError(f"{prefix}: delegated destination {name!r} is not a Tensor ({type(param).__name__})")
+        if param.device != device:
+            raise RuntimeError(f"{prefix}: delegated destination {name!r} on {param.device}, expected {device}")
         loader = getattr(param, "weight_loader", None)
         if callable(loader):
             loader(param, value)
         else:
+            if tuple(param.shape) != tuple(value.shape) or param.dtype != value.dtype:
+                raise RuntimeError(
+                    f"{prefix}: delegated destination {name!r} contract mismatch "
+                    f"param=({tuple(param.shape)}, {param.dtype}) vs value=({tuple(value.shape)}, {value.dtype})"
+                )
             param.data.copy_(value)
 
 
@@ -580,6 +610,10 @@ class NativeSliceRunner:
         if backend == "stock_vllm":
             y = self.stock_method.apply(self.stock_layer, x, bias=None)
         else:
+            # For HW tensor-core routes, pass backend="auto" so WS-16 applies its exact
+            # hardware/capture eligibility checks with accelerated dequant_blas fallback
+            # instead of raising on forced backend refusal (e.g., NVFP4 during CUDA graph capture).
+            call_backend = "auto" if backend in ("hw_fp4", "hw_fp8") else backend
             y = self.native_fp_mod.native_fp_linear(
                 x,
                 self.weight,
@@ -588,7 +622,7 @@ class NativeSliceRunner:
                 weight_global_scale=self.weight_global_scale,
                 input_global_scale=self.input_global_scale,
                 scale_strategy=self._scale_strategy,
-                backend=backend,
+                backend=call_backend,
                 validate_scales=False,
             )
         if self.svh is not None:
@@ -653,22 +687,27 @@ def build_native_slice_runner(
         require(svh.device == device, f"{prefix} svh must reside on {device}")
 
     if plan.decode_backend == "stock_vllm":
-        sub_layer = _make_delegated_sublayer(local_k, local_n, params_dtype).to(device)
+        sub_layer = _make_delegated_sublayer(local_k, local_n, params_dtype)
         stock_method = native_registry.get_quant_method(key, sub_layer, prefix or spec.name, rotation=None)
-        stock_method.create_weights(sub_layer, local_k, [local_n], local_k, local_n, params_dtype)
+        with torch.device(device):
+            stock_method.create_weights(sub_layer, local_k, [local_n], local_k, local_n, params_dtype)
+        sub_layer.to(device)
         payload = {weight_kind: weight, scale_kind: scale}
         if gscale is not None:
             payload["weight_global_scale"] = gscale
         if iscale is not None:
             payload["input_global_scale"] = iscale
-        _load_into_sublayer(sub_layer, payload)
+        _load_into_sublayer(sub_layer, payload, device, prefix or spec.name)
         stock_method.process_weights_after_loading(sub_layer)
-        # Release staging buffers so resident memory holds only the delegated sub-layer weights (zero duplication).
+        # Release ONLY transferred staging buffers (never suh/svh!) AFTER transfer & post-load succeed.
         if tensors is None:
             for kind in payload:
                 buf_name = f"{buffer_prefix}_{kind}_{slot_index}"
                 if buf_name in layer._buffers:
                     del layer._buffers[buf_name]
+        else:
+            for kind in payload:
+                tensors.pop(kind, None)
         layer.add_module(f"_pqx_native_sub_{slot_index}", sub_layer)
         return NativeSliceRunner(
             key,

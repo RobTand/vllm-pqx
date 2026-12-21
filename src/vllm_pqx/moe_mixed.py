@@ -32,6 +32,7 @@ from .native_dispatch import (
     native_leaf_kinds,
     native_placeholder_dtype,
 )
+from .runtime_contract import aligned_slab_slot
 from .spec_ext import (
     LEAF_TRELLIS_FORMATS,
     NATIVE_FORMATS,
@@ -98,6 +99,8 @@ def _apply_activation(g: torch.Tensor, u: torch.Tensor | None, act_name: str, li
             u32 = u32.clamp(-limit, limit)
         if act_name == "silu":
             return F.silu(g32) * u32
+        if act_name == "swiglu_oai":
+            return (g32 * torch.sigmoid(1.702 * g32)) * (u32 + 1.0)
         if act_name == "gelu":
             return F.gelu(g32, approximate="tanh") * u32
         raise NotImplementedError(f"unsupported gated MoE activation {act_name}")
@@ -106,14 +109,21 @@ def _apply_activation(g: torch.Tensor, u: torch.Tensor | None, act_name: str, li
     raise NotImplementedError(f"unsupported ungated MoE activation {act_name}")
 
 
-def _native_fp_moe_fmt(leaf) -> tuple[str, str | None]:
+def _native_fp_moe_fmt(leaf, params_dtype: torch.dtype) -> tuple[str, str | None]:
     if leaf.quant_format == "bf16":
-        return "bf16", None
+        if params_dtype == torch.bfloat16:
+            return "bf16", None
+        if params_dtype == torch.float16:
+            return "fp16", None
+        raise ValueError(f"{leaf.name}: unsupported resident passthrough dtype {params_dtype}")
     if leaf.quant_format == "fp8_e4m3":
         if leaf.plan.weight_scale_name == "weight_scale_inv":
             return "fp8_e4m3_block", "block"
         return "fp8_e4m3_channel", "channel"
     return leaf.quant_format, None
+
+
+_MIXED_ACTIVATIONS = _ACTIVATIONS | {"swiglu_oai": (3, "swiglu_oai", True)}
 
 
 class PqxMixedMoEMethod(FusedMoEMethodBase):
@@ -129,6 +139,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         self._has_utq1 = any(s.quant_format == QUANT_FORMAT_UTQ1 for s in expert_leaves.values())
         self._has_native = any(s.quant_format in NATIVE_FORMATS for s in expert_leaves.values())
         self._utq_pool = (config._utq_pool if config else ops.Utq1WorkspacePool()) if self._has_utq1 else None
+        self._native_ws_pool = ops.Utq1WorkspacePool()
         self.global_num_experts = moe.num_experts
         self.local_num_experts = moe.num_local_experts
         self.topk = moe.experts_per_token
@@ -136,9 +147,9 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                 and self.global_num_experts > 0 and 1 <= self.topk <= 32):
             raise ValueError(f"{prefix} invalid expert count or topk (PQX gather supports 1..32)")
         activation = getattr(moe.activation, "value", moe.activation)
-        if activation not in _ACTIVATIONS:
+        if activation not in _MIXED_ACTIVATIONS:
             raise NotImplementedError(f"{prefix} unsupported activation {activation}")
-        self.act_id, self.act_name, self.gated = _ACTIVATIONS[activation]
+        self.act_id, self.act_name, self.gated = _MIXED_ACTIVATIONS[activation]
         self._native_activation = activation
         self._ready = False
 
@@ -159,8 +170,8 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                 limits[value] = ops.moe_swiglu_limit(value)
         if len(limits) > 1:
             raise ValueError(f"{self.prefix} conflicting swiglu_limit")
-        if any(limits.values()) and not (self.act_name == "silu" and self.gated):
-            raise NotImplementedError(f"{self.prefix} swiglu_limit requires silu activation")
+        if any(limits.values()) and not (self.act_name in ("silu", "swiglu_oai") and self.gated):
+            raise NotImplementedError(f"{self.prefix} swiglu_limit requires silu or swiglu_oai activation")
         self.swiglu_limit = next(iter(limits.values()), None)
         self.act_limit = self.swiglu_limit or 0.0
 
@@ -303,13 +314,15 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
             for norm in self.shards[role, e][1].values()
         }
 
-        # Pre-size slab arena for trellis experts (if any).
+        # Pre-size slab arena for trellis experts (if any), using aligned slot sizes matching _MoESlabArena.
         self._trellis_roles = tuple(
             (role, e) for role, e in self._ordered_roles
             if self.shards[role, e][0].quant_format in LEAF_TRELLIS_FORMATS
         )
         self._arena = _MoESlabArena(layer, (
-            math.prod(self._trellis_plane_shape(role, plane, self.shards[role, e][0])) * ops.WIRE_DTYPES[plane].itemsize
+            aligned_slab_slot(
+                math.prod(self._trellis_plane_shape(role, plane, self.shards[role, e][0])) * ops.WIRE_DTYPES[plane].itemsize
+            )
             for role, e in self._trellis_roles for plane in _PLANES
         )) if self._trellis_roles else None
 
@@ -483,10 +496,15 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                 return False
             if leaf.quant_format in NATIVE_FORMATS and leaf.plan.is_rotated:
                 return False
-        fmts = [_native_fp_moe_fmt(leaf) for leaf in leaves]
+        fmts = [_native_fp_moe_fmt(leaf, self._params_dtype) for leaf in leaves]
         if len(set(fmts)) != 1:
             return False
-        fmt, _ = fmts[0]
+        fmt, strat = fmts[0]
+        # P0-1: WS-16 fused gate_up indexes block-FP8 scales by (row >> 7). When I % 128 != 0,
+        # concatenating separately blocked gate and up scales misaligns up rows onto gate blocks.
+        # Route such experts to Bucket C where gate and up execute with independent scale grids.
+        if self.gated and fmt == "fp8_e4m3_block" and (self.inter_logical % PAD_TO) != 0:
+            return False
         if fmt == "nvfp4" and self.gated:
             g1 = self._native_tensors["w1", local]["weight_global_scale"]
             g3 = self._native_tensors["w3", local]["weight_global_scale"]
@@ -509,9 +527,8 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         device = self._device = self._layer_device(layer)
         self._utq_handle = None
         self._native_fp_plan = None
-        self._native_fp_work = None
         self._general_experts = {}  # local_id -> dict(w1=..., w3=..., w2=...)
-        self._general_g2l = None
+        self._general_g2l_map = {}  # global_expert_id -> bucket_c_local_idx (CPU dict, 0 B GPU overhead)
         self._role_utq_handles = []
         layer._pqx_utq1_plans = ()
         layer._pqx_native_fp_plans = ()
@@ -548,6 +565,8 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
 
         # --- Bucket A: UTQ1/Trellis MoE Plan ---
         if bucket_a:
+            require(self._native_activation in _ACTIVATIONS,
+                    f"{self.prefix} Bucket A UTQ1/trellis does not support activation {self._native_activation!r}")
             _outside_capture()
             ops.get_utq_ext(device)
             g2l_a = [-1] * self.global_num_experts
@@ -584,20 +603,24 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
             g2l_b_t = _keep(layer, "g2l_native_fp", torch.tensor(g2l_b, dtype=torch.int32, device=device))
             gu_w, gu_s, d_w, d_s = [], [], [], []
             gu_gs, d_gs, fmts, strategies = [], [], [], []
-            for e, local in bucket_b:
+            for idx, (e, local) in enumerate(bucket_b):
                 s1 = self.shards["w1", e][0]
-                fmt, strat = _native_fp_moe_fmt(s1)
+                fmt, strat = _native_fp_moe_fmt(s1, self._params_dtype)
                 fmts.append(fmt)
                 strategies.append(strat)
                 for role in role_order:
                     routes.append((s1.quant_format, "plain" if s1.quant_format == "bf16" else "native"))
-                if fmt == "bf16":
+                if fmt in ("bf16", "fp16"):
                     w1 = self._bf16_weights["w1", local]
                     w_gu = torch.cat([w1, self._bf16_weights["w3", local]], dim=0).contiguous() if self.gated else w1
+                    w_dn = self._bf16_weights["w2", local]
+                    # Register fused/retained Bucket B weights explicitly so resident_tensors(layer) is 0-byte exact.
+                    if self.gated:
+                        w_gu = _keep(layer, f"nfp_gu_w_{idx}", w_gu)
                     gu_w.append(w_gu)
                     gu_s.append(None)
                     gu_gs.append(None)
-                    d_w.append(self._bf16_weights["w2", local])
+                    d_w.append(w_dn)
                     d_s.append(None)
                     d_gs.append(None)
                 else:
@@ -607,16 +630,29 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                     t2 = self._native_tensors["w2", local]
                     if self.gated:
                         t3 = self._native_tensors["w3", local]
-                        gu_w.append(torch.cat([t1[w_key], t3[w_key]], dim=0).contiguous())
-                        gu_s.append(torch.cat([t1[s_key], t3[s_key]], dim=0).contiguous())
+                        w_gu = _keep(layer, f"nfp_gu_w_{idx}", torch.cat([t1[w_key], t3[w_key]], dim=0).contiguous())
+                        s_gu = _keep(layer, f"nfp_gu_s_{idx}", torch.cat([t1[s_key], t3[s_key]], dim=0).contiguous())
+                        gs_gu = t1.get("weight_global_scale")
+                        if gs_gu is not None:
+                            gs_gu = _keep(layer, f"nfp_gu_gs_{idx}", gs_gu)
                     else:
-                        gu_w.append(t1[w_key])
-                        gu_s.append(t1[s_key])
-                    gu_gs.append(t1.get("weight_global_scale"))
+                        w_gu = t1[w_key]
+                        s_gu = t1[s_key]
+                        gs_gu = t1.get("weight_global_scale")
+                    gu_w.append(w_gu)
+                    gu_s.append(s_gu)
+                    gu_gs.append(gs_gu)
                     d_w.append(t2[w_key])
                     d_s.append(t2[s_key])
                     d_gs.append(t2.get("weight_global_scale"))
-            act_map = {"silu": "swiglu_oai" if self.act_limit else "silu", "gelu": "gelu", "relu2": "relu2"}
+            # P0-2: preserve exact activation formula (never remap limited "silu" to "swiglu_oai").
+            act_map = {
+                "silu": "silu",
+                "swiglu_oai": "swiglu_oai",
+                "gelu": "gelu",
+                "gelu_tanh": "gelu",
+                "relu2": "relu2",
+            }
             self._native_fp_plan = native_fp_mod.NativeFpMoePlan(
                 gu_w, gu_s, d_w, d_s,
                 expert_formats=fmts,
@@ -629,9 +665,13 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                 validate_scales=False,
             )
             layer._pqx_native_fp_plans = (self._native_fp_plan,)
-            # Release gated staging buffers superseded by concatenated gate_up tensors (zero weight duplication).
-            if self.gated:
-                for _, local in bucket_b:
+            # P0-3: reserve capture-bound workspace on the stream-keyed workspace pool before capture.
+            _, max_rows = ops.utq1_capture_bounds()
+            cap_bytes = max(int(self._native_fp_plan.workspace_bytes(max_rows, self.topk)), 512)
+            self._native_ws_pool.reserve(device, cap_bytes)
+            # Release superseded staging buffers and drop dict references so zero duplicate storage persists.
+            for _, local in bucket_b:
+                if self.gated:
                     for role in ("w1", "w3"):
                         for kind in list(self._native_tensors.get((role, local), ())):
                             buf_name = f"_pqx_moe_{role}_{kind}_{local}"
@@ -642,32 +682,42 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                             del layer._buffers[buf_bf16]
                         self._native_tensors.pop((role, local), None)
                         self._bf16_weights.pop((role, local), None)
+                else:
+                    self._native_tensors.pop(("w1", local), None)
+                    self._bf16_weights.pop(("w1", local), None)
+                self._native_tensors.pop(("w2", local), None)
+                self._bf16_weights.pop(("w2", local), None)
 
         # --- Bucket C: General per-expert / per-role heterogeneous cohort ---
         if bucket_c:
-            g2l_c = [-1] * self.global_num_experts
             for idx, (e, local) in enumerate(bucket_c):
-                g2l_c[e] = idx
+                self._general_g2l_map[e] = idx
                 role_runners = {}
                 for role in role_order:
                     leaf, _ = self.shards[role, e]
                     in_dim, out_dim = (self.inter_logical, self.hidden_size) if role == "w2" else (self.hidden_size, self.inter_logical)
                     if leaf.quant_format in NATIVE_FORMATS:
+                        role_tensors = self._native_tensors[role, local]
+                        before_keys = set(role_tensors)
                         runner = build_native_slice_runner(
                             leaf, layer, f"moe_{role}_{local}", device, in_dim, out_dim, self._params_dtype,
                             profile=profile, native_registry=native_registry,
                             prefix=f"{self.prefix}.{e}.{role}",
-                            tensors=self._native_tensors[role, local],
+                            tensors=role_tensors,
                         )
                         if runner.plan.decode_backend == "stock_vllm":
-                            for kind in self._native_tensors[role, local]:
+                            # Only remove staging buffers for keys actually transferred to stock_layer;
+                            # keep suh/svh registered on layer while runner owns them (P1-5).
+                            transferred = before_keys - set(role_tensors)
+                            for kind in transferred:
                                 buf_name = f"_pqx_moe_{role}_{kind}_{local}"
                                 if buf_name in layer._buffers:
                                     del layer._buffers[buf_name]
+                        self._native_tensors.pop((role, local), None)
                         role_runners[role] = ("native", runner)
                         routes.append((leaf.quant_format, runner.route_kind))
                     elif leaf.quant_format == "bf16":
-                        role_runners[role] = ("bf16", self._bf16_weights[role, local])
+                        role_runners[role] = ("bf16", self._bf16_weights.pop((role, local)))
                         routes.append(("bf16", "plain"))
                     elif leaf.quant_format == QUANT_FORMAT_UTQ1:
                         ops.get_utq_ext(device)
@@ -685,7 +735,6 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                             f"{leaf.name} mixed-role legacy trellis expert requires uniform trellis expert"
                         )
                 self._general_experts[idx] = role_runners
-            self._general_g2l = _keep(layer, "g2l_general", torch.tensor(g2l_c, dtype=torch.long, device=device))
             self._general_count = len(bucket_c)
 
         all_utq_plans = []
@@ -710,36 +759,40 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         return kernel.pqx_utq1_linear_fwd(x, handle.plan_id, width, False, None)
 
     def _apply_general(self, x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
+        if ops._capturing(x):
+            raise RuntimeError(
+                f"{self.prefix}: Bucket C heterogeneous/unfused MoE dispatch uses host routing and is "
+                f"not CUDA/HIP graph capture-safe; run eager or place all experts in Bucket A/B"
+            )
         bsz = x.shape[0]
         if bsz == 0:
             return x.new_empty((0, self.hidden_size))
-        ids = topk_ids.long()
-        valid = (ids >= 0) & (ids < self.global_num_experts)
-        local_ids = torch.where(valid, self._general_g2l[ids.clamp(0, self.global_num_experts - 1)], -1)
-        flat_ids = local_ids.reshape(-1)
-        flat_w = topk_weights.float().reshape(-1)
-        active = (flat_ids >= 0) & (flat_w != 0)
-        if not bool(active.any().item()):
-            return x.new_zeros((bsz, self.hidden_size))
+        ids_cpu = topk_ids.detach().to("cpu", non_blocking=False).tolist()
+        w_flat = topk_weights.float()
+        buckets_tok: list[list[int]] = [[] for _ in range(self._general_count)]
+        buckets_slot: list[list[int]] = [[] for _ in range(self._general_count)]
+        g2l_map = self._general_g2l_map
+        for t_idx, row in enumerate(ids_cpu):
+            for k_idx, eid in enumerate(row):
+                local_idx = g2l_map.get(eid)
+                if local_idx is not None:
+                    buckets_tok[local_idx].append(t_idx)
+                    buckets_slot[local_idx].append(t_idx * self.topk + k_idx)
 
-        active_idx = torch.nonzero(active, as_tuple=False).squeeze(-1)
-        active_experts = flat_ids.index_select(0, active_idx)
-        active_tokens = active_idx // self.topk
-        active_weights = flat_w.index_select(0, active_idx)
-
-        order = active_experts.argsort(stable=True)
-        sorted_experts = active_experts.index_select(0, order)
-        sorted_tokens = active_tokens.index_select(0, order)
-        sorted_weights = active_weights.index_select(0, order)
-
-        counts = torch.bincount(sorted_experts, minlength=self._general_count).tolist()
         acc = x.new_zeros((bsz, self.hidden_size), dtype=torch.float32)
-        offset = 0
-        for local_idx, m_e in enumerate(counts):
-            if m_e == 0:
+        flat_w = w_flat.reshape(-1)
+        for local_idx, tok_list in enumerate(buckets_tok):
+            if not tok_list:
                 continue
-            tok_e = sorted_tokens[offset:offset + m_e]
-            w_e = sorted_weights[offset:offset + m_e]
+            tok_e = torch.tensor(tok_list, dtype=torch.long, device=x.device)
+            slot_e = torch.tensor(buckets_slot[local_idx], dtype=torch.long, device=x.device)
+            w_e = flat_w.index_select(0, slot_e)
+            nz = w_e != 0
+            if not bool(nz.any().item()):
+                continue
+            if not bool(nz.all().item()):
+                tok_e = tok_e[nz]
+                w_e = w_e[nz]
             x_e = x.index_select(0, tok_e).contiguous()
             runners = self._general_experts[local_idx]
             g = self._run_role(runners["w1"], x_e)
@@ -747,18 +800,27 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
             mid = _apply_activation(g, u, self.act_name, self.act_limit).to(x.dtype)
             y_e = self._run_role(runners["w2"], mid).float() * w_e.unsqueeze(-1)
             acc.index_add_(0, tok_e, y_e)
-            offset += m_e
         return acc.to(x.dtype)
 
     def _apply_native_fp_plan(self, x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
         bsz = x.shape[0]
         if bsz == 0:
             return x.new_empty((0, self.hidden_size))
-        need = int(self._native_fp_plan.workspace_bytes(bsz, self.topk))
-        if self._native_fp_work is None or self._native_fp_work.numel() < need:
-            self._native_fp_work = torch.empty(max(need, 1), dtype=torch.uint8, device=self._device)
+        capturing = ops._capturing(x)
+        if capturing:
+            # P1-8: Bucket B prefill synchronizes counts D2H (breaks graph capture); force pure-device decode.
+            if bsz * self.topk > 65535:
+                raise RuntimeError(
+                    f"{self.prefix}: Bucket B NativeFpMoePlan cannot execute M*topk={bsz * self.topk} > 65535 "
+                    f"under CUDA/HIP graph capture (prefill requires D2H routing sync)"
+                )
+            backend = "decode"
+        else:
+            backend = "auto"
+        need = max(int(self._native_fp_plan.workspace_bytes(bsz, self.topk)), 512)
+        work = self._native_ws_pool.workspace(x, need, capturing=capturing)
         out = x.new_zeros((bsz, self.hidden_size))
-        self._native_fp_plan.run_into(x, topk_ids, topk_weights, out, self._native_fp_work, backend="auto")
+        self._native_fp_plan.run_into(x, topk_ids, topk_weights, out, work, backend=backend)
         return out
 
     def apply(self, layer, x, topk_weights, topk_ids, shared_experts=None, shared_experts_input=None):
@@ -768,8 +830,13 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
             raise ValueError(f"{self.prefix} expected FP16 or BF16 input of width {self.hidden_size}")
         bsz = x.shape[0]
         if (topk_ids.shape != (bsz, self.topk) or topk_weights.shape != topk_ids.shape
+                or topk_ids.dtype not in (torch.int32, torch.int64)
+                or topk_weights.dtype not in (torch.half, torch.bfloat16, torch.float32)
                 or not (x.device == topk_ids.device == topk_weights.device == self._device)):
-            raise ValueError(f"{self.prefix} expected routing tensors of shape {(bsz, self.topk)} on {self._device}")
+            raise ValueError(
+                f"{self.prefix} expected int32/int64 topk_ids and float16/bfloat16/float32 topk_weights "
+                f"of shape {(bsz, self.topk)} on {self._device}"
+            )
         if bsz == 0 or not self.local_num_experts:
             return x.new_zeros((bsz, self.hidden_size))
 
