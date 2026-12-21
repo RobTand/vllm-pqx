@@ -1,6 +1,160 @@
-"""UTQ1 byte and dispatch accounting for checkpoint planners."""
+"""UTQ1 byte and dispatch accounting for checkpoint planners (pure stdlib, zero torch)."""
 
 from .spec_ext import UTQ1_K2, LEGACY_TRELLIS_FORMATS, NATIVE_FORMATS, QUANT_FORMAT_UTQ1, TILE, require
+
+NATIVE_FP_ABI_VERSION = 1
+DECODE_M_THRESHOLD = 8
+HW_FP8_M_THRESHOLD = 32
+HW_FP4_M_THRESHOLD = 64
+
+# Canonical silicon capability table (published via UTQ1_RUNTIME_CONTRACT["silicon_profiles"]).
+# Runtime dispatch detects hardware dynamically via driver/device properties (zero hardcoded hostnames).
+SILICON_PROFILES = {
+    "sm_121a": {
+        "arch": "sm_121a",
+        "backend": "cuda",
+        "is_uma": True,
+        "has_hw_fp4": True,
+        "has_hw_fp8": True,
+        "decode_m_threshold": DECODE_M_THRESHOLD,
+        "hw_fp8_m_threshold": HW_FP8_M_THRESHOLD,
+        "hw_fp4_m_threshold": HW_FP4_M_THRESHOLD,
+        "formats": {
+            "utq1": {"decode": "utq1_gemv", "prefill": "utq1_mma"},
+            "nvfp4": {"decode": "w4a16_gemv", "prefill": "hw_fp4_gemm"},
+            "mxfp4": {"decode": "w4a16_gemv", "prefill": "hw_fp4_gemm"},
+            "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "hw_fp8_gemm"},
+            "mxfp8_e4m3": {"decode": "w8a16_gemv", "prefill": "hw_fp8_gemm"},
+            "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
+        },
+    },
+    "sm_120": {
+        "arch": "sm_120",
+        "backend": "cuda",
+        "is_uma": False,
+        "has_hw_fp4": True,
+        "has_hw_fp8": True,
+        "decode_m_threshold": DECODE_M_THRESHOLD,
+        "hw_fp8_m_threshold": HW_FP8_M_THRESHOLD,
+        "hw_fp4_m_threshold": HW_FP4_M_THRESHOLD,
+        "formats": {
+            "utq1": {"decode": "utq1_gemv", "prefill": "utq1_mma"},
+            "nvfp4": {"decode": "w4a16_gemv", "prefill": "hw_fp4_gemm"},
+            "mxfp4": {"decode": "w4a16_gemv", "prefill": "hw_fp4_gemm"},
+            "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "hw_fp8_gemm"},
+            "mxfp8_e4m3": {"decode": "w8a16_gemv", "prefill": "hw_fp8_gemm"},
+            "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
+        },
+    },
+    "sm_89": {
+        "arch": "sm_89",
+        "backend": "cuda",
+        "is_uma": False,
+        "has_hw_fp4": False,
+        "has_hw_fp8": True,
+        "decode_m_threshold": DECODE_M_THRESHOLD,
+        "hw_fp8_m_threshold": HW_FP8_M_THRESHOLD,
+        "hw_fp4_m_threshold": HW_FP4_M_THRESHOLD,
+        "formats": {
+            "utq1": {"decode": "utq1_gemv", "prefill": "utq1_mma"},
+            "nvfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
+            "mxfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
+            "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "hw_fp8_gemm"},
+            "mxfp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
+            "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
+        },
+    },
+    "sm_86": {
+        "arch": "sm_86",
+        "backend": "cuda",
+        "is_uma": False,
+        "has_hw_fp4": False,
+        "has_hw_fp8": False,
+        "decode_m_threshold": DECODE_M_THRESHOLD,
+        "hw_fp8_m_threshold": HW_FP8_M_THRESHOLD,
+        "hw_fp4_m_threshold": HW_FP4_M_THRESHOLD,
+        "formats": {
+            "utq1": {"decode": "utq1_gemv", "prefill": "utq1_mma"},
+            "nvfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
+            "mxfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
+            "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
+            "mxfp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
+            "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
+        },
+    },
+    "sm_80": {
+        "arch": "sm_80",
+        "backend": "cuda",
+        "is_uma": False,
+        "has_hw_fp4": False,
+        "has_hw_fp8": False,
+        "decode_m_threshold": DECODE_M_THRESHOLD,
+        "hw_fp8_m_threshold": HW_FP8_M_THRESHOLD,
+        "hw_fp4_m_threshold": HW_FP4_M_THRESHOLD,
+        "formats": {
+            "utq1": {"decode": "utq1_gemv", "prefill": "utq1_mma"},
+            "nvfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
+            "mxfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
+            "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
+            "mxfp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
+            "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
+        },
+    },
+    "gfx1201": {
+        "arch": "gfx1201",
+        "backend": "rocm",
+        "is_uma": False,
+        "has_hw_fp4": False,
+        "has_hw_fp8": True,
+        "decode_m_threshold": DECODE_M_THRESHOLD,
+        "hw_fp8_m_threshold": HW_FP8_M_THRESHOLD,
+        "hw_fp4_m_threshold": HW_FP4_M_THRESHOLD,
+        "formats": {
+            "utq1": {"decode": "utq1_gemv", "prefill": "utq1_mma"},
+            "nvfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
+            "mxfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
+            "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "hw_fp8_gemm"},
+            "mxfp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
+            "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
+        },
+    },
+    "gfx1151": {
+        "arch": "gfx1151",
+        "backend": "rocm",
+        "is_uma": True,
+        "has_hw_fp4": False,
+        "has_hw_fp8": False,
+        "decode_m_threshold": DECODE_M_THRESHOLD,
+        "hw_fp8_m_threshold": HW_FP8_M_THRESHOLD,
+        "hw_fp4_m_threshold": HW_FP4_M_THRESHOLD,
+        "formats": {
+            "utq1": {"decode": "utq1_gemv", "prefill": "utq1_mma"},
+            "nvfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
+            "mxfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
+            "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
+            "mxfp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
+            "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
+        },
+    },
+    "apple_metal": {
+        "arch": "apple_metal",
+        "backend": "metal",
+        "is_uma": True,
+        "has_hw_fp4": False,
+        "has_hw_fp8": False,
+        "decode_m_threshold": DECODE_M_THRESHOLD,
+        "hw_fp8_m_threshold": HW_FP8_M_THRESHOLD,
+        "hw_fp4_m_threshold": HW_FP4_M_THRESHOLD,
+        "formats": {
+            "utq1": {"decode": "utq1_gemv", "prefill": "utq1_mma"},
+            "nvfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
+            "mxfp4": {"decode": "w4a16_gemv", "prefill": "w4a16_dequant_blas"},
+            "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
+            "mxfp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
+            "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
+        },
+    },
+}
 
 SLAB_ALIGNMENT = 256
 SHARED_SLAB_BYTES = 128 * 1024 * 1024
@@ -48,11 +202,13 @@ UTQ1_RUNTIME_CONTRACT = {
                  "shared_limit": SHARED_SLAB_BYTES,
                  "order": ("local_expert_id", "gate_up_down", "trellis_su_sv")},
         "empty_rank_bytes": 0,
+        "native_experts_admitted": True,
+        "mixed_codecs_admitted": True,
     },
     "stacked_linear": {
         "max_utq_leaves_per_plan": MAX_UTQ1_PLAN_LEAVES,
         "allowed_plain_sibling_dtypes": ("BF16",),
-        "packed_native_admitted": False,
+        "packed_native_admitted": True,
         "legacy_plus_plain_without_utq_admitted": False,
         "legacy_leaf_resident_marker_bytes": LEGACY_LINEAR_RESIDENT_MARKER_BYTES,
         "legacy_sibling_buffers": {
@@ -85,6 +241,12 @@ UTQ1_RUNTIME_CONTRACT = {
         },
         "ring_embedding_scope": "excluded_from_route_census",
     },
+    "native_dispatch": {
+        "abi_version": NATIVE_FP_ABI_VERSION,
+        "decode_m_threshold": DECODE_M_THRESHOLD,
+        "formats": ("nvfp4", "mxfp4", "fp8_e4m3", "mxfp8_e4m3"),
+    },
+    "silicon_profiles": SILICON_PROFILES,
     "workspace_scope": "separate_from_resident_weights",
 }
 
@@ -125,17 +287,11 @@ def stacked_launch_structure(codecs):
     if unknown:
         return {"admitted": False, "reason": f"unknown_codecs:{','.join(sorted(set(unknown)))}",
                 "utq_plans": 0, "legacy_leaves": 0, "plain_slots": 0, "native_leaves": 0}
-    if native:
-        if len(items) != 1:
-            return {"admitted": False, "reason": "mixed_or_packed_native_not_admitted",
-                    "utq_plans": 0, "legacy_leaves": len(legacy), "plain_slots": len(plain),
-                    "native_leaves": len(native)}
-        return {"admitted": True, "reason": None,
-                "utq_plans": 0, "legacy_leaves": 0, "plain_slots": 0, "native_leaves": 1}
     if len(utq) > MAX_UTQ1_PLAN_LEAVES:
         return {"admitted": False, "reason": "utq_leaves_exceed_plan_max",
-                "utq_plans": 0, "legacy_leaves": len(legacy), "plain_slots": len(plain), "native_leaves": 0}
-    if legacy and plain and not utq:
+                "utq_plans": 0, "legacy_leaves": len(legacy), "plain_slots": len(plain),
+                "native_leaves": len(native)}
+    if legacy and plain and not utq and not native:
         return {"admitted": False, "reason": "legacy_plus_plain_without_utq_not_admitted",
                 "utq_plans": 0, "legacy_leaves": len(legacy), "plain_slots": len(plain), "native_leaves": 0}
     return {
@@ -144,7 +300,7 @@ def stacked_launch_structure(codecs):
         "utq_plans": 1 if utq else 0,
         "legacy_leaves": len(legacy),
         "plain_slots": len(plain),
-        "native_leaves": 0,
+        "native_leaves": len(native),
     }
 
 

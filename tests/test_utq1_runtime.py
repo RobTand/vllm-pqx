@@ -699,12 +699,24 @@ def test_runtime_contract_numeric_tables_and_stack_eligibility():
     assert stacked_codec_set_admitted(("rtq1", "rtq1")) is True
     assert stacked_codec_set_admitted(("fp8_e4m3",)) is True
     assert stacked_codec_set_admitted(("nvfp4",)) is True
-    # Must match config.py:604-620 refusals.
-    assert stacked_codec_set_admitted(("fp8_e4m3", "fp8_e4m3")) is False
-    assert stacked_codec_set_admitted(("utq1", "nvfp4")) is False
+    # WS-17: stacked & mixed native projections are admitted alongside UTQ1 and BF16.
+    assert stacked_codec_set_admitted(("fp8_e4m3", "fp8_e4m3")) is True
+    assert stacked_codec_set_admitted(("utq1", "nvfp4")) is True
+    assert stacked_codec_set_admitted(("utq1", "nvfp4", "bf16")) is True
+    assert stacked_codec_set_admitted(("mxfp4", "mxfp8_e4m3", "bf16")) is True
+    assert stacked_launch_structure(("utq1", "nvfp4", "bf16")) == {
+        "admitted": True, "reason": None, "utq_plans": 1, "legacy_leaves": 0, "plain_slots": 1, "native_leaves": 1,
+    }
+    # Still refused: legacy+plain without UTQ1/native, and >4 UTQ1 leaves.
     assert stacked_codec_set_admitted(("rtq1", "bf16")) is False
     assert stacked_codec_set_admitted(("mul1", "bf16")) is False
     assert stacked_codec_set_admitted(("utq1",) * 5) is False
+    assert c["stacked_linear"]["packed_native_admitted"] is True
+    assert c["moe"]["native_experts_admitted"] is True
+    assert c["moe"]["mixed_codecs_admitted"] is True
+    assert set(c["silicon_profiles"]) >= {
+        "sm_121a", "sm_120", "sm_89", "sm_86", "sm_80", "gfx1201", "gfx1151", "apple_metal",
+    }
     assert legacy_stack_rescale_buffer_bytes(128, has_legacy_peak=False) == 0
     assert legacy_stack_rescale_buffer_bytes(128, has_legacy_peak=True) == 1028
 

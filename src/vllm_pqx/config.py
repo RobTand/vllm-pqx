@@ -15,8 +15,9 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 
 from . import ops, ring
-from .delegate import NativeDelegationRegistry
+from .delegate import NativeDelegationRegistry, _stock_config
 from .linear import PqxLinearMethod
+from .native_dispatch import detect_hardware_profile, plan_native_dispatch
 from .spec import (component_names, in_component, load_and_validate_checkpoint, register_auxiliary_group,
                    validate_raw_quant_config)
 from .spec_ext import (UTQ1_WEIGHT, COMPAT_QUANT_METHOD, LEAF_TRELLIS_FORMATS, NATIVE_FORMATS,
@@ -156,8 +157,6 @@ def _components(layer, prefix, mapping, leaves):
     if prefix in leaves and names != [prefix]:
         if any(n in leaves for n in names):
             raise ValueError(f"{prefix} ambiguous fused and split {kind} leaves")
-        if leaves[prefix].quant_format in NATIVE_FORMATS:
-            raise NotImplementedError(f"{prefix} unsupported fused native projection")
         names = [prefix]
     return names, {}
 
@@ -203,6 +202,7 @@ class PqxConfig(QuantizationConfig):
         self._warm_moe_keys = set()
         self._warm_rdna_devices = set()
         self._expert_index = None
+        self._hardware_profile = None
         self._checked = self._tied = False
 
     @staticmethod
@@ -486,7 +486,12 @@ class PqxConfig(QuantizationConfig):
             self._excluded_written.add(raw_key)
 
     def _record_shard(self, leaf, kind, destination, shard_id=None):
-        suffix = leaf.trellis_suffix if kind in ("trellis", UTQ1_WEIGHT) else kind
+        if kind in ("trellis", UTQ1_WEIGHT):
+            suffix = leaf.trellis_suffix
+        elif leaf.quant_format in NATIVE_FORMATS and leaf.plan is not None and leaf.plan.is_rotated and kind in ("weight", "weight_packed"):
+            suffix = leaf.plan.weight_name
+        else:
+            suffix = kind
         raw = f"{leaf.raw_name}.{suffix}"
         if raw in leaf.stored_tensors:
             self.record_write(raw, destination, shard_id)
@@ -665,15 +670,23 @@ class PqxConfig(QuantizationConfig):
         if head and self._tied and (trellis or native):
             raise ValueError("quantized lm_head requires tie_word_embeddings=false")
         if native:
-            if len(components) != 1:
-                raise NotImplementedError(f"{prefix} mixed or packed native projections")
-            s = native[0]
-            d, n = s.plan.in_features, s.plan.out_features
-            actual = (getattr(layer, "input_size", getattr(layer, "embedding_dim", d)),
-                      getattr(layer, "output_size", getattr(layer, "org_vocab_size", n)))
-            if actual != (d, n):
-                raise ValueError(f"{prefix} native shape {(d, n)} does not match {actual}")
-            method = self.native.get_quant_method(s.delegate_key, layer, prefix, rotation=s.rotation)
+            if len(components) == 1 and stacked is None:
+                s = native[0]
+                d, n = s.plan.in_features, s.plan.out_features
+                actual = (getattr(layer, "input_size", getattr(layer, "embedding_dim", d)),
+                          getattr(layer, "output_size", getattr(layer, "org_vocab_size", n)))
+                if actual != (d, n):
+                    raise ValueError(f"{prefix} native shape {(d, n)} does not match {actual}")
+                if self.native._factory is not _stock_config:
+                    method = self.native.get_quant_method(s.delegate_key, layer, prefix, rotation=s.rotation)
+                else:
+                    profile = self._hardware_profile or detect_hardware_profile()
+                    plan_native_dispatch(s.delegate_key, profile, stock_supported=True)
+                    method = PqxLinearMethod(utq1_stack_leaves(components), is_lm_head=head, prefix=prefix,
+                                             config=self)
+            else:
+                method = PqxLinearMethod(utq1_stack_leaves(components), is_lm_head=head, prefix=prefix,
+                                         config=self, **(stacked or {}))
         elif trellis:
             if len(trellis) != len(names) and not any(s.quant_format == QUANT_FORMAT_UTQ1 for s in trellis):
                 raise ValueError(f"{prefix} mixed trellis and unquantized components")
@@ -698,12 +711,13 @@ class PqxConfig(QuantizationConfig):
             raise ValueError(f"{prefix} missing checkpoint expert leaves")
         if any(s.is_ring_embedding for s in group.values()):
             raise NotImplementedError(f"{prefix} ring embedding cannot serve an expert")
-        if any(s.quant_format in NATIVE_FORMATS for s in group.values()):
-            raise NotImplementedError(f"{prefix} native experts are unsupported")
+        has_native = any(s.quant_format in NATIVE_FORMATS for s in group.values())
         quantized = {s.quant_format in LEAF_TRELLIS_FORMATS for s in group.values()}
-        if len(quantized) > 1:
-            raise ValueError(f"{prefix} mixed trellis and unquantized experts")
-        if True in quantized:
+        if has_native or len(quantized) > 1:
+            from .moe_mixed import PqxMixedMoEMethod
+            method = PqxMixedMoEMethod(layer.moe_config, group, prefix=prefix, config=self)
+            method.bind(layer)
+        elif True in quantized:
             from .moe import PqxMoEMethod
             method = PqxMoEMethod(layer.moe_config, group, prefix=prefix, config=self)
             method.bind(layer)

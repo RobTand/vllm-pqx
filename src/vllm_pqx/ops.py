@@ -957,6 +957,7 @@ def resident_tensors(mod, *, recurse=True):
             sub.parameters(recurse=False),
             sub.buffers(recurse=False),
             *(h.plan.resident_tensors() for h in getattr(sub, "_pqx_utq1_plans", ())),
+            *(p.resident_tensors() for p in getattr(sub, "_pqx_native_fp_plans", ())),
         )
         for sub in modules
     )
