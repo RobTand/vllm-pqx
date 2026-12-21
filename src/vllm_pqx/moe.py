@@ -571,12 +571,19 @@ class PqxMoEMethod(FusedMoEMethodBase):
         layer._pqx_atgq1_plans = (self._atgq_handle,)
         ops.register_custom_ops()
         # vLLM also warms each capture bucket on its capture stream.
-        with self._atgq_pool.suppress_dispatch():
-            for m in sorted({1, min(rows, 5), *sizes}):
-                x = param.new_zeros((m, self.hidden_size), dtype=self._params_dtype)
-                ids = x.new_full((m, self.topk), self._active_experts[0], dtype=torch.int64)
-                ops.pqx_atgq1_moe_fwd(x, ids, torch.full_like(ids, 1 / self.topk, dtype=torch.float32),
-                                     self._atgq_handle.plan_id)
+        warm_key = ("atgq1", self.hidden_size, self.inter_logical, self.local_num_experts, self.topk,
+                    self._native_activation, self.act_limit, self._params_dtype, tuple(sorted(codec_names)),
+                    device, ops.stream_id(device))
+        seen = self.config._warm_moe_keys if self.config else None
+        if seen is None or warm_key not in seen:
+            with self._atgq_pool.suppress_dispatch():
+                for m in sorted({1, min(rows, 5), *sizes}):
+                    x = param.new_zeros((m, self.hidden_size), dtype=self._params_dtype)
+                    ids = x.new_full((m, self.topk), self._active_experts[0], dtype=torch.int64)
+                    ops.pqx_atgq1_moe_fwd(x, ids, torch.full_like(ids, 1 / self.topk, dtype=torch.float32),
+                                         self._atgq_handle.plan_id)
+            if seen is not None:
+                seen.add(warm_key)
         layer._pqx_routes = tuple(routes)
 
     def _prep(self, layer, device, mode):

@@ -485,8 +485,16 @@ class PqxLinearMethod(LinearMethodBase):
         kernel = torch.ops.vllm if compiling else ops
         if self._atgq_handle is None:
             return x.new_zeros((x.shape[0], self._virtual_out))
-        grouped = kernel.pqx_atgq1_linear_fwd(x, self._atgq_handle.plan_id, self._atgq_width, False, None)
-        if self._atgq_width == sum(self.ns):
+        pure_atgq = self._atgq_width == sum(self.ns)
+        fused_bias, tail_bias = None, bias
+        if pure_atgq and bias is not None:
+            eff_bias = bias[:self._atgq_width] if self._virtual_out else bias
+            if (eff_bias.dtype == x.dtype and eff_bias.shape == (self._atgq_width,)
+                    and eff_bias.device == self._device
+                    and (compiling or (not eff_bias.is_neg() and not eff_bias.is_conj()))):
+                fused_bias, tail_bias = eff_bias, None
+        grouped = kernel.pqx_atgq1_linear_fwd(x, self._atgq_handle.plan_id, self._atgq_width, False, fused_bias)
+        if pure_atgq:
             out = grouped
         else:
             legacy = self._apply_legacy(x, None) if self.plan else None
@@ -510,8 +518,8 @@ class PqxLinearMethod(LinearMethodBase):
                 for width, slot in zip(self.ns, slots):
                     out[:, start:start + width].copy_(slot)
                     start += width
-        if bias is not None:
-            out = out + (bias[:self._atgq_width] if self._virtual_out else bias)
+        if tail_bias is not None:
+            out = out + (tail_bias[:self._atgq_width] if self._virtual_out else tail_bias)
         return nn.functional.pad(out, (0, self._virtual_out)) if self._virtual_out else out
 
     def _check_atgq_head(self, layer, ids, ndim):

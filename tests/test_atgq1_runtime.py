@@ -29,6 +29,8 @@ class ReferenceLinear:
         self.views = list(zip(trellises, su, sv))
         self.codes = [decode(b, rate).float() for b, rate in zip(trellises, k2)]
         self.calls = []
+        self.fused_biases = []
+        self.workspace_queries = 0
 
     def info(self):
         return {"m_gemv": 4}
@@ -37,6 +39,7 @@ class ReferenceLinear:
         return [t for triple in self.views for t in triple]
 
     def workspace_bytes(self, rows, selected):
+        self.workspace_queries += 1
         return 0
 
     def result(self, x):
@@ -45,6 +48,7 @@ class ReferenceLinear:
 
     def run_into(self, x, out, work, bias):
         self.calls.append(("full", x.shape[0]))
+        self.fused_biases.append(bias is not None)
         out.copy_(self.result(x))
         if bias is not None:
             out.add_(bias)
@@ -686,3 +690,72 @@ def test_runtime_contract_numeric_tables_and_stack_eligibility():
     assert stacked_codec_set_admitted(("atgq1",) * 5) is False
     assert legacy_stack_rescale_buffer_bytes(128, has_legacy_peak=False) == 0
     assert legacy_stack_rescale_buffer_bytes(128, has_legacy_peak=True) == 1028
+
+
+def test_pure_atgq1_fuses_bias_eager_and_compiled(runtime, atgq_native, vllm_ops, tmp_path):
+    k, n = 32, 48
+    data = payload("proj", k=k, n=n, rate=4.0)
+    checkpoint(tmp_path, data, {"proj": descriptor(4.0)})
+    layer = runtime.linear.ColumnParallelLinear()
+    layer.tp_size, layer.tp_rank = 1, 0
+    method = load_linear(runtime, tmp_path, layer, "proj", data, k=k, widths=[n], ids={"proj": None},
+                         dtype=torch.bfloat16)
+    raw = tensors(data)
+    w = weight(raw["proj.ext.trellis"], raw["proj.su"], raw["proj.sv"], 8)
+    x = torch.arange(2 * k, dtype=torch.bfloat16).view(2, k) / 16
+    bias = torch.arange(n, dtype=torch.bfloat16) / 8
+    want = (x.float() @ w).bfloat16() + bias
+
+    plan = method._atgq_handle.plan
+    plan.fused_biases.clear()
+    out = method.apply(layer, x, bias)
+    assert torch.equal(out, want)
+    assert plan.fused_biases == [True]
+
+    # Mismatched dtype or negated view falls back cleanly to unfused tail add.
+    plan.fused_biases.clear()
+    out_f32 = method.apply(layer, x, bias.float())
+    assert torch.equal(out_f32, (x.float() @ w).bfloat16() + bias.float())
+    assert plan.fused_biases == [False]
+
+    # Under torch.compile, pure-ATGQ1 matching bias fuses into the single custom-op node with no separate add.
+    graphs = []
+
+    def backend(gm, inputs):
+        graphs.append(gm.graph)
+        return gm.forward
+
+    fn = torch.compile(lambda inp, b: method.apply(layer, inp, b), backend=backend, fullgraph=True)
+    plan.fused_biases.clear()
+    compiled = fn(x, bias)
+    assert torch.equal(compiled, want)
+    assert plan.fused_biases == [True]
+    targets = [str(node.target) for graph in graphs for node in graph.nodes if node.op == "call_function"]
+    assert sum("pqx_atgq1_linear_fwd" in t for t in targets) == 1
+    assert not any("add" in t for t in targets)
+
+
+def test_atgq_handle_caches_workspace_bytes_and_single_capture_check(runtime, atgq_native, tmp_path, monkeypatch):
+    data = payload("proj", k=32, n=48, rate=4.0)
+    checkpoint(tmp_path, data, {"proj": descriptor(4.0)})
+    layer = runtime.linear.ColumnParallelLinear()
+    layer.tp_size, layer.tp_rank = 1, 0
+    method = load_linear(runtime, tmp_path, layer, "proj", data, k=32, widths=[48], ids={"proj": None})
+    handle = method._atgq_handle
+    plan = handle.plan
+    # Warmup already populated (1, -1) and (rows_warm, -1); repeated calls at M=2 query workspace_bytes once.
+    base_queries = plan.workspace_queries
+    capture_checks = 0
+    real_capturing = ops._capturing
+
+    def count_capturing(t):
+        nonlocal capture_checks
+        capture_checks += 1
+        return real_capturing(t)
+
+    monkeypatch.setattr(ops, "_capturing", count_capturing)
+    x = torch.ones((2, 32), dtype=torch.float16)
+    for _ in range(5):
+        method.apply(layer, x)
+    assert plan.workspace_queries == base_queries + 1
+    assert capture_checks == 5

@@ -518,8 +518,8 @@ class Atgq1WorkspacePool:
     def reserve(self, device, capacity):
         self.bytes_by_device[device] = max(self.bytes_by_device.get(device, 0), capacity)
 
-    def workspace(self, x, need):
-        if _capturing(x):
+    def workspace(self, x, need, *, capturing=None):
+        if _capturing(x) if capturing is None else capturing:
             # PyTorch leases this address from the active graph pool. It also orders reuse within
             # the graph. A graph cannot borrow an address from another stream's eager workspace.
             require(need <= self.bytes_by_device[x.device], "ATGQ1 graph workspace exceeds the reserved bound")
@@ -538,6 +538,14 @@ class Atgq1WorkspacePool:
         with self._lock:
             counts = self.dispatch.setdefault(codec, {"native": 0, "fallback": 0, "plain": 0})
             counts[route] += 1
+
+    def record_many(self, codecs, route):
+        if not codecs or getattr(self._suppress, "depth", 0) > 0:
+            return
+        with self._lock:
+            for codec in codecs:
+                counts = self.dispatch.setdefault(codec, {"native": 0, "fallback": 0, "plain": 0})
+                counts[route] += 1
 
     def workspace_bytes(self):
         return sum(buf.untyped_storage().nbytes() for buf in self._eager.values())
@@ -562,6 +570,8 @@ class _Atgq1Handle:
         self.plan, self.pool, self.device = plan, pool, device
         self.k, self.n, self.rows, self.selected, self.topk = k, n, rows, selected, topk
         self.codecs = codecs
+        self._need_cache = {}
+        self._empty_work = torch.empty(0, device=device, dtype=torch.uint8)
         capacity = self.need(rows)
         if selected is not None:
             capacity = max(capacity, self.need(rows, selected))
@@ -570,16 +580,26 @@ class _Atgq1Handle:
         _ATGQ1_PLANS[self.plan_id] = self
 
     def need(self, rows, selected=-1):
+        key = (rows, selected)
+        cached = self._need_cache.get(key)
+        if cached is not None:
+            return cached
         need = self.plan.workspace_bytes(rows, selected) if self.topk is None else self.plan.workspace_bytes(rows)
         require(type(need) is int and need >= 0, "ATGQ1 invalid native workspace size")
+        if len(self._need_cache) < 256:
+            self._need_cache[key] = need
         return need
 
     def work(self, x, selected=-1):
         m = x.shape[0]
-        if _capturing(x):
+        capturing = _capturing(x)
+        if capturing:
             require(m <= self.rows and (selected == -1 or self.selected is not None and selected <= self.selected),
                     "ATGQ1 request exceeds the declared capture bounds")
-        work = self.pool.workspace(x, self.need(m, selected))
+        need = self.need(m, selected)
+        if need == 0:
+            return self._empty_work
+        work = self.pool.workspace(x, need, capturing=capturing)
         require(work.numel() == 0 or work.data_ptr() % SLAB_ALIGNMENT == 0, "ATGQ1 workspace alignment")
         return work
 
@@ -642,6 +662,8 @@ def _atgq1_plain(t):
     if t is None:
         return None
     require(not t.is_neg() and not t.is_conj(), "ATGQ1 does not accept negative or conjugate views")
+    if t.is_contiguous() and (not t.numel() or t.data_ptr() % 16 == 0):
+        return t
     return plain(t, 16)
 
 
@@ -718,8 +740,7 @@ def pqx_atgq1_moe_fwd(x: Tensor, ids: Tensor, weights: Tensor, plan_id: int) -> 
     out = _atgq1_moe_fake(x, ids, weights, plan_id)
     if out.numel():
         h.plan.run_into(x, _atgq1_plain(ids), _atgq1_plain(weights), out, h.work(x))
-        for codec in h.codecs:
-            h.pool.record(codec, "native")
+        h.pool.record_many(h.codecs, "native")
     return out
 
 
