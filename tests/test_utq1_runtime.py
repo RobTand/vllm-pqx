@@ -278,6 +278,30 @@ def test_utq_requires_symbols_target_and_cuda(monkeypatch, utq_native):
         _runtime.get_utq_ext(dev)
 
 
+@pytest.mark.parametrize("target_name", sorted(_runtime.UTQ1_CUDA_TARGETS))
+def test_utq_accepts_supported_cuda_targets(monkeypatch, utq_native, target_name):
+    monkeypatch.setattr(torch.version, "hip", None)
+    utq_native.utq1_target = lambda index: target_name
+    assert _runtime.get_utq_ext(torch.device("cuda:0")) is utq_native
+
+
+@pytest.mark.parametrize("bad_target", ["", "sm_75", "sm_87", "gfx1201", "sm_121", None])
+def test_utq_rejects_unsupported_cuda_targets(monkeypatch, utq_native, bad_target):
+    monkeypatch.setattr(torch.version, "hip", None)
+    utq_native.utq1_target = lambda index: bad_target
+    with pytest.raises(ValueError, match="target"):
+        _runtime.get_utq_ext(torch.device("cuda:0"))
+
+
+def test_utq_rocm_target_isolation(monkeypatch, utq_native):
+    monkeypatch.setattr(torch.version, "hip", "7.2.0")
+    utq_native.utq1_target = lambda index: "gfx1201"
+    assert _runtime.get_utq_ext(torch.device("cuda:0")) is utq_native
+    utq_native.utq1_target = lambda index: "sm_86"
+    with pytest.raises(ValueError, match="target"):
+        _runtime.get_utq_ext(torch.device("cuda:0"))
+
+
 def test_stale_handle_and_fake_meta(runtime, utq_native, tmp_path):
     data = payload("proj")
     checkpoint(tmp_path, data, {"proj": descriptor(6.5)})

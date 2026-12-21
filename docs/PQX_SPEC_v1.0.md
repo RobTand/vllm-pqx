@@ -287,7 +287,7 @@ Every compliant PQX reader **MUST** perform a `must_understand` preflight **befo
 | `custom_rotation` | Partial, native FP8/FP4 via wrapper, no `reconstruct_slice` for trellis | Yes, `reconstruct_slice` and `ExtRatesPlan` | Supported | The plugin uses a native wrapper, `reconstruct_slice` at strict rates or `ExtRatesPlan` at extended half rates. See §6.1 for `in_only`. |
 | `bf16_scales` | Partial, plugin factors in-range scales, no `reconstruct_slice` | Yes, both reconstruction methods support wide ranges | Supported | The plugin factors scales. Wide ranges use `reconstruct_slice` at strict rates or `ExtRatesPlan.reconstruct` at extended half rates. |
 | `native_fp8_fp4` | N/A (delegated) | N/A (delegated) | Supported | `fp8_e4m3`, `mxfp8_e4m3`, `mxfp4`, `nvfp4`. The plugin rejects `mxfp8_e5m2` and stacked or merged native projections. |
-| `utq1` | No | Yes, ABI 1 | Supported on `sm_121a` and `gfx1201` with a matching native build | See §5.2.1. |
+| `utq1` | No | Yes, ABI 1 | Supported on CUDA (`sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_120`, `sm_121a`) and ROCm (`gfx1201`) with a matching native build | See §5.2.1. |
 | `rtq2` | No | No | Rejected | Reserved for Phase 3. |
 
 Source only: the `pqx_ext` v0.2 column reflects staged kernel source, with no wheel build, ROCm compile, or device run yet. The extension repository tracks builds and verification.

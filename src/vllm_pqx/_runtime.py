@@ -49,6 +49,8 @@ def get_ext():
 
 
 UTQ1_ABI_VERSION = 1
+UTQ1_CUDA_TARGETS = frozenset(("sm_80", "sm_86", "sm_89", "sm_90", "sm_120", "sm_121a"))
+UTQ1_ROCM_TARGETS = frozenset(("gfx1201",))
 _UTQ1_METHODS = {
     "Utq1LinearPlan": ("workspace_bytes", "run_into", "columns_into", "decode_tiles_into",
                        "resident_tensors", "info"),
@@ -76,10 +78,11 @@ def get_utq_ext(device):
         raise ImportError("UTQ1 requires pqx_ext.utq1_target")
     if device.type != "cuda":
         raise ValueError(f"UTQ1 cannot serve on {device}")
-    expected = "gfx1201" if torch.version.hip else "sm_121a"
+    allowed = UTQ1_ROCM_TARGETS if torch.version.hip else UTQ1_CUDA_TARGETS
     index = device.index if device.index is not None else torch.cuda.current_device()
-    if (actual := target(index)) != expected:
-        raise ValueError(f"UTQ1 target for {device} is {actual!r}, expected {expected}")
+    if (actual := target(index)) not in allowed:
+        expected = ", ".join(sorted(allowed))
+        raise ValueError(f"UTQ1 target for {device} is {actual!r}, expected one of {{{expected}}}")
     return pqx_ext
 
 
