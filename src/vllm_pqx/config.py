@@ -5,6 +5,7 @@ import dataclasses
 import inspect
 import os
 import re
+import weakref
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 
@@ -192,6 +193,8 @@ class PqxConfig(QuantizationConfig):
         self._bound_sidecars = set()
         self.checkpoint = None
         self._ext_key_map = {}
+        self._remapped_atgq1 = {}
+        self._remapped_atgq1_values = {}
         self._vllm_mappers = []
         self._claimed_leaves = set()
         self._claimed_modules = set()
@@ -338,17 +341,75 @@ class PqxConfig(QuantizationConfig):
                 self._exact_rules(exact, include_substr=True)
             else:
                 self.verify_complete_consumption()
+            invocation = object()
             for key, tensor in weights:
                 if is_pad_key(key) or key in self._excluded_keys:
                     continue
                 if key in exact:
-                    yield exact[key], tensor
+                    dest = exact[key]
+                    if dest.endswith("." + ATGQ1_WEIGHT):
+                        self._record_remapped_atgq1(key, dest, tensor, invocation)
+                    yield dest, tensor
+                elif key.endswith("." + ATGQ1_WEIGHT) and self._accept_remapped_atgq1(key, tensor, invocation):
+                    yield key, tensor
                 elif ".ext." in key or key.endswith("." + ATGQ1_WEIGHT):
                     raise ValueError(f"unvalidated extension key {key}")
                 else:
                     yield key, tensor
 
         return WeightsMapper(weights_transforms=[_remap_ext_weights], orig_to_new_prefix=drop_pads)
+
+    def _record_remapped_atgq1(self, raw_key, dest, tensor, invocation):
+        """Record a validated ext.trellis -> atgq1_trellis tensor so nested AutoWeightsLoader passes
+        (e.g. Qwen3ForCausalLM -> Qwen3Model) remain idempotent without admitting forged keys or leaking tensors."""
+        leaf = self._raw_leaves.get(split_tensor_key(raw_key)[0])
+        allowed = (dest,) if leaf is None or leaf.name == leaf.raw_name else (dest, f"{leaf.name}.{ATGQ1_WEIGHT}")
+        tid = id(tensor)
+        entry = self._remapped_atgq1.get(tid)
+        if entry is not None and entry[0]() is tensor:
+            entry[1][dest] = [invocation, allowed]
+            return
+        store = self._remapped_atgq1
+
+        def _drop(ref, *, _tid=tid, _store=store):
+            cur = _store.get(_tid)
+            if cur is not None and cur[0] is ref:
+                _store.pop(_tid, None)
+
+        try:
+            ref = weakref.ref(tensor, _drop)
+        except TypeError:
+            self._remapped_atgq1_values[dest] = [invocation, allowed, tensor]
+            return
+        store[tid] = (ref, {dest: [invocation, allowed]})
+
+    def _accept_remapped_atgq1(self, key, tensor, invocation):
+        suffix = "." + ATGQ1_WEIGHT
+
+        def matches(allowed):
+            if any(full == key or full.endswith("." + key) for full in allowed):
+                return True
+            if getattr(tensor, "shard_id", None) is not None:
+                prefix = key.removesuffix(suffix)
+                return any(
+                    (mod == prefix or mod.endswith("." + prefix))
+                    and any(full.removesuffix(suffix).rpartition(".")[0] == mod.rpartition(".")[0] for full in allowed)
+                    for mod in self._claimed_modules
+                )
+            return False
+
+        entry = self._remapped_atgq1.get(id(tensor))
+        if entry is not None and entry[0]() is tensor:
+            for state in entry[1].values():
+                if state[0] is not invocation and matches(state[1]):
+                    state[0] = invocation
+                    return True
+            return False
+        for state in self._remapped_atgq1_values.values():
+            if state[2] is tensor and state[0] is not invocation and matches(state[1]):
+                state[0] = invocation
+                return True
+        return False
 
     def _exact_rules(self, exact, *, include_substr=False):
         """Check consumption and return the post-pre-stage exact renames/drops and all checkpoint names."""

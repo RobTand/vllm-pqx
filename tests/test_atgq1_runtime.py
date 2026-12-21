@@ -759,3 +759,69 @@ def test_atgq_handle_caches_workspace_bytes_and_single_capture_check(runtime, at
         method.apply(layer, x)
     assert plan.workspace_queries == base_queries + 1
     assert capture_checks == 5
+
+
+def test_nested_auto_weights_loader_atgq1_mapper_idempotent_and_fail_closed(runtime, tmp_path):
+    """Nested vLLM AutoWeightsLoader (e.g. Qwen3ForCausalLM -> Qwen3Model or VLM 3-level) applies
+    get_checkpoint_weight_mapper() again after stripping module prefixes. Validated ext.trellis tensors
+    must pass through inner loaders without leaking references, while forged or replayed keys fail closed."""
+    import gc
+
+    down = "model.language_model.layers.0.mlp.down_proj"
+    up = "model.language_model.layers.0.mlp.up_proj"
+    data = payload(down, k=32, n=48, rate=4.0) | payload(up, k=32, n=48, rate=4.0)
+    checkpoint(tmp_path, data, {down: descriptor(4.0), up: descriptor(4.0)})
+
+    cfg = configured(runtime, tmp_path)
+    # Simulate VLM outer mapper: model.language_model. -> language_model.model.
+    outer_rename = runtime.mapper(orig_to_new_prefix={"model.language_model.": "language_model.model."})
+    cfg.apply_vllm_mapper(outer_rename)
+    for raw_name in (down, up):
+        mapped = raw_name.replace("model.language_model.", "language_model.model.", 1)
+        cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), mapped)
+
+    raw_tensors = tensors(data)
+    down_t = raw_tensors[f"{down}.ext.trellis"]
+    up_t = raw_tensors[f"{up}.ext.trellis"]
+
+    # 3-level lazy streaming chain matching vLLM AutoWeightsLoader:
+    # Level 1 (ForConditionalGeneration): ext.trellis -> atgq1_trellis, prefix rewrite, strip "language_model."
+    m1 = outer_rename | cfg.get_checkpoint_weight_mapper()
+    l1 = m1.apply(raw_tensors.items())
+    l2_in = ((k.removeprefix("language_model."), v) for k, v in l1)
+    # Level 2 (ForCausalLM): re-applies mapper, strips "model."
+    l2 = cfg.get_checkpoint_weight_mapper().apply(l2_in)
+    l3_in = ((k.removeprefix("model."), v) for k, v in l2)
+    # Level 3 (Model): re-applies mapper on stripped "layers.0.mlp.<proj>.atgq1_trellis"
+    out = dict(cfg.get_checkpoint_weight_mapper().apply(l3_in))
+
+    assert out["layers.0.mlp.down_proj.atgq1_trellis"] is down_t
+    assert out["layers.0.mlp.up_proj.atgq1_trellis"] is up_t
+
+    # Negative 1: forged atgq1_trellis with an unvalidated tensor fails closed even after valid leaves streamed.
+    forged_t = down_t.clone()
+    with pytest.raises(ValueError, match="unvalidated extension key layers.0.mlp.down_proj.atgq1_trellis"):
+        list(cfg.get_checkpoint_weight_mapper().apply([("layers.0.mlp.down_proj.atgq1_trellis", forged_t)]))
+
+    # Negative 2: valid tensor re-labeled to a different leaf fails closed.
+    with pytest.raises(ValueError, match="unvalidated extension key layers.0.mlp.up_proj.atgq1_trellis"):
+        list(cfg.get_checkpoint_weight_mapper().apply([("layers.0.mlp.up_proj.atgq1_trellis", down_t)]))
+
+    # Negative 3: duplicate replay of the same validated tensor within a single pass fails closed.
+    with pytest.raises(ValueError, match="unvalidated extension key"):
+        list(cfg.get_checkpoint_weight_mapper().apply([
+            (f"{down}.ext.trellis", down_t),
+            (f"{down}.atgq1_trellis", down_t),
+        ]))
+
+    # Negative 4: fresh config rejects forged atgq1_trellis on first pass (never remapped from ext.trellis).
+    cfg2 = configured(runtime, tmp_path)
+    for raw_name in (down, up):
+        cfg2.get_quant_method(runtime.linear.ColumnParallelLinear(), raw_name)
+    with pytest.raises(ValueError, match=f"unvalidated extension key {down}.atgq1_trellis"):
+        list(cfg2.get_checkpoint_weight_mapper().apply([(f"{down}.atgq1_trellis", down_t)]))
+
+    # Zero-leak weakref cleanup: once tensor references drop, tracking table clears automatically.
+    del out, raw_tensors, down_t, up_t, forged_t
+    gc.collect()
+    assert cfg._remapped_atgq1 == {}
