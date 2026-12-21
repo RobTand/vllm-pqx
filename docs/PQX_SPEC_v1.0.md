@@ -497,8 +497,10 @@ leaf bytes omit the marker. For Qwen3.8-27B `in_proj_a` and `in_proj_b`,
 at 24 and fails. At 6 bpw the TP1 required payload is 194,660 bytes.
 The module `vllm_pqx.runtime_contract` publishes machine-readable byte
 rules for leaves, expert plans, and aligned slabs. The plugin reports
-dispatch counts through `vllm_pqx.ops.atgq1_dispatch_counts` and reports
-owning resident storage through `vllm_pqx.ops.resident_tensors`.
+bind-time static route counts through `vllm_pqx.ops.atgq1_route_census`,
+eager-only forward dispatch counts (excluding warmup) through
+`vllm_pqx.ops.atgq1_dispatch_counts`, and owning resident storage through
+`vllm_pqx.ops.resident_tensors`.
 
 ### 5.3 PLE / N-gram Sidecar `__metadata__`
 

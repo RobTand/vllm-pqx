@@ -28,8 +28,13 @@ ATGQ1_RUNTIME_CONTRACT = {
                  "order": ("local_expert_id", "gate_up_down", "trellis_su_sv")},
         "empty_rank_bytes": 0,
     },
-    "dispatch": {"scope": "plugin_forward_calls", "fields": ("native", "fallback", "plain"),
-                 "counter_api": "vllm_pqx.ops.atgq1_dispatch_counts"},
+    "dispatch": {
+        "gate_scope": "bind_time_static_route_census",
+        "route_census_api": "vllm_pqx.ops.atgq1_route_census",
+        "counter_scope": "eager_plugin_forward_calls_excluding_warmup",
+        "fields": ("native", "fallback", "plain"),
+        "counter_api": "vllm_pqx.ops.atgq1_dispatch_counts",
+    },
     "workspace_scope": "separate_from_resident_weights",
 }
 

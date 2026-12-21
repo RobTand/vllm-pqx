@@ -10,7 +10,8 @@ from _atgq1 import checkpoint, decode, descriptor, payload, tensors, weight
 from _checkpoint import configured, dense
 from test_linear_and_ops import vllm_ops
 from vllm_pqx import _runtime, ops
-from vllm_pqx.runtime_contract import atgq1_moe_slab_bytes, atgq1_moe_table_bytes
+from vllm_pqx.runtime_contract import ATGQ1_RUNTIME_CONTRACT, atgq1_moe_slab_bytes, atgq1_moe_table_bytes
+from vllm_pqx.stacked_linear import atgq1_stack_leaves
 
 
 class ReferenceLinear:
@@ -335,6 +336,7 @@ def test_moe_native_binding_routes_and_resident_inventory(runtime, atgq_native, 
     stream = [(name.removeprefix(prefix + "."), value) for name, value in mapper.apply(tensors(data).items())]
     list(layer.load_weights(reversed(stream)))
     method.process_weights_after_loading(layer)
+    assert ops.atgq1_dispatch_counts(layer) == {}
     assert len(cfg.written_keys) == e_local * 3 * 4
     ids = torch.tensor([[1, 1], [0, -1], [1, 7]], dtype=torch.int64)
     rw = torch.tensor([[0.625, 0.25], [0.5, float("nan")], [0.75, float("nan")]])
@@ -377,6 +379,14 @@ def test_moe_native_binding_routes_and_resident_inventory(runtime, atgq_native, 
         expected = 0
     actual = sum(t.untyped_storage().nbytes() for t in ops.resident_tensors(layer))
     assert actual - expected == 0
+    census = ops.atgq1_route_census(layer)
+    if not e_local:
+        assert census == {}
+    elif case == "hybrid":
+        assert census == {"atgq1": {"native": 5, "fallback": 0, "plain": 0},
+                          "rtq1": {"native": 1, "fallback": 0, "plain": 0}}
+    else:
+        assert census == {"atgq1": {"native": e_local * 3, "fallback": 0, "plain": 0}}
 
 
 def test_atgq_import_sentinel(runtime, atgq_native, tmp_path, monkeypatch):
@@ -493,3 +503,99 @@ def test_atgq_loader_refuses_invalid_bound_data(runtime, atgq_native, tmp_path):
     with pytest.raises(ValueError, match="missing shards"):
         method.process_weights_after_loading(layer)
     assert not layer._pqx_ready
+
+
+def test_atgq_warmup_excluded_from_dispatch_counts(runtime, atgq_native, tmp_path):
+    data = payload("proj", k=32, n=48)
+    checkpoint(tmp_path, data, {"proj": descriptor(6.5)})
+    layer = runtime.linear.ColumnParallelLinear()
+    layer.tp_size, layer.tp_rank = 1, 0
+    method = load_linear(runtime, tmp_path, layer, "proj", data, k=32, widths=[48], ids={"proj": None})
+    # Bind-time warmup must not satisfy a served dispatch check.
+    assert ops.atgq1_dispatch_counts(layer) == {}
+    assert ops.atgq1_route_census(layer) == {"atgq1": {"native": 1, "fallback": 0, "plain": 0}}
+    x = torch.ones((1, 32), dtype=torch.float16)
+    method.apply(layer, x)
+    assert ops.atgq1_dispatch_counts(layer) == {"atgq1": {"native": 1, "fallback": 0, "plain": 0}}
+
+
+def test_route_census_reports_compiled_fallback_and_pure_legacy(runtime, atgq_native, tmp_path, monkeypatch):
+    def bf16_fallback_leaf(prefix, k=128):
+        leaf_data = dense(prefix, k=3, ext=True)
+        # Wide dynamic range forces factor_bf16_scales into fp32_fallback.
+        wide = torch.ones((k,), dtype=torch.bfloat16)
+        wide[0] = torch.tensor(1e-20, dtype=torch.bfloat16)
+        wide[1] = torch.tensor(1e20, dtype=torch.bfloat16)
+        raw = wide.view(torch.int16).numpy().tobytes()
+        leaf_data[f"{prefix}.suh"] = ("BF16", [k], raw)
+        leaf_data[f"{prefix}.svh"] = ("BF16", [k], raw)
+        desc = dict(quant_format="rtq1", bits_per_weight=3, mul1_multiplier=2212286765,
+                    rotation=dict(kind="hadamard", block_size=128, sides="in_out", scale_dtype="bf16"))
+        return leaf_data, desc
+
+    gate, up, pure = "model.layers.0.mlp.gate_proj", "model.layers.0.mlp.up_proj", "model.layers.0.self_attn.o_proj"
+    k = n = 128
+    up_data, up_desc = bf16_fallback_leaf(up, k)
+    pure_data, pure_desc = bf16_fallback_leaf(pure, k)
+    data = payload(gate, k, n, 6.5, "bf16") | up_data | pure_data
+    leaves = {gate: descriptor(6.5, "bf16"), up: up_desc, pure: pure_desc}
+    checkpoint(tmp_path, data, leaves, legacy=True, tokens=("rtq1", "bf16_scales"))
+
+    cfg = configured(runtime, tmp_path)
+    mixed = runtime.linear.MergedColumnParallelLinear()
+    mixed_method = mixed.quant_method = cfg.get_quant_method(mixed, "model.layers.0.mlp.gate_up_proj")
+    mixed_method.create_weights(mixed, k, [n, n], k, 2 * n, torch.bfloat16)
+    legacy = runtime.linear.ReplicatedLinear()
+    legacy_method = legacy.quant_method = cfg.get_quant_method(legacy, pure)
+    legacy_method.create_weights(legacy, k, [n], k, n, torch.bfloat16)
+    mapper = cfg.get_checkpoint_weight_mapper()
+    targets = {gate: (mixed, 0), up: (mixed, 1), pure: (legacy, None)}
+    for name, val in mapper.apply(tensors(data).items()):
+        prefix, _, kind = name.rpartition(".")
+        if kind == "bias":
+            continue
+        target_layer, shard_id = targets[prefix]
+        p = getattr(target_layer, kind)
+        p.weight_loader(p, val, shard_id)
+    mixed_method.process_weights_after_loading(mixed)
+    legacy_method.process_weights_after_loading(legacy)
+
+    model = torch.nn.Module()
+    model.mixed = mixed
+    model.legacy = legacy
+
+    assert ops.atgq1_dispatch_counts(mixed) == {}
+    assert ATGQ1_RUNTIME_CONTRACT["dispatch"]["route_census_api"] == "vllm_pqx.ops.atgq1_route_census"
+    assert mixed_method.plan[0].path == "fp32_fallback"
+
+    # Under torch.compile / graph replay, static route census still catches fallback routes
+    # across both mixed stacks and pure-legacy layers.
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    mixed_census = ops.atgq1_route_census(mixed)
+    assert mixed_census["atgq1"]["native"] == 1
+    assert mixed_census["rtq1"]["fallback"] == 1
+    model_census = ops.atgq1_route_census(model)
+    assert model_census == {
+        "atgq1": {"native": 1, "fallback": 0, "plain": 0},
+        "rtq1": {"native": 0, "fallback": 2, "plain": 0},
+    }
+
+
+def test_atgq_stack_accepts_torch_bfloat16_plain_slot():
+    from dataclasses import dataclass
+
+    atgq = SimpleNamespace(name="q_proj", raw_name="q_proj", quant_format="atgq1")
+
+    @dataclass(frozen=True)
+    class _Slot:
+        name: str
+        raw_name: str
+        quant_format: object
+        stored_tensors: dict
+        in_pad: object = None
+        out_pad: object = None
+        logical_shape: object = None
+
+    slot = _Slot("v_proj", "v_proj", None, {"v_proj.weight": {"dtype": "torch.bfloat16", "shape": [64, 128]}})
+    out = atgq1_stack_leaves([atgq, slot])
+    assert out[1].quant_format == "bf16" and out[1].logical_shape == (128, 64)

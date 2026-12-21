@@ -262,18 +262,20 @@ class PqxLinearMethod(LinearMethodBase):
             self._atgq_handle = ops.prepare_atgq1_linear(*zip(*planes), self._atgq_pool, rows=rows, head=self.is_lm_head)
             x = layer.atgq1_trellis.new_zeros((min(rows, self._atgq_handle.info["m_gemv"] + 1), self.d),
                                              dtype=self.params_dtype)
-            for warm in (x[:1], x):
-                ops.pqx_atgq1_linear_fwd(warm, self._atgq_handle.plan_id, self._atgq_width, False, None)
-            if self.is_lm_head:
-                ids = x.new_zeros((1,), dtype=torch.int32)
-                ops.pqx_atgq1_columns_fwd(x[:1], ids, self._atgq_handle.plan_id, False, None)
-                ops.pqx_atgq1_tiles_fwd(ids, self._atgq_handle.plan_id, self.d)
+            with self._atgq_pool.suppress_dispatch():
+                for warm in (x[:1], x):
+                    ops.pqx_atgq1_linear_fwd(warm, self._atgq_handle.plan_id, self._atgq_width, False, None)
+                if self.is_lm_head:
+                    ids = x.new_zeros((1,), dtype=torch.int32)
+                    ops.pqx_atgq1_columns_fwd(x[:1], ids, self._atgq_handle.plan_id, False, None)
+                    ops.pqx_atgq1_tiles_fwd(ids, self._atgq_handle.plan_id, self.d)
         layer._pqx_atgq1_plans = (self._atgq_handle,) if self._atgq_handle else ()
         layer._pqx_atgq1_workspace = self._atgq_pool
         ops.register_custom_ops()
 
     def process_weights_after_loading(self, layer):
         self._ready = layer._pqx_ready = False
+        layer._pqx_routes = ()
         expected = {(norm, i) for (_, i), norm in self.expected.items()}
         missing = expected - layer._pqx_loaded_shards
         if missing:
@@ -289,8 +291,15 @@ class PqxLinearMethod(LinearMethodBase):
         bf16 = self.params_dtype == torch.bfloat16
         safe = bf16 and self.rescale_mode == "auto"
         self._legacy_dispatch = []
+        routes = []
         for i, (s, n) in enumerate(zip(self.leaf_specs, self.ns)):
-            if s.quant_format in (QUANT_FORMAT_ATGQ1, "bf16"):
+            if s.quant_format == QUANT_FORMAT_ATGQ1:
+                if n:
+                    routes.append(("atgq1", "native"))
+                continue
+            if s.quant_format == "bf16":
+                if n:
+                    routes.append(("bf16", "plain"))
                 continue
             b, u, v = (getattr(layer, f"_pqx_{plane}_{i}") for plane in ("trellis", "suh", "svh"))
             for plane, t in zip(("trellis", "suh", "svh"), (b, u, v)):
@@ -334,9 +343,12 @@ class PqxLinearMethod(LinearMethodBase):
                                          hint.prefill, path, sides, gain, ext_handle, b, u, v,
                                          path in ("fp32_fallback", "ext_rates_wide"), path in _RATES_PATHS,
                                          ext and ext.exl3_gemm, start, start + n, gain != 1))
-            if self._atgq1 and path != "zero":
+            if path != "zero":
                 codec = "mul1" if s.quant_format == QUANT_FORMAT_EXL3 else s.quant_format
-                self._legacy_dispatch.append((codec, "native" if path == "fused" or path in _RATES_PATHS else "fallback"))
+                route = "native" if path == "fused" or path in _RATES_PATHS else "fallback"
+                routes.append((codec, route))
+                if self._atgq1:
+                    self._legacy_dispatch.append((codec, route))
             start += n
         top = None if peak is None else peak.amax().clamp(min=1.0)
         norm = None if peak is None else peak / top
@@ -351,6 +363,7 @@ class PqxLinearMethod(LinearMethodBase):
         if self._is_cuda and self.plan:
             ops.register_custom_ops()
             self.warmup(layer, ops.CAPTURE_SIZES, self.config._warm_keys if self.config else set())
+        layer._pqx_routes = tuple(routes)
         self._ready = layer._pqx_ready = True
 
     def _bind_fused_bf16(self, exts):

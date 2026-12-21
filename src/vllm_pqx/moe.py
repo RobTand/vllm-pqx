@@ -475,6 +475,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
 
     def process_weights_after_loading(self, layer):
         self._ready = layer._pqx_ready = False
+        layer._pqx_routes = ()
         self.moe_backend, self.rdna_bsz_max = None, 0
         self._rdna_args = self._rdna_fn = self._rdna_codes = self._prep_bufs = None
         self._moe_prep_fn = self._moe_swiglu_fn = self._moe_reduce_fn = self._gemm_fn = None
@@ -526,6 +527,11 @@ class PqxMoEMethod(FusedMoEMethodBase):
             self._coop_fn = ext.exl3_moe_coop
             rdna = self._select_rdna(ext) if self.moe_backend == "rdna_moe" else None
             self._prepare_coop(layer, device, ext, rdna=rdna)
+        layer._pqx_routes = tuple(
+            ("mul1" if self.shards[role, e][0].quant_format == QUANT_FORMAT_EXL3 else self.shards[role, e][0].quant_format,
+             "native")
+            for role, e in self._ordered_roles
+        )
         self._ready = layer._pqx_ready = True
 
     def _bind_atgq1_plan(self, layer, g2l):
@@ -539,14 +545,18 @@ class PqxMoEMethod(FusedMoEMethodBase):
         layer._pqx_atgq1_workspace = self._atgq_pool
         if not self.local_num_experts:
             layer._pqx_atgq1_plans = ()
+            layer._pqx_routes = ()
             return
         g2l_tensor = _keep(layer, "g2l", torch.tensor(g2l, dtype=torch.long, device=device))
         trellises, su, sv, codecs, rates, rotations = [], [], [], [], [], []
         codec_names = set()
+        routes = []
         for role, e in self._ordered_roles:
             leaf, _ = self.shards[role, e]
             name = leaf.quant_format
-            codec_names.add("mul1" if name == QUANT_FORMAT_EXL3 else name)
+            codec_name = "mul1" if name == QUANT_FORMAT_EXL3 else name
+            codec_names.add(codec_name)
+            routes.append((codec_name, "native"))
             local = g2l[e]
             for planes, kind in zip((trellises, su, sv), _PLANES):
                 planes.append(self._plane_views[role, kind, local])
@@ -561,11 +571,13 @@ class PqxMoEMethod(FusedMoEMethodBase):
         layer._pqx_atgq1_plans = (self._atgq_handle,)
         ops.register_custom_ops()
         # vLLM also warms each capture bucket on its capture stream.
-        for m in sorted({1, min(rows, 5), *sizes}):
-            x = param.new_zeros((m, self.hidden_size), dtype=self._params_dtype)
-            ids = x.new_full((m, self.topk), self._active_experts[0], dtype=torch.int64)
-            ops.pqx_atgq1_moe_fwd(x, ids, torch.full_like(ids, 1 / self.topk, dtype=torch.float32),
-                                 self._atgq_handle.plan_id)
+        with self._atgq_pool.suppress_dispatch():
+            for m in sorted({1, min(rows, 5), *sizes}):
+                x = param.new_zeros((m, self.hidden_size), dtype=self._params_dtype)
+                ids = x.new_full((m, self.topk), self._active_experts[0], dtype=torch.int64)
+                ops.pqx_atgq1_moe_fwd(x, ids, torch.full_like(ids, 1 / self.topk, dtype=torch.float32),
+                                     self._atgq_handle.plan_id)
+        layer._pqx_routes = tuple(routes)
 
     def _prep(self, layer, device, mode):
         """Bind optional fused MoE kernels (prep, clamped SwiGLU, BF16 reduce), split-route GEMM, and decode buffers."""

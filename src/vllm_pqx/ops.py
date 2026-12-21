@@ -1,5 +1,6 @@
 """PQX extension calls and graph-visible tensor schemas."""
 
+import contextlib
 import itertools
 import math
 import os
@@ -503,6 +504,16 @@ class Atgq1WorkspacePool:
         self._eager = {}
         self._lock = threading.Lock()
         self.dispatch = {}
+        self._suppress = threading.local()
+
+    @contextlib.contextmanager
+    def suppress_dispatch(self):
+        depth = getattr(self._suppress, "depth", 0)
+        self._suppress.depth = depth + 1
+        try:
+            yield
+        finally:
+            self._suppress.depth = depth
 
     def reserve(self, device, capacity):
         self.bytes_by_device[device] = max(self.bytes_by_device.get(device, 0), capacity)
@@ -522,6 +533,8 @@ class Atgq1WorkspacePool:
             return buf[:need]
 
     def record(self, codec, route):
+        if getattr(self._suppress, "depth", 0) > 0:
+            return
         with self._lock:
             counts = self.dispatch.setdefault(codec, {"native": 0, "fallback": 0, "plain": 0})
             counts[route] += 1
@@ -732,8 +745,25 @@ def resident_tensors(mod):
     return tuple(t for _, _, t in _resident_storages(tensors))
 
 
+def atgq1_route_census(mod):
+    """Return bind-time static route counts across mod and its submodules.
+
+    Route selection is fixed at process_weights_after_loading, so this census
+    is exact across eager, torch.compile, and CUDA/HIP graph replay.
+    """
+    result = {}
+    for sub in mod.modules():
+        for codec, route in getattr(sub, "_pqx_routes", ()):
+            counts = result.setdefault(codec, {"native": 0, "fallback": 0, "plain": 0})
+            counts[route] += 1
+    return result
+
+
 def atgq1_dispatch_counts(mod, *, reset=False):
-    """Return model-wide plugin dispatches. Captured replays require device telemetry."""
+    """Return eager-only plugin forward dispatches excluding bind-time warmup.
+
+    Compiled and graph-replayed serving gates should read atgq1_route_census(mod).
+    """
     pool = getattr(mod, "_pqx_atgq1_workspace", None)
     if pool is None:
         return {}
