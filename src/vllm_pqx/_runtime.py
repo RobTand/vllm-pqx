@@ -50,7 +50,7 @@ def get_ext():
 
 UTQ1_ABI_VERSION = 1
 UTQ1_CUDA_TARGETS = frozenset(("sm_80", "sm_86", "sm_89", "sm_90", "sm_120", "sm_121a"))
-UTQ1_ROCM_TARGETS = frozenset(("gfx1201",))
+UTQ1_ROCM_TARGETS = frozenset(("gfx1201", "gfx1151", "gfx1100"))
 _UTQ1_METHODS = {
     "Utq1LinearPlan": ("workspace_bytes", "run_into", "columns_into", "decode_tiles_into",
                        "resident_tensors", "info"),

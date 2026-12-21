@@ -278,28 +278,21 @@ def test_utq_requires_symbols_target_and_cuda(monkeypatch, utq_native):
         _runtime.get_utq_ext(dev)
 
 
-@pytest.mark.parametrize("target_name", sorted(_runtime.UTQ1_CUDA_TARGETS))
-def test_utq_accepts_supported_cuda_targets(monkeypatch, utq_native, target_name):
-    monkeypatch.setattr(torch.version, "hip", None)
+@pytest.mark.parametrize("hip,target_name,ok", [
+    *((None, t, True) for t in ("sm_80", "sm_86", "sm_89", "sm_90", "sm_120", "sm_121a")),
+    *(("7.2.4", t, True) for t in ("gfx1201", "gfx1151", "gfx1100")),
+    *((None, t, False) for t in ("", None, "sm_75", "sm_87", "sm_121", "gfx1151", "gfx1201")),
+    *(("7.2.4", t, False) for t in ("", None, "gfx1030", "gfx90a", "sm_86", "sm_121a")),
+])
+def test_utq_target_guard(monkeypatch, utq_native, hip, target_name, ok):
+    monkeypatch.setattr(torch.version, "hip", hip)
     utq_native.utq1_target = lambda index: target_name
-    assert _runtime.get_utq_ext(torch.device("cuda:0")) is utq_native
-
-
-@pytest.mark.parametrize("bad_target", ["", "sm_75", "sm_87", "gfx1201", "sm_121", None])
-def test_utq_rejects_unsupported_cuda_targets(monkeypatch, utq_native, bad_target):
-    monkeypatch.setattr(torch.version, "hip", None)
-    utq_native.utq1_target = lambda index: bad_target
-    with pytest.raises(ValueError, match="target"):
-        _runtime.get_utq_ext(torch.device("cuda:0"))
-
-
-def test_utq_rocm_target_isolation(monkeypatch, utq_native):
-    monkeypatch.setattr(torch.version, "hip", "7.2.0")
-    utq_native.utq1_target = lambda index: "gfx1201"
-    assert _runtime.get_utq_ext(torch.device("cuda:0")) is utq_native
-    utq_native.utq1_target = lambda index: "sm_86"
-    with pytest.raises(ValueError, match="target"):
-        _runtime.get_utq_ext(torch.device("cuda:0"))
+    dev = torch.device("cuda:0")
+    if ok:
+        assert _runtime.get_utq_ext(dev) is utq_native
+    else:
+        with pytest.raises(ValueError, match="UTQ1 target"):
+            _runtime.get_utq_ext(dev)
 
 
 def test_stale_handle_and_fake_meta(runtime, utq_native, tmp_path):
