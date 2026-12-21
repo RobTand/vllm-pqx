@@ -259,7 +259,15 @@ class PqxLinearMethod(LinearMethodBase):
                 legacy_width += n
         if planes:
             _, rows = ops.utq1_capture_bounds()
-            self._utq_handle = ops.prepare_utq1_linear(*zip(*planes), self._utq_pool, rows=rows, head=self.is_lm_head)
+            sidecar_sha256 = getattr(getattr(self.config, "checkpoint", None), "sidecar_sha256", "")
+            tp_rank = getattr(layer, "tp_rank", 0)
+            tp_size = getattr(layer, "tp_size", 1)
+            self._utq_handle = ops.prepare_utq1_linear(
+                *zip(*planes), self._utq_pool, rows=rows, head=self.is_lm_head,
+                sidecar_sha256=sidecar_sha256, prefix=self.prefix,
+                tp_rank=0 if tp_rank is None else tp_rank,
+                tp_size=1 if tp_size is None else tp_size,
+            )
             x = layer.utq1_trellis.new_zeros((min(rows, self._utq_handle.info["m_gemv"] + 1), self.d),
                                              dtype=self.params_dtype)
             with self._utq_pool.suppress_dispatch():

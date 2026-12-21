@@ -842,3 +842,269 @@ def test_nested_auto_weights_loader_utq1_mapper_idempotent_and_fail_closed(runti
     del out, raw_tensors, down_t, up_t, forged_t
     gc.collect()
     assert cfg._remapped_utq1 == {}
+
+
+def test_utq1_linear_content_key_plan_ids_isolate_two_models_and_survive_reload(
+    runtime, utq_native, vllm_ops, tmp_path
+):
+    """Opus 5.6 Audit A §1.2: UTQ1 linear plan IDs are deterministic content-key strings, never
+    process-local ordinals, preventing cross-model weight resolution through cached compiled graphs."""
+    k, n = 32, 48
+    dir_x, dir_y = tmp_path / "model_x", tmp_path / "model_y"
+    dir_x.mkdir()
+    dir_y.mkdir()
+    data_x = payload("proj", k=k, n=n, rate=4.0, seed=11)
+    data_y = payload("proj", k=k, n=n, rate=4.0, seed=22)
+    checkpoint(dir_x, data_x, {"proj": descriptor(4.0)})
+    checkpoint(dir_y, data_y, {"proj": descriptor(4.0)})
+
+    layer_x = runtime.linear.ColumnParallelLinear()
+    layer_y = runtime.linear.ColumnParallelLinear()
+    layer_x.tp_size, layer_x.tp_rank = 1, 0
+    layer_y.tp_size, layer_y.tp_rank = 1, 0
+    method_x = load_linear(runtime, dir_x, layer_x, "proj", data_x, k=k, widths=[n], ids={"proj": None})
+    method_y = load_linear(runtime, dir_y, layer_y, "proj", data_y, k=k, widths=[n], ids={"proj": None})
+
+    # Both checkpoints have identical sidecar JSON (same sidecar_sha256) and identical shape/prefix,
+    # yet their weight content differs so they MUST receive distinct content-key string plan IDs.
+    assert len(method_x.config.checkpoint.sidecar_sha256) == 64
+    assert method_x.config.checkpoint.sidecar_sha256 == method_y.config.checkpoint.sidecar_sha256
+    id_x = method_x._utq_handle.plan_id
+    id_y = method_y._utq_handle.plan_id
+    assert type(id_x) is str and id_x.startswith("utq1:") and len(id_x) == 5 + 64
+    assert type(id_y) is str and id_y.startswith("utq1:") and len(id_y) == 5 + 64
+    assert id_x != id_y
+
+    x = (torch.arange(2 * k, dtype=torch.float32).reshape(2, k) % 7 - 3).half() / 4
+    out_x = method_x.apply(layer_x, x)
+    out_y = method_y.apply(layer_y, x)
+    assert not torch.allclose(out_x, out_y, atol=1e-2, rtol=1e-2)
+
+    # Compiled graph embeds the content-key string constant and executes Model Y while Model X stays live.
+    graphs = []
+
+    def backend(gm, inputs):
+        graphs.append(gm.graph)
+        return gm.forward
+
+    fn_y = torch.compile(lambda inp: method_y.apply(layer_y, inp), backend=backend, fullgraph=True)
+    assert torch.equal(fn_y(x), out_y)
+    consts = [arg for g in graphs for node in g.nodes if "pqx_utq1_linear_fwd" in str(node.target) for arg in node.args]
+    assert id_y in consts and id_x not in consts
+
+    # Freeing Model Y while Model X remains live MUST fail closed (never resolve onto Model X).
+    del fn_y, method_y, layer_y
+    gc.collect()
+    with pytest.raises(ValueError, match="invalid plan ID"):
+        ops.pqx_utq1_linear_fwd(x, id_y, n, False, None)
+    assert torch.equal(method_x.apply(layer_x, x), out_x)
+
+    # Reloading Model X produces the exact same content-key plan_id (Inductor disk cache stability),
+    # and freeing the first instance while the second is alive preserves the live registry entry.
+    layer_x2 = runtime.linear.ColumnParallelLinear()
+    layer_x2.tp_size, layer_x2.tp_rank = 1, 0
+    method_x2 = load_linear(runtime, dir_x, layer_x2, "proj", data_x, k=k, widths=[n], ids={"proj": None})
+    assert method_x2._utq_handle.plan_id == id_x
+    del method_x, layer_x
+    gc.collect()
+    assert torch.equal(ops.pqx_utq1_linear_fwd(x, id_x, n, False, None), out_x)
+    del method_x2, layer_x2
+    gc.collect()
+    with pytest.raises(ValueError, match="invalid plan ID"):
+        ops.pqx_utq1_linear_fwd(x, id_x, n, False, None)
+
+    # Legacy ordinal int and forged keys fail closed.
+    for bogus in (1, 0, "", "utq1:0000"):
+        with pytest.raises(ValueError, match="invalid plan ID"):
+            ops.pqx_utq1_linear_fwd(x, bogus, n, False, None)
+
+    # Metadata axes (sidecar_sha256, prefix, tp_rank) each perturb the content key deterministically.
+    raw = tensors(data_x)
+    pool = ops.Utq1WorkspacePool()
+    base_h = ops.prepare_utq1_linear(
+        (raw["proj.ext.trellis"],), (raw["proj.su"],), (raw["proj.sv"],), (8,), pool,
+        rows=4, sidecar_sha256="a" * 64, prefix="layer.0.proj", tp_rank=0, tp_size=2,
+    )
+    diff_sidecar = ops.prepare_utq1_linear(
+        (raw["proj.ext.trellis"],), (raw["proj.su"],), (raw["proj.sv"],), (8,), pool,
+        rows=4, sidecar_sha256="b" * 64, prefix="layer.0.proj", tp_rank=0, tp_size=2,
+    )
+    diff_prefix = ops.prepare_utq1_linear(
+        (raw["proj.ext.trellis"],), (raw["proj.su"],), (raw["proj.sv"],), (8,), pool,
+        rows=4, sidecar_sha256="a" * 64, prefix="layer.1.proj", tp_rank=0, tp_size=2,
+    )
+    diff_rank = ops.prepare_utq1_linear(
+        (raw["proj.ext.trellis"],), (raw["proj.su"],), (raw["proj.sv"],), (8,), pool,
+        rows=4, sidecar_sha256="a" * 64, prefix="layer.0.proj", tp_rank=1, tp_size=2,
+    )
+    assert len({base_h.plan_id, diff_sidecar.plan_id, diff_prefix.plan_id, diff_rank.plan_id}) == 4
+
+
+def test_utq1_moe_content_key_plan_ids_isolate_two_models_and_fail_closed(runtime, utq_native, tmp_path):
+    """Two same-shape UTQ1 MoE checkpoints in one process get distinct content-key string plan IDs,
+    reloading reproduces the exact ID, and cross-kind / stale / ordinal lookups fail closed."""
+    prefix = "model.layers.0.mlp.experts"
+    h, inter = 16, 32
+
+    def build_moe(root, seed_base):
+        root.mkdir()
+        data, leaves = {}, {}
+        for e in range(2):
+            for r, part in enumerate(("gate_proj", "up_proj", "down_proj")):
+                name = f"{prefix}.{e}.{part}"
+                dims = (h, inter) if r != 2 else (inter, h)
+                data.update(payload(name, *dims, 3, seed=seed_base + 3 * e + r))
+                leaves[name] = descriptor(3)
+        checkpoint(root, data, leaves)
+        return data
+
+    def load_moe(root, data):
+        layer = runtime.experts(expert_map=[0, 1])
+        layer.moe_config.hidden_dim = h
+        layer.moe_config.intermediate_size_per_partition = inter
+        layer.moe_config.tp_size, layer.moe_config.tp_rank = 1, 0
+        layer.load_weights = lambda weights: iter(())
+        cfg = configured(runtime, root)
+        method = layer.quant_method = cfg.get_quant_method(layer, prefix)
+        method.create_weights(layer, 2, h, inter, torch.float16)
+        mapper = cfg.get_checkpoint_weight_mapper()
+        stream = [(name.removeprefix(prefix + "."), value) for name, value in mapper.apply(tensors(data).items())]
+        list(layer.load_weights(stream))
+        method.process_weights_after_loading(layer)
+        return layer, method
+
+    data_a = build_moe(tmp_path / "moe_a", seed_base=10)
+    data_b = build_moe(tmp_path / "moe_b", seed_base=50)
+    layer_a, method_a = load_moe(tmp_path / "moe_a", data_a)
+    layer_b, method_b = load_moe(tmp_path / "moe_b", data_b)
+
+    id_a = method_a._utq_handle.plan_id
+    id_b = method_b._utq_handle.plan_id
+    assert type(id_a) is str and id_a.startswith("utq1:")
+    assert type(id_b) is str and id_b.startswith("utq1:")
+    assert id_a != id_b
+
+    x = (torch.arange(2 * h, dtype=torch.float32).reshape(2, h) % 9 - 4).half() / 4
+    ids = torch.tensor([[0, 1], [1, 0]], dtype=torch.int64)
+    rw = torch.tensor([[0.6, 0.4], [0.3, 0.7]], dtype=torch.float32)
+    out_a = method_a.apply(layer_a, x, rw, ids)
+    out_b = method_b.apply(layer_b, x, rw, ids)
+    assert not torch.allclose(out_a, out_b, atol=1e-2, rtol=1e-2)
+
+    # Cross-kind lookup (MoE ID passed to linear op) fails closed.
+    with pytest.raises(ValueError, match="invalid plan ID"):
+        ops.pqx_utq1_linear_fwd(x, id_a, h, False, None)
+    # Ordinal int fails closed on MoE op.
+    with pytest.raises(ValueError, match="invalid plan ID"):
+        ops.pqx_utq1_moe_fwd(x, ids, rw, 1)
+
+    # Reloading Model A produces the identical content-key plan_id.
+    layer_a2, method_a2 = load_moe(tmp_path / "moe_a", data_a)
+    assert method_a2._utq_handle.plan_id == id_a
+
+    # Freeing Model B fails closed for id_b while Model A stays unaffected.
+    del method_b, layer_b
+    gc.collect()
+    with pytest.raises(ValueError, match="invalid plan ID"):
+        ops.pqx_utq1_moe_fwd(x, ids, rw, id_b)
+    assert torch.equal(ops.pqx_utq1_moe_fwd(x, ids, rw, id_a), out_a)
+
+
+def test_utq1_content_key_hashes_every_byte_of_large_trellis_without_sampling(
+    runtime, utq_native, vllm_ops, tmp_path, monkeypatch
+):
+    """R1 P0 regression: a single byte flip at offset 5,000 inside a 16,384-byte trellis with identical
+    metadata must produce distinct plan IDs so Model 1 never executes Model 2's weights in eager or
+    reloaded compiled graphs."""
+    k, n = 128, 256
+    data_1 = payload("proj", k=k, n=n, rate=4.0, seed=71)
+    dtype_1, shape_1, raw_bytes_1 = data_1["proj.ext.trellis"]
+    assert len(raw_bytes_1) == 16384
+
+    # Copy exact weights & scales, then flip one single bit at byte offset 5,000 (middle of trellis).
+    flipped = bytearray(raw_bytes_1)
+    flipped[5000] ^= 0x01
+    data_2 = dict(data_1)
+    data_2["proj.ext.trellis"] = (dtype_1, shape_1, bytes(flipped))
+    assert data_1["proj.su"] == data_2["proj.su"]
+    assert data_1["proj.sv"] == data_2["proj.sv"]
+
+    dir_1, dir_2 = tmp_path / "large_1", tmp_path / "large_2"
+    dir_1.mkdir()
+    dir_2.mkdir()
+    checkpoint(dir_1, data_1, {"proj": descriptor(4.0)})
+    checkpoint(dir_2, data_2, {"proj": descriptor(4.0)})
+
+    # Process A: load Model 2 alone, capture a graph holding its baked plan_id constant, then unload it.
+    layer_2a = runtime.linear.ColumnParallelLinear()
+    layer_2a.tp_size, layer_2a.tp_rank = 1, 0
+    method_2a = load_linear(runtime, dir_2, layer_2a, "proj", data_2, k=k, widths=[n], ids={"proj": None})
+    id_2 = method_2a._utq_handle.plan_id
+    x = (torch.arange(2 * k, dtype=torch.float32).reshape(2, k) % 11 - 5).half() / 4
+    expected_2 = method_2a.apply(layer_2a, x).clone()
+
+    captured = []
+
+    def capture_backend(gm, inputs):
+        captured.append(gm)
+        return gm.forward
+
+    compiled_2 = torch.compile(lambda inp: method_2a.apply(layer_2a, inp), backend=capture_backend, fullgraph=True)
+    assert torch.equal(compiled_2(x), expected_2)
+    assert len(captured) == 1
+    persisted_graph_2 = captured[0]
+    del compiled_2, method_2a, layer_2a
+    gc.collect()
+
+    # Process B: load Model 1 first (occupying ordinal slot 1) and keep it alive, then load Model 2.
+    layer_1 = runtime.linear.ColumnParallelLinear()
+    layer_1.tp_size, layer_1.tp_rank = 1, 0
+    method_1 = load_linear(runtime, dir_1, layer_1, "proj", data_1, k=k, widths=[n], ids={"proj": None})
+    id_1 = method_1._utq_handle.plan_id
+    expected_1 = method_1.apply(layer_1, x).clone()
+
+    layer_2b = runtime.linear.ColumnParallelLinear()
+    layer_2b.tp_size, layer_2b.tp_rank = 1, 0
+    method_2b = load_linear(runtime, dir_2, layer_2b, "proj", data_2, k=k, widths=[n], ids={"proj": None})
+
+    assert method_1.config.checkpoint.sidecar_sha256 == method_2b.config.checkpoint.sidecar_sha256
+    assert method_2b._utq_handle.plan_id == id_2
+    assert id_1 != id_2
+    assert not torch.equal(expected_1, expected_2)
+
+    # Eager mode: Model 1 still executes Model 1's weights even after Model 2 is registered.
+    assert torch.equal(method_1.apply(layer_1, x), expected_1)
+    assert torch.equal(method_2b.apply(layer_2b, x), expected_2)
+    # Persisted graph from Process A resolves to Model 2's weights, never Model 1's.
+    persisted_out = persisted_graph_2(x)
+    assert isinstance(persisted_out, tuple) and len(persisted_out) == 1
+    assert torch.equal(persisted_out[0], expected_2)
+
+    # Unloading Model 2 makes the persisted graph fail closed rather than falling back to Model 1.
+    del method_2b, layer_2b
+    gc.collect()
+    with pytest.raises(ValueError, match="invalid plan ID"):
+        persisted_graph_2(x)
+    assert torch.equal(method_1.apply(layer_1, x), expected_1)
+
+    # Verify full-byte hashing against an independent SHA-256 oracle and across chunk sizes.
+    import hashlib
+    import struct
+
+    raw_1, raw_2 = tensors(data_1), tensors(data_2)
+    t1, t2 = raw_1["proj.ext.trellis"], raw_2["proj.ext.trellis"]
+    expected_h = hashlib.sha256()
+    for t in (t1, raw_1["proj.su"], raw_1["proj.sv"]):
+        raw_u8 = t.detach().contiguous().reshape(-1).view(torch.uint8)
+        expected_h.update(struct.pack("<QQ", raw_u8.numel(), len(t.shape)))
+        for dim in t.shape:
+            expected_h.update(struct.pack("<Q", dim))
+        expected_h.update(str(t.dtype).encode("ascii") + b"\0")
+        expected_h.update(raw_u8.numpy().tobytes())
+    d1_default = ops._utq1_tensor_digest((t1, raw_1["proj.su"], raw_1["proj.sv"]))
+    d2_default = ops._utq1_tensor_digest((t2, raw_2["proj.su"], raw_2["proj.sv"]))
+    assert d1_default == expected_h.digest()
+    assert d1_default != d2_default
+    monkeypatch.setattr(ops, "_UTQ1_DIGEST_CHUNK_BYTES", 1024)
+    assert ops._utq1_tensor_digest((t1, raw_1["proj.su"], raw_1["proj.sv"])) == d1_default
+    assert ops._utq1_tensor_digest((t2, raw_2["proj.su"], raw_2["proj.sv"])) == d2_default

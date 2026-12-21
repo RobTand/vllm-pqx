@@ -1,5 +1,6 @@
 """Check local PQX metadata and physical safetensors before name mapping."""
 
+import hashlib
 import json
 import math
 import os
@@ -143,6 +144,7 @@ class CheckpointSpec:
     sidecar_specs: tuple = ()
     sidecar_files: dict[str, str] = field(default_factory=dict)
     excluded_components: tuple[str, ...] = ()
+    sidecar_sha256: str = ""
 
     def __post_init__(self):
         """sidecar_specs holds every n-gram table in declared order. sidecar_spec is the only table, or None with
@@ -282,20 +284,26 @@ def _config(root, cfg, supported_tokens):
         require(not extra, f"config.json summary forbids {sorted(extra)}")
         summary = validate_raw_quant_config(summary, supported_tokens=supported_tokens)
     q = summary
+    sidecar_sha256 = ""
     if found:
         path, = found
         require(path.is_file(), f"invalid sidecar {path.name}")
         if path.suffix != ".json":
             require(summary and summary.get("compat_profile") == COMPAT_PQX,
                     "compressed sidecars require pqx-1.0")
+        sidecar_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
         q = validate_raw_quant_config(read_metadata(path), supported_tokens=supported_tokens)
         if summary is not None:
             check_parity(summary, q)
     require(q is not None, "missing quantization_config")
+    if not sidecar_sha256:
+        sidecar_sha256 = hashlib.sha256(
+            json.dumps(q, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
     if "format_version" in q:
         require(summary is not None and found and ("tensor_storage" in q or "leaf_defaults" in q),
                 "PQX requires config.json and a sidecar with tensor_storage or leaf_defaults")
-    return q
+    return q, sidecar_sha256
 
 
 def _blocks(file, offset, length):
@@ -758,7 +766,7 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
                                  auxiliary_groups=None) -> CheckpointSpec:
     root = Path(model_dir)
     cfg = read_metadata(root / "config.json")
-    q = _config(root, cfg, supported_tokens)
+    q, sidecar_sha256 = _config(root, cfg, supported_tokens)
     current = "format_version" in q
     shards, tables, pads, locations = _physical(root, q)
     excluded = tuple(q.get("excluded_components", ()))
@@ -809,4 +817,5 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
                           pads, frozenset(physical), bool(tables), q, tied,
                           sidecar_specs=tuple(table for _, table, _ in tables.values()),
                           sidecar_files={prefix: rel for prefix, (rel, _, _) in tables.items()},
-                          excluded_components=excluded)
+                          excluded_components=excluded,
+                          sidecar_sha256=sidecar_sha256)

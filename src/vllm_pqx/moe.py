@@ -564,10 +564,22 @@ class PqxMoEMethod(FusedMoEMethodBase):
             rates.append(int(2 * leaf.bits_per_weight))
             rotations.append(_ROTATION_CODES[leaf.rotation["sides"]])
         sizes, rows = ops.utq1_capture_bounds()
-        self._utq_handle = ops.prepare_utq1_moe(trellises, su, sv, codecs, rates, rotations, g2l_tensor,
-                                                  self.hidden_size, self.inter_logical, self.topk,
-                                                  self._native_activation, self.act_limit, self._utq_pool,
-                                                  rows=rows, codecs=tuple(sorted(codec_names)))
+        sidecar_sha256 = getattr(getattr(self.config, "checkpoint", None), "sidecar_sha256", "")
+        tp_rank = getattr(self.moe, "tp_rank", 0)
+        tp_size = getattr(self.moe, "tp_size", 1)
+        ep_rank = getattr(self.moe, "ep_rank", 0)
+        ep_size = getattr(self.moe, "ep_size", 1)
+        self._utq_handle = ops.prepare_utq1_moe(
+            trellises, su, sv, codecs, rates, rotations, g2l_tensor,
+            self.hidden_size, self.inter_logical, self.topk,
+            self._native_activation, self.act_limit, self._utq_pool,
+            rows=rows, codecs=tuple(sorted(codec_names)),
+            sidecar_sha256=sidecar_sha256, prefix=self.prefix,
+            tp_rank=0 if tp_rank is None else tp_rank,
+            tp_size=1 if tp_size is None else tp_size,
+            ep_rank=0 if ep_rank is None else ep_rank,
+            ep_size=1 if ep_size is None else ep_size,
+        )
         layer._pqx_utq1_plans = (self._utq_handle,)
         ops.register_custom_ops()
         # vLLM also warms each capture bucket on its capture stream.

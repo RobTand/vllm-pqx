@@ -1,6 +1,7 @@
 """PQX extension calls and graph-visible tensor schemas."""
 
 import contextlib
+import hashlib
 import itertools
 import math
 import os
@@ -492,8 +493,165 @@ def _dispatch(prefill):
     return run
 
 
-_UTQ1_PLANS = weakref.WeakValueDictionary()
-_NEXT_UTQ1_ID = itertools.count(1)
+class _Utq1PlanRegistry:
+    """Thread-safe weakref registry keyed by deterministic UTQ1 content-key plan IDs.
+
+    Allows multiple live instances with identical content keys (e.g. duplicate checkpoints in one
+    process) to coexist without one instance's GC evicting the other, while automatically removing
+    the key as soon as all matching handles are garbage-collected.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._entries: dict[str, list[weakref.ref]] = {}
+
+    def register(self, plan_id: str, handle) -> None:
+        def _cleanup(dead_ref, key=plan_id):
+            with self._lock:
+                refs = self._entries.get(key)
+                if not refs:
+                    return
+                alive = [r for r in refs if r is not dead_ref and r() is not None]
+                if alive:
+                    self._entries[key] = alive
+                else:
+                    self._entries.pop(key, None)
+
+        ref = weakref.ref(handle, _cleanup)
+        with self._lock:
+            refs = [r for r in self._entries.get(plan_id, ()) if r() is not None]
+            refs.append(ref)
+            self._entries[plan_id] = refs
+
+    def get(self, plan_id):
+        if type(plan_id) is not str or not plan_id:
+            return None
+        with self._lock:
+            refs = self._entries.get(plan_id)
+            if not refs:
+                return None
+            for ref in reversed(refs):
+                handle = ref()
+                if handle is not None:
+                    return handle
+            self._entries.pop(plan_id, None)
+            return None
+
+    def __contains__(self, plan_id) -> bool:
+        return self.get(plan_id) is not None
+
+    def __len__(self) -> int:
+        with self._lock:
+            return sum(1 for refs in self._entries.values() if any(r() is not None for r in refs))
+
+
+_UTQ1_PLANS = _Utq1PlanRegistry()
+
+
+def _utq1_device_tag(device) -> str:
+    if device.type == "cuda" and device.index is None:
+        return f"cuda:{torch.cuda.current_device()}"
+    return str(device)
+
+
+_UTQ1_DIGEST_CHUNK_BYTES = 8 * 1024 * 1024
+
+
+def _utq1_tensor_digest(tensors) -> bytes:
+    """Deterministic SHA-256 content digest over 100% of every tensor's metadata and raw bytes.
+
+    Hashes every byte without sampling so two weights differing at any single byte can never share
+    a content-key plan ID. CPU tensors are hashed zero-copy; non-CPU tensors are batched up to
+    ``_UTQ1_DIGEST_CHUNK_BYTES`` per D2H transfer so MoE layers avoid per-expert sync overhead
+    without allocating a full-layer device temporary.
+    """
+    h = hashlib.sha256()
+    pending = []
+    pending_bytes = 0
+
+    def _flush():
+        nonlocal pending_bytes
+        if not pending:
+            return
+        if len(pending) == 1:
+            meta, raw = pending[0]
+            h.update(meta)
+            if raw.numel():
+                h.update(memoryview(raw.contiguous().cpu().numpy()))
+        else:
+            joined = torch.cat([raw for _, raw in pending]).contiguous().cpu().numpy()
+            mv = memoryview(joined)
+            offset = 0
+            for meta, raw in pending:
+                size = raw.numel()
+                h.update(meta)
+                if size:
+                    h.update(mv[offset:offset + size])
+                    offset += size
+        pending.clear()
+        pending_bytes = 0
+
+    for t in tensors:
+        raw = t.detach().contiguous().reshape(-1).view(torch.uint8)
+        nbytes = raw.numel()
+        meta = (
+            struct.pack("<QQ", nbytes, len(t.shape))
+            + b"".join(struct.pack("<Q", dim) for dim in t.shape)
+            + str(t.dtype).encode("ascii")
+            + b"\0"
+        )
+        if nbytes == 0:
+            _flush()
+            h.update(meta)
+        elif raw.device.type == "cpu":
+            _flush()
+            h.update(meta)
+            h.update(memoryview(raw.numpy()))
+        elif nbytes > _UTQ1_DIGEST_CHUNK_BYTES:
+            _flush()
+            h.update(meta)
+            for start in range(0, nbytes, _UTQ1_DIGEST_CHUNK_BYTES):
+                chunk = raw[start:start + _UTQ1_DIGEST_CHUNK_BYTES]
+                h.update(memoryview(chunk.contiguous().cpu().numpy()))
+        else:
+            if pending_bytes + nbytes > _UTQ1_DIGEST_CHUNK_BYTES:
+                _flush()
+            pending.append((meta, raw))
+            pending_bytes += nbytes
+    _flush()
+    return h.digest()
+
+
+def _utq1_plan_key(
+    kind: str,
+    *,
+    device,
+    sidecar_sha256: str = "",
+    prefix: str = "",
+    tp_rank: int = 0,
+    tp_size: int = 1,
+    ep_rank: int = 0,
+    ep_size: int = 1,
+    geometry: tuple = (),
+    tensors: tuple = (),
+) -> str:
+    require(kind in ("linear", "moe"), f"UTQ1 invalid plan kind {kind!r}")
+    require(isinstance(sidecar_sha256, str) and isinstance(prefix, str), "UTQ1 invalid plan key metadata")
+    require(all(type(v) is int for v in (tp_rank, tp_size, ep_rank, ep_size))
+            and tp_size >= 1 and 0 <= tp_rank < tp_size and ep_size >= 1 and 0 <= ep_rank < ep_size,
+            "UTQ1 invalid plan rank metadata")
+    h = hashlib.sha256()
+    h.update(b"vllm-pqx.utq1.plan.v1\0")
+    for field in (kind, sidecar_sha256, prefix, _utq1_device_tag(device)):
+        encoded = field.encode("utf-8")
+        h.update(struct.pack("<Q", len(encoded)))
+        h.update(encoded)
+    h.update(struct.pack("<qqqq", tp_rank, tp_size, ep_rank, ep_size))
+    geom_bytes = repr(geometry).encode("utf-8")
+    h.update(struct.pack("<Q", len(geom_bytes)))
+    h.update(geom_bytes)
+    h.update(_utq1_tensor_digest(tensors))
+    return f"utq1:{h.hexdigest()}"
 
 
 class Utq1WorkspacePool:
@@ -566,7 +724,8 @@ def utq1_capture_bounds():
 
 
 class _Utq1Handle:
-    def __init__(self, plan, pool, device, k, n, *, rows, selected=None, topk=None, codecs=()):
+    def __init__(self, plan, pool, device, k, n, *, plan_id, rows, selected=None, topk=None, codecs=()):
+        require(type(plan_id) is str and plan_id.startswith("utq1:"), "UTQ1 invalid content-key plan ID")
         self.plan, self.pool, self.device = plan, pool, device
         self.k, self.n, self.rows, self.selected, self.topk = k, n, rows, selected, topk
         self.codecs = codecs
@@ -576,8 +735,8 @@ class _Utq1Handle:
         if selected is not None:
             capacity = max(capacity, self.need(rows, selected))
         pool.reserve(device, capacity)
-        self.plan_id = next(_NEXT_UTQ1_ID)
-        _UTQ1_PLANS[self.plan_id] = self
+        self.plan_id = plan_id
+        _UTQ1_PLANS.register(self.plan_id, self)
 
     def need(self, rows, selected=-1):
         key = (rows, selected)
@@ -618,7 +777,8 @@ def _utq1_operands(trellises, su, sv, k2):
     return device
 
 
-def prepare_utq1_linear(trellises, su, sv, k2, pool, *, rows, head=False):
+def prepare_utq1_linear(trellises, su, sv, k2, pool, *, rows, head=False,
+                        sidecar_sha256="", prefix="", tp_rank=0, tp_size=1):
     device = _utq1_operands(trellises, su, sv, k2)
     require(1 <= len(k2) <= 4 and all(rate in UTQ1_K2 for rate in k2) and len({u.numel() for u in su}) == 1
             and (not head or len(k2) == 1), "UTQ1 invalid linear plan geometry")
@@ -629,14 +789,25 @@ def prepare_utq1_linear(trellises, su, sv, k2, pool, *, rows, head=False):
             "UTQ1 invalid linear plan info")
     expected = _storage_sizes(itertools.chain(trellises, su, sv))
     require(_storage_sizes(plan.resident_tensors()) == expected, "UTQ1 linear resident planes disagree with the ABI")
+    k = su[0].numel()
     n = sum(v.numel() for v in sv)
-    handle = _Utq1Handle(plan, pool, device, su[0].numel(), n, rows=rows, selected=n if head else None)
+    plan_id = _utq1_plan_key(
+        "linear",
+        device=device,
+        sidecar_sha256=sidecar_sha256,
+        prefix=prefix,
+        tp_rank=tp_rank,
+        tp_size=tp_size,
+        geometry=(k, n, bool(head), tuple(int(r) for r in k2), tuple(v.numel() for v in sv)),
+        tensors=tuple(itertools.chain(trellises, su, sv)),
+    )
+    handle = _Utq1Handle(plan, pool, device, k, n, plan_id=plan_id, rows=rows, selected=n if head else None)
     handle.info = info
     return handle
 
 
 def prepare_utq1_moe(trellises, su, sv, codec, k2, rotation, g2l, h, i, topk, activation, limit, pool,
-                      *, rows, codecs):
+                     *, rows, codecs, sidecar_sha256="", prefix="", tp_rank=0, tp_size=1, ep_rank=0, ep_size=1):
     device = _utq1_operands(trellises, su, sv, k2)
     require(g2l.device == device and g2l.dtype == torch.long and g2l.ndim == 1 and g2l.is_contiguous()
             and not g2l.is_neg() and g2l.data_ptr() % 16 == 0, "UTQ1 invalid expert map storage")
@@ -648,12 +819,29 @@ def prepare_utq1_moe(trellises, su, sv, codec, k2, rotation, g2l, h, i, topk, ac
     require(expected.keys() <= live.keys() and map_key in live and all(key[0] == device for key in live)
             and sum(live.values()) - sum(expected.values()) == utq1_moe_table_bytes(len(codec) // roles, roles, g2l.numel()),
             "UTQ1 MoE resident planes, map or device table bytes disagree with the ABI")
-    return _Utq1Handle(plan, pool, device, h, h, rows=rows, topk=topk, codecs=codecs)
+    limit_bits = struct.pack("<d", 0.0 if limit == 0 else float(limit))
+    plan_id = _utq1_plan_key(
+        "moe",
+        device=device,
+        sidecar_sha256=sidecar_sha256,
+        prefix=prefix,
+        tp_rank=tp_rank,
+        tp_size=tp_size,
+        ep_rank=ep_rank,
+        ep_size=ep_size,
+        geometry=(
+            int(h), int(i), int(topk), str(activation), limit_bits,
+            tuple(int(c) for c in codec), tuple(int(r) for r in k2),
+            tuple(int(r) for r in rotation), tuple(str(c) for c in codecs),
+        ),
+        tensors=tuple(itertools.chain(trellises, su, sv, (g2l,))),
+    )
+    return _Utq1Handle(plan, pool, device, h, h, plan_id=plan_id, rows=rows, topk=topk, codecs=codecs)
 
 
 def _utq1_handle(plan_id, t, *, moe=False):
-    h = _UTQ1_PLANS.get(plan_id)
-    require(h is not None and (h.topk is not None) == moe, f"UTQ1 invalid plan ID {plan_id}")
+    h = _UTQ1_PLANS.get(plan_id) if type(plan_id) is str else None
+    require(h is not None and (h.topk is not None) == moe, f"UTQ1 invalid plan ID {plan_id!r}")
     require(t.device == h.device, f"UTQ1 expected plan device {h.device}, got {t.device}")
     return h
 
@@ -683,7 +871,7 @@ def _utq1_linear_fake(x, plan_id, width, out_fp32, bias):
     return x.new_empty((x.shape[0], width), dtype=torch.float32 if out_fp32 else x.dtype)
 
 
-def pqx_utq1_linear_fwd(x: Tensor, plan_id: int, width: int, out_fp32: bool, bias: Optional[Tensor]) -> Tensor:
+def pqx_utq1_linear_fwd(x: Tensor, plan_id: str, width: int, out_fp32: bool, bias: Optional[Tensor]) -> Tensor:
     h = _utq1_handle(plan_id, x)
     require(width == h.n, "UTQ1 output width does not match the plan")
     x = _utq1_input(x, h)
@@ -699,7 +887,7 @@ def _utq1_columns_fake(x, ids, plan_id, out_fp32, bias):
     return _utq1_linear_fake(x, plan_id, ids.shape[-1], out_fp32, bias)
 
 
-def pqx_utq1_columns_fwd(x: Tensor, ids: Tensor, plan_id: int, out_fp32: bool, bias: Optional[Tensor]) -> Tensor:
+def pqx_utq1_columns_fwd(x: Tensor, ids: Tensor, plan_id: str, out_fp32: bool, bias: Optional[Tensor]) -> Tensor:
     h = _utq1_handle(plan_id, x)
     x = _utq1_input(x, h)
     require(h.selected is not None and ids.device == x.device and ids.dtype == torch.int32
@@ -716,7 +904,7 @@ def _utq1_tiles_fake(ids, plan_id, in_features):
     return ids.new_empty((ids.shape[0], in_features, TILE), dtype=torch.half)
 
 
-def pqx_utq1_tiles_fwd(ids: Tensor, plan_id: int, in_features: int) -> Tensor:
+def pqx_utq1_tiles_fwd(ids: Tensor, plan_id: str, in_features: int) -> Tensor:
     h = _utq1_handle(plan_id, ids)
     require(h.selected is not None and in_features == h.k and ids.ndim == 1 and ids.dtype == torch.int32,
             "UTQ1 invalid tile selection")
@@ -731,7 +919,7 @@ def _utq1_moe_fake(x, ids, weights, plan_id):
     return x.new_empty(x.shape)
 
 
-def pqx_utq1_moe_fwd(x: Tensor, ids: Tensor, weights: Tensor, plan_id: int) -> Tensor:
+def pqx_utq1_moe_fwd(x: Tensor, ids: Tensor, weights: Tensor, plan_id: str) -> Tensor:
     h = _utq1_handle(plan_id, x, moe=True)
     x = _utq1_input(x, h)
     require(ids.device == weights.device == x.device and ids.shape == weights.shape == (x.shape[0], h.topk)
