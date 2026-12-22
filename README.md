@@ -15,10 +15,23 @@ the [wire specification](docs/PQX_SPEC_v1.0.md) and the
 
 ## Install and serve
 
-Use Python >=3.10, PyTorch, vLLM with general plugin support, and a matching
-`pqx_ext` build. Install the plugin with `pip install --no-deps .`. The plugin is
-pure Python. Install the native extension separately.
-If you set `VLLM_PLUGINS`, include `pqx`.
+Use Python >=3.10, PyTorch, and vLLM with general plugin support.
+
+- **NVIDIA CUDA (cu130, Linux x86_64 / aarch64):**
+  ```bash
+  pip install vllm-pqx
+  ```
+- **AMD ROCm (RDNA 3 / 3.5 / 4, `rocm71`, Linux x86_64):**
+  ```bash
+  pip install vllm-pqx --extra-index-url https://prismaquant.com/whl/rocm71
+  ```
+- **From a local checkout** (with a matching `pqx-ext` already installed):
+  ```bash
+  pip install --no-deps .
+  ```
+
+The plugin registers the `pqx` quantization method automatically through vLLM's
+`vllm.general_plugins` entry point. If you set `VLLM_PLUGINS`, include `pqx`.
 
 ```bash
 vllm serve MODEL_DIRECTORY
