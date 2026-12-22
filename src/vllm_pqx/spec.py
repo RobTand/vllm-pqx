@@ -21,12 +21,14 @@ from .spec_ext import (
     QUANT_FORMAT_RTQ2, QUANT_METHOD, QUANT_METHODS, RESERVED_MUST_UNDERSTAND_TOKENS,
     SIDECAR_NGRAM, STRICT_DTYPES, TILE, TORCH_TO_WIRE_DTYPE, WIRE_WIDTH, extract_leaf_suffix, is_pad_key,
     native_rotation_tokens, read_header, read_metadata, require, rotation_tokens, split_tensor_key,
-    valid_shape, validate_utq1_leaf, validate_extended_tokens, validate_native_leaf, validate_pad_tensors,
+    valid_shape, validate_utq1_leaf, validate_extended_tokens, validate_leaf_activation_precision,
+    validate_native_leaf, validate_pad_tensors,
     validate_period16_mask, validate_trellis_ext_leaf, validate_trellis_layout,
 )
 
 SUPPORTED_TOKENS = frozenset({"pad_tensors", "per_expert_mixed_k", "native_fp8_fp4",
-                              "custom_rotation", "bf16_scales", "rtq1", "extended_half_rates", "utq1", "split_gate_up_k"})
+                              "custom_rotation", "bf16_scales", "rtq1", "extended_half_rates", "utq1",
+                              "split_gate_up_k", "per_leaf_activation_precision"})
 SIDECAR_ONLY_KEYS = frozenset({"tensor_storage", "leaf_defaults", "leaf_overrides"})
 _UTQ1_SUMMARY_KEYS = frozenset({
     "quant_method", "format_version", "compat_profile", "bits", "codebook", "must_understand", "version",
@@ -125,6 +127,9 @@ class LeafSpec:
     plan: object | None = None
     delegate_key: object | None = None
     needs_ext_trellis_deferred: bool = False
+    activation_bits: int = 16
+    activation_format: str | None = None
+    activation_precision_explicit: bool = False
 
 
 @dataclass
@@ -565,7 +570,8 @@ def _trellis(leaf, meta, parts):
 def _utq1(leaf, meta, parts):
     name = leaf.name
     require(meta.keys() <= {"quant_format", "codebook", "bits_per_weight", "rotation", "tile_words",
-                            "logical_shape", "stored_tensors", "compute_hint"}, f"{name} invalid utq1 fields")
+                            "logical_shape", "stored_tensors", "compute_hint",
+                            "activation_bits", "activation_format"}, f"{name} invalid utq1 fields")
     require(meta.get("codebook") == UTQ1_CODEBOOK, f"{name} invalid utq1 codebook")
     require(all(key not in meta or meta[key] is not None for key in ("logical_shape", "tile_words")),
             f"{name} null utq1 logical_shape or tile_words")
@@ -699,6 +705,21 @@ def _leaf(name, meta, q, tensors, sidecars, required, auxiliary, *, defaults=Non
         _trellis(leaf, meta, parts)
     else:
         _plain(leaf, parts, meta)
+    if "activation_bits" in meta or "activation_format" in meta:
+        if "activation_bits" in meta:
+            require(meta["activation_bits"] is not None, f"{name} explicit null activation_bits is invalid")
+        if "activation_format" in meta:
+            require(meta["activation_format"] is not None, f"{name} explicit null activation_format is invalid")
+        act_bits, act_fmt, act_tokens = validate_leaf_activation_precision(
+            name,
+            meta.get("activation_bits"),
+            meta.get("activation_format"),
+            has_input_global_scale="input_global_scale" in parts,
+        )
+        leaf.activation_bits = act_bits
+        leaf.activation_format = act_fmt
+        leaf.activation_precision_explicit = True
+        required.update(act_tokens)
     return leaf
 
 

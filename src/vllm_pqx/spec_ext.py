@@ -49,7 +49,20 @@ M_MID = math.sqrt(F16_MAX * F16_MIN_NORMAL)
 RESERVED_MUST_UNDERSTAND_TOKENS = frozenset({
     "per_expert_mixed_k", "split_gate_up_k", "extended_half_rates", "period16_mask",
     "arbitrary_period16_mask", "custom_rotation", "native_fp8_fp4", "bf16_scales", "pad_tensors", "rtq1", "rtq2", "utq1",
+    "per_leaf_activation_precision",
 })
+ACTIVATION_PRECISION_BITS = (4, 8, 16)
+DEFAULT_ACTIVATION_BITS = 16
+DEFAULT_DECODE_M_THRESHOLD = 8
+ACTIVATION_FORMAT_BITS = {
+    "nvfp4": 4,
+    "nvfp4_static": 4,
+    "mxfp4": 4,
+    "fp8_e4m3": 8,
+    "mxfp8_e4m3": 8,
+    "bf16": 16,
+    "fp16": 16,
+}
 DEFAULT_TRELLIS_ROTATION = dict(kind="hadamard", block_size=128, sides="in_out", scale_dtype="fp16")
 DEFAULT_NATIVE_ROTATION = dict(kind="none", block_size=0, sides="none", scale_dtype="none")
 NATIVE_FORMATS = ("fp8_e4m3", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "nvfp4")
@@ -650,6 +663,113 @@ def validate_native_leaf(name, quant_format, parts, scale_strategy, group_size, 
     for key, desc in expected.items():
         require(actual[key] == desc, f"{name}.{key} expected {desc}, got {actual[key]}")
     return NativeLeafPlan(d, n, weight, scale, has_input, "custom_rotation" in tokens, frozenset(tokens))
+
+
+def validate_input_global_scale_value(value, *, name=""):
+    """Fail-closed validation that a static NVFP4 input_global_scale value is finite and strictly positive."""
+    prefix = f"{name} " if name else ""
+    if hasattr(value, "numel"):
+        require(int(value.numel()) == 1, f"{prefix}input_global_scale must have 1 element")
+        val = float(value.detach().double().reshape(()).item())
+    else:
+        require(type(value) is not bool and isinstance(value, (int, float)),
+                f"{prefix}input_global_scale must be numeric, got {value!r}")
+        val = float(value)
+    require(math.isfinite(val) and val > 0.0,
+            f"{prefix}invalid input_global_scale={val!r}; must be finite and > 0")
+    return val
+
+
+def validate_leaf_activation_precision(
+    name,
+    activation_bits=None,
+    activation_format=None,
+    *,
+    has_input_global_scale=False,
+    input_global_scale_value=None,
+):
+    """Validate optional per-leaf activation_bits (4 | 8 | 16) and activation_format.
+
+    Returns ``(resolved_bits, resolved_format, required_tokens)``.
+    Fails closed on bool/non-int bit widths, unknown formats, bit/format mismatch,
+    or ``nvfp4_static`` without a valid finite positive ``input_global_scale``.
+    """
+    if activation_bits is None and activation_format is None:
+        return DEFAULT_ACTIVATION_BITS, None, frozenset()
+    if activation_format is not None:
+        require(isinstance(activation_format, str) and activation_format in ACTIVATION_FORMAT_BITS,
+                f"{name} unknown activation_format {activation_format!r}")
+        fmt_bits = ACTIVATION_FORMAT_BITS[activation_format]
+    else:
+        fmt_bits = None
+    if activation_bits is not None:
+        require(type(activation_bits) is int and activation_bits in ACTIVATION_PRECISION_BITS,
+                f"{name} invalid activation_bits {activation_bits!r}; expected one of {ACTIVATION_PRECISION_BITS}")
+        if fmt_bits is not None:
+            require(activation_bits == fmt_bits,
+                    f"{name} activation_bits={activation_bits} conflicts with activation_format={activation_format!r}")
+        bits = activation_bits
+    else:
+        bits = fmt_bits
+    if activation_format == "nvfp4_static":
+        require(bool(has_input_global_scale),
+                f"{name} activation_format='nvfp4_static' requires input_global_scale tensor")
+        if input_global_scale_value is not None:
+            validate_input_global_scale_value(input_global_scale_value, name=name)
+    tokens = frozenset({"per_leaf_activation_precision"}) if bits < DEFAULT_ACTIVATION_BITS else frozenset()
+    return bits, activation_format, tokens
+
+
+def resolve_effective_activation_bits(
+    leaf_activation_bits,
+    *,
+    hw_min_supported_act_bits,
+    is_decode=False,
+):
+    """Fail-closed monotonic runtime safety invariant: NEVER silently demote precision.
+
+    - Decode (M <= decode_m_threshold) ALWAYS executes at A16 (>= leaf_activation_bits).
+    - Prefill executes at ``max(leaf_activation_bits, hw_min_supported_act_bits)``.
+    """
+    require(type(leaf_activation_bits) is int and leaf_activation_bits in ACTIVATION_PRECISION_BITS,
+            f"invalid leaf_activation_bits {leaf_activation_bits!r}")
+    require(type(hw_min_supported_act_bits) is int and hw_min_supported_act_bits in ACTIVATION_PRECISION_BITS,
+            f"invalid hw_min_supported_act_bits {hw_min_supported_act_bits!r}")
+    if is_decode:
+        return DEFAULT_ACTIVATION_BITS
+    return max(leaf_activation_bits, hw_min_supported_act_bits)
+
+
+def resolve_fused_group_activation_bits(
+    leaf_activation_bits_seq,
+    *,
+    hw_min_supported_act_bits,
+    is_decode=False,
+):
+    """Monotonic join across fused siblings (q/k/v or gate/up): max(leaf_bits) then max(..., hw_min)."""
+    bits_list = list(leaf_activation_bits_seq)
+    require(bool(bits_list), "empty fused leaf activation_bits sequence")
+    for b in bits_list:
+        require(type(b) is int and b in ACTIVATION_PRECISION_BITS, f"invalid leaf activation_bits {b!r}")
+    return resolve_effective_activation_bits(
+        max(bits_list),
+        hw_min_supported_act_bits=hw_min_supported_act_bits,
+        is_decode=is_decode,
+    )
+
+
+def assert_activation_precision_monotonic(leaf_activation_bits, executed_activation_bits, *, name=""):
+    """Fail-closed guard refusing any runtime dispatch that demotes below PACT's assigned precision."""
+    require(type(leaf_activation_bits) is int and leaf_activation_bits in ACTIVATION_PRECISION_BITS,
+            f"{name} invalid leaf_activation_bits {leaf_activation_bits!r}")
+    require(type(executed_activation_bits) is int and executed_activation_bits in ACTIVATION_PRECISION_BITS,
+            f"{name} invalid executed_activation_bits {executed_activation_bits!r}")
+    if executed_activation_bits < leaf_activation_bits:
+        prefix = f"{name}: " if name else ""
+        raise RuntimeError(
+            f"{prefix}monotonic activation safety violation: refused to demote "
+            f"leaf activation_bits={leaf_activation_bits} to executed A{executed_activation_bits}"
+        )
 
 
 @dataclass(frozen=True)

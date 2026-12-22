@@ -42,8 +42,17 @@
         "bf16_scales",
         "native_fp8_fp4",
         "pad_tensors",
-        "rtq2"
+        "rtq2",
+        "per_leaf_activation_precision"
       ]
+    },
+    "activationBits": {
+      "type": "integer",
+      "enum": [4, 8, 16]
+    },
+    "activationFormat": {
+      "type": "string",
+      "enum": ["bf16", "fp16", "fp8_e4m3", "mxfp8_e4m3", "nvfp4", "nvfp4_static", "mxfp4"]
     },
     "strictDtype": {
       "type": "string",
@@ -270,7 +279,9 @@
           },
           "additionalProperties": { "$ref": "#/$defs/storedTensor" }
         },
-        "compute_hint": { "$ref": "#/$defs/computeHint" }
+        "compute_hint": { "$ref": "#/$defs/computeHint" },
+        "activation_bits": { "$ref": "#/$defs/activationBits" },
+        "activation_format": { "$ref": "#/$defs/activationFormat" }
       }
     },
     "mul1Leaf": {
@@ -604,6 +615,8 @@
           }
         },
         "compute_hint": { "$ref": "#/$defs/computeHint" },
+        "activation_bits": { "$ref": "#/$defs/activationBits" },
+        "activation_format": { "$ref": "#/$defs/activationFormat" },
         "stored_tensors": {
           "propertyNames": { "pattern": "\\.(ext\\.trellis|utq1|su|sv|bias)$" },
           "additionalProperties": { "$ref": "#/$defs/strictStoredTensor" }
@@ -634,7 +647,9 @@
         "group_size": { "enum": [16, 32] },
         "block_structure": { "const": [128, 128] },
         "rotation": { "$ref": "#/$defs/rotationFields" },
-        "compute_hint": { "$ref": "#/$defs/computeHint" }
+        "compute_hint": { "$ref": "#/$defs/computeHint" },
+        "activation_bits": { "$ref": "#/$defs/activationBits" },
+        "activation_format": { "$ref": "#/$defs/activationFormat" }
       }
     },
     "leafOverride": {
@@ -655,6 +670,8 @@
         "block_structure": { "$ref": "#/$defs/leafDefaults/properties/block_structure" },
         "rotation": { "$ref": "#/$defs/rotationFields" },
         "compute_hint": { "$ref": "#/$defs/computeHint" },
+        "activation_bits": { "$ref": "#/$defs/activationBits" },
+        "activation_format": { "$ref": "#/$defs/activationFormat" },
         "stored_tensors": { "$ref": "#/$defs/baseLeaf/properties/stored_tensors" },
         "logical_shape": { "$ref": "#/$defs/logicalShape" }
       }

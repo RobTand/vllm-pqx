@@ -5,6 +5,7 @@ import hashlib
 import itertools
 import math
 import os
+import re
 import struct
 import threading
 import weakref
@@ -415,8 +416,38 @@ def pqx_ext_rates_fwd(x: Tensor, suh: Tensor, svh: Tensor, out_n: int, sides: st
     return ext_rates_forward(x, handle, suh, svh, out_n, sides=sides, fp32=out_fp32, wide=wide)
 
 
+def _atoi_nonzero(raw: str) -> bool:
+    match = re.match(r"\s*([+-]?\d+)", raw)
+    return bool(match and int(match.group(1)) != 0)
+
+
+def int8_gemv_enabled() -> bool:
+    """True when EXL3_INT8_GEMV or PQX_INT8_GEMV enables the INT8-activation exl3_gemm path."""
+    return (_atoi_nonzero(os.environ.get("EXL3_INT8_GEMV", "0"))
+            or _atoi_nonzero(os.environ.get("PQX_INT8_GEMV", "0")))
+
+
+def assert_a16_decode_env(*, name: str = "") -> None:
+    """Fail closed if EXL3_INT8_GEMV / PQX_INT8_GEMV would demote exl3_gemm decode below A16.
+
+    In C++ (exl3_gemv_int8.cu), an unset EXL3_INT8_GEMV defaults to mode 2 (INT8/A8) on CUDA,
+    and any C-atoi-nonzero value enables INT8 decode. Seed unset EXL3_INT8_GEMV to "0" before
+    extension dispatch and fail closed with RuntimeError when either env var is nonzero.
+    """
+    if int8_gemv_enabled():
+        prefix = f"{name}: " if name else ""
+        raise RuntimeError(
+            f"{prefix}decode A16 activation invariant violation: "
+            f"EXL3_INT8_GEMV={os.environ.get('EXL3_INT8_GEMV')!r}, "
+            f"PQX_INT8_GEMV={os.environ.get('PQX_INT8_GEMV')!r} would demote exl3_gemm decode below A16; "
+            f"unset or set both to 0"
+        )
+    os.environ.setdefault("EXL3_INT8_GEMV", "0")
+
+
 def gemm_unchecked(gemm, x, trellis, suh, svh, out_fp32, out_n):
     """Run exl3_gemm on operands that _operands already accepted, with x non-empty."""
+    assert_a16_decode_env(name="exl3_gemm")
     if x.device != trellis.device:
         raise ValueError(f"PQX x requires device {trellis.device}")
     n = svh.numel()
@@ -428,6 +459,7 @@ def gemm_unchecked(gemm, x, trellis, suh, svh, out_fp32, out_n):
 def pqx_gemm_fwd(x: Tensor, trellis: Tensor, suh: Tensor, svh: Tensor,
                   out_fp32: bool, out_n: int) -> Tensor:
     epilogue_mode()
+    assert_a16_decode_env(name="pqx_gemm_fwd")
     _operands(x, trellis, suh, svh, out_n)
     if not x.size(0):
         return _output(x, out_n, out_fp32)
@@ -1398,6 +1430,7 @@ def multi_gemv_bf16(fn, x, trellises, suhs, svhs, widths, fp32_flags, suh_abs, s
     MAX_DECODE_ROWS. The 1 to MAX_MULTI_GEMV_LEAVES leaves are exl3_gemm leaves with no gain, in output order,
     each with its packed planes, output width and FP32 output flag. Only "auto" takes suh_abs and suh_max. bias
     is a plain (sum(widths),) BF16 tensor or None. The scratch is multi_gemv_scratch(x, ...)."""
+    assert_a16_decode_env(name="multi_gemv_bf16")
     out = x.new_empty((x.shape[0], sum(widths)), dtype=torch.bfloat16)
     auto = mode == "auto"
     fn(x, trellises, suhs, svhs, widths, fp32_flags, out, suh_abs if auto else None, suh_max if auto else None,

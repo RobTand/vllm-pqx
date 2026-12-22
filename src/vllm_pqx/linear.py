@@ -27,8 +27,10 @@ from .spec_ext import (
     QUANT_FORMAT_UTQ1,
     TILE,
     UTQ1_WEIGHT,
+    assert_activation_precision_monotonic,
     factor_bf16_scales,
     require,
+    resolve_fused_group_activation_bits,
 )
 
 
@@ -449,10 +451,19 @@ class PqxLinearMethod(LinearMethodBase):
                 values = u.float().abs()
                 peak = values if peak is None else torch.maximum(peak, values)
             force_fp32 = safe or self.is_lm_head or gain != 1 or s.name.endswith((".down_proj", ".o_proj"))
+            if path == "fused":
+                ops.assert_a16_decode_env(name=self.prefix)
             ext = ops.get_ext() if path == "fused" else None
+            contract_active = self._activation_precision_contract_active()
+            fused_leaf_act_bits = max(int(getattr(sp, "activation_bits", 16)) for sp in self.leaf_specs)
+            allow_int8_prefill = bool(getattr(ext, "HAS_INT8_PREFILL", False)) and (
+                (not contract_active) or (fused_leaf_act_bits <= 8)
+            )
             hint = resolve_compute_hint(s.compute_hint, bits_per_weight=s.bits_per_weight,
                                         layer_name=s.name, force_fp32_out=force_fp32,
-                                        has_int8_prefill=getattr(ext, "HAS_INT8_PREFILL", False))
+                                        has_int8_prefill=allow_int8_prefill)
+            if contract_active and hint.prefill == "int8":
+                assert_activation_precision_monotonic(fused_leaf_act_bits, 8, name=self.prefix)
             exts.append(ext if ext_handle is None else ext_handle.ext)
             self.plan.append(_Projection(float(s.bits_per_weight), n, hint.out_dtype == "fp32",
                                          hint.prefill, path, sides, gain, ext_handle, b, u, v,
@@ -750,11 +761,17 @@ class PqxLinearMethod(LinearMethodBase):
         elif plan.path != "fused":
             y = kernel.pqx_reconstruct_fwd(activation, plan.b, plan.u, plan.v, plan.sides)
         elif direct:
+            ops.assert_a16_decode_env(name=self.prefix)
             y = ops.gemm_unchecked(plan.ext_gemm, x, plan.b, plan.u, plan.v, fp32, n)
         elif not compiling and x.shape[0] <= ops.MAX_DECODE_ROWS:
+            ops.assert_a16_decode_env(name=self.prefix)
             y = kernel.pqx_gemm_fwd(x, plan.b, plan.u, plan.v, fp32, n)
         elif plan.prefill == "int8":
-            y = kernel.pqx_int8_prefill(x, plan.b, plan.u, plan.v, plan.k, fp32, n)
+            if (not self._activation_precision_contract_active()
+                    or self.effective_activation_bits(hw_min_supported_act_bits=8, is_decode=False) <= 8):
+                y = kernel.pqx_int8_prefill(x, plan.b, plan.u, plan.v, plan.k, fp32, n)
+            else:
+                y = kernel.pqx_fp16_prefill(x, plan.b, plan.u, plan.v, plan.k, fp32, n)
         else:
             y = kernel.pqx_fp16_prefill(x, plan.b, plan.u, plan.v, plan.k, fp32, n)
         if self._need_bf16_rescale and not plan.wide and not plan.has_gain:
@@ -780,3 +797,24 @@ class PqxLinearMethod(LinearMethodBase):
         if out is not None:
             return out[:, start:end].copy_(y)
         return y if y.dtype == dtype else y.to(dtype)
+
+    def _activation_precision_contract_active(self) -> bool:
+        """True when per-leaf activation precision is active for this checkpoint or layer."""
+        ckpt = getattr(getattr(self, "config", None), "checkpoint", None)
+        if ckpt is not None and "per_leaf_activation_precision" in getattr(ckpt, "must_understand", ()):
+            return True
+        return any(
+            getattr(sp, "activation_precision_explicit", hasattr(sp, "activation_bits"))
+            for sp in self.leaf_specs
+        )
+
+    def effective_activation_bits(self, *, hw_min_supported_act_bits: int, is_decode: bool = False) -> int:
+        """Resolve monotonic activation precision for this linear layer (fused siblings joined by max)."""
+        leaf_bits = [int(getattr(s, "activation_bits", 16)) for s in self.leaf_specs]
+        eff = resolve_fused_group_activation_bits(
+            leaf_bits,
+            hw_min_supported_act_bits=hw_min_supported_act_bits,
+            is_decode=is_decode,
+        )
+        assert_activation_precision_monotonic(max(leaf_bits), eff, name=self.prefix)
+        return eff

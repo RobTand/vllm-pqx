@@ -679,7 +679,14 @@ class PqxConfig(QuantizationConfig):
                 if actual != (d, n):
                     raise ValueError(f"{prefix} native shape {(d, n)} does not match {actual}")
                 if self.native._factory is not _stock_config:
-                    method = self.native.get_quant_method(s.delegate_key, layer, prefix, rotation=s.rotation)
+                    contract_active = (
+                        s.activation_precision_explicit
+                        or "per_leaf_activation_precision" in self.checkpoint.must_understand
+                    )
+                    method = self.native.get_quant_method(
+                        s.delegate_key, layer, prefix, rotation=s.rotation,
+                        leaf_activation_bits=s.activation_bits if contract_active else None,
+                    )
                 else:
                     profile = self._hardware_profile or detect_hardware_profile()
                     plan_native_dispatch(s.delegate_key, profile, stock_supported=True)
