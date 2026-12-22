@@ -488,7 +488,7 @@ class PqxConfig(QuantizationConfig):
     def _record_shard(self, leaf, kind, destination, shard_id=None):
         if kind in ("trellis", UTQ1_WEIGHT):
             suffix = leaf.trellis_suffix
-        elif leaf.quant_format in NATIVE_FORMATS and leaf.plan is not None and leaf.plan.is_rotated and kind in ("weight", "weight_packed"):
+        elif leaf.quant_format in NATIVE_FORMATS and leaf.plan is not None and leaf.plan.is_rotated and kind == "weight":
             suffix = leaf.plan.weight_name
         else:
             suffix = kind

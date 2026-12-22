@@ -34,12 +34,6 @@ def _key_for_abi(fmt: str, scale_strategy: str | None) -> DelegateKey:
         return DelegateKey("fp8_e4m3", "block", None, (128, 128), "weight_scale_inv")
     if fmt in ("fp8_e4m3_channel", "fp8_e4m3"):
         return DelegateKey("fp8_e4m3", "channel", None, None, "weight_scale")
-    if fmt == "nvfp4":
-        return DelegateKey("nvfp4", "tensor_group", 16, None, "weight_scale")
-    if fmt == "mxfp4":
-        return DelegateKey("mxfp4", "group", 32, None, "weight_scale")
-    if fmt == "mxfp8_e4m3":
-        return DelegateKey("mxfp8_e4m3", "group", 32, None, "weight_scale")
     raise ValueError(f"unsupported fmt {fmt}")
 
 
@@ -52,21 +46,16 @@ class StubNativeFpMoePlan:
         down_scales,
         *,
         expert_formats,
-        gate_up_global_scales=None,
-        down_global_scales=None,
         scale_strategies=None,
         activation="silu",
         limit=0.0,
         g2l=None,
-        validate_scales=True,
     ):
         self.gu_w = list(gate_up_weights)
         self.gu_s = list(gate_up_scales)
         self.d_w = list(down_weights)
         self.d_s = list(down_scales)
         self.fmts = [expert_formats] * len(self.gu_w) if isinstance(expert_formats, str) else list(expert_formats)
-        self.gu_gs = list(gate_up_global_scales) if gate_up_global_scales is not None else [None] * len(self.gu_w)
-        self.d_gs = list(down_global_scales) if down_global_scales is not None else [None] * len(self.gu_w)
         self.strats = list(scale_strategies) if scale_strategies is not None else [None] * len(self.gu_w)
         self.activation = activation
         self.limit = float(limit)
@@ -93,10 +82,10 @@ class StubNativeFpMoePlan:
             tensors.append(self.g2l)
         return tensors
 
-    def _dequant(self, w, s, gs, fmt, strat):
+    def _dequant(self, w, s, fmt, strat):
         if fmt in ("bf16", "fp16"):
             return w.double()
-        return dequant_native_reference(_key_for_abi(fmt, strat), w, s, gs)
+        return dequant_native_reference(_key_for_abi(fmt, strat), w, s)
 
     def run_into(self, x, topk_ids, topk_weights, out, work, *, backend="auto"):
         self.calls.append((x.shape[0], backend))
@@ -112,8 +101,8 @@ class StubNativeFpMoePlan:
                 if lid < 0:
                     continue
                 fmt, strat = self.fmts[lid], self.strats[lid]
-                w_gu = self._dequant(self.gu_w[lid], self.gu_s[lid], self.gu_gs[lid], fmt, strat)
-                w_d = self._dequant(self.d_w[lid], self.d_s[lid], self.d_gs[lid], fmt, strat)
+                w_gu = self._dequant(self.gu_w[lid], self.gu_s[lid], fmt, strat)
+                w_d = self._dequant(self.d_w[lid], self.d_s[lid], fmt, strat)
                 xr = x[row].double()
                 if self.activation == "relu2":
                     h = torch.relu(xr @ w_gu.T).square()
@@ -149,12 +138,9 @@ class StubNativeFpModule:
             "backend": p["backend"],
             "arch": p["arch"],
             "is_uma": p["is_uma"],
-            "has_hw_fp4": p["has_hw_fp4"],
-            "has_hw_mxfp4": p["has_hw_mxfp4"],
             "has_hw_fp8": p["has_hw_fp8"],
             "decode_m_threshold": p["decode_m_threshold"],
             "hw_fp8_m_threshold": p["hw_fp8_m_threshold"],
-            "hw_fp4_m_threshold": p["hw_fp4_m_threshold"],
         }
 
     def native_fp_linear(
@@ -164,28 +150,21 @@ class StubNativeFpModule:
         weight_scale,
         fmt,
         *,
-        weight_global_scale=None,
-        input_global_scale=None,
         bias=None,
         scale_strategy=None,
         out=None,
         workspace=None,
         backend="auto",
-        validate_scales=False,
     ):
         # Enforce WS-16 native_fp_host.cu exact forced-backend eligibility checks (P1-1).
         caps = self.native_fp_capabilities()
         n = int(weight.shape[0])
-        k = int(weight.shape[1]) * (2 if fmt in ("nvfp4", "mxfp4") else 1)
+        k = int(weight.shape[1])
         if backend == "hw_fp8":
             if fmt != "fp8_e4m3_channel" or not caps["has_hw_fp8"] or (k % 16) != 0 or (n % 16) != 0:
                 raise RuntimeError(f"native_fp_linear: backend='hw_fp8' unavailable for fmt={fmt}")
-        elif backend == "hw_fp4":
-            hw_ok = (fmt == "nvfp4" and caps["has_hw_fp4"]) or (fmt == "mxfp4" and caps["has_hw_mxfp4"])
-            if not hw_ok or (k % 32) != 0 or (n % 16) != 0:
-                raise RuntimeError(f"native_fp_linear: backend='hw_fp4' unavailable for fmt={fmt}")
         self.calls.append((fmt, x.shape[0], backend))
-        w_ref = dequant_native_reference(_key_for_abi(fmt, scale_strategy), weight, weight_scale, weight_global_scale)
+        w_ref = dequant_native_reference(_key_for_abi(fmt, scale_strategy), weight, weight_scale)
         y = (x.double() @ w_ref.T).to(x.dtype)
         if bias is not None:
             y = y + bias.to(x.dtype)
@@ -207,49 +186,15 @@ def _to_bytes(t: torch.Tensor) -> bytes:
     return t.contiguous().numpy().tobytes()
 
 
-def _make_nvfp4(prefix: str, k: int, n: int, *, seed: int = 1, gscale: float = 16.0,
-                rotated: bool = False, sides: str = "in_out", has_input_gscale: bool = False):
-    g = torch.Generator().manual_seed(seed)
-    lo = torch.randint(0, 16, (n, k // 2), generator=g, dtype=torch.uint8)
-    hi = torch.randint(0, 16, (n, k // 2), generator=g, dtype=torch.uint8)
-    packed = (lo | (hi << 4)).to(torch.uint8)
-    scales = (torch.randint(1, 5, (n, k // 16), generator=g).float() * 0.25).to(torch.float8_e4m3fn)
-    gs = torch.tensor([gscale], dtype=torch.float32)
-    w_key = f"{prefix}.ext.weight_packed" if rotated else f"{prefix}.weight_packed"
-    data = {
-        w_key: ("U8", [n, k // 2], _to_bytes(packed)),
-        f"{prefix}.weight_scale": ("F8_E4M3", [n, k // 16], _to_bytes(scales)),
-        f"{prefix}.weight_global_scale": ("F32", [1], _to_bytes(gs)),
-    }
-    if has_input_gscale:
-        igs = torch.tensor([1.5], dtype=torch.float32)
-        data[f"{prefix}.input_global_scale"] = ("F32", [1], _to_bytes(igs))
-    meta = dict(quant_format="nvfp4", scale_strategy="tensor_group", group_size=16)
-    suh = svh = None
-    if rotated:
-        meta["rotation"] = dict(kind="hadamard", block_size=128, sides=sides, scale_dtype="fp16")
-        if sides in ("in_only", "in_out"):
-            suh = torch.where(torch.randint(0, 2, (k,), generator=g) == 0, 1.0, -1.0).half()
-            data[f"{prefix}.suh"] = ("F16", [k], _to_bytes(suh))
-        if sides in ("out_only", "in_out"):
-            svh = torch.where(torch.randint(0, 2, (n,), generator=g) == 0, 1.0, -1.0).half()
-            data[f"{prefix}.svh"] = ("F16", [n], _to_bytes(svh))
-    ref = dequant_native_reference(DelegateKey("nvfp4", "tensor_group", 16), packed, scales, gs)
-    return data, meta, ref, suh, svh
-
-
-def _make_mxfp4(prefix: str, k: int, n: int, *, seed: int = 2):
-    g = torch.Generator().manual_seed(seed)
-    lo = torch.randint(0, 16, (n, k // 2), generator=g, dtype=torch.uint8)
-    hi = torch.randint(0, 16, (n, k // 2), generator=g, dtype=torch.uint8)
-    packed = (lo | (hi << 4)).to(torch.uint8)
-    scales = torch.randint(120, 124, (n, k // 32), generator=g, dtype=torch.uint8)
-    data = {
-        f"{prefix}.weight_packed": ("U8", [n, k // 2], _to_bytes(packed)),
-        f"{prefix}.weight_scale": ("U8", [n, k // 32], _to_bytes(scales)),
-    }
-    meta = dict(quant_format="mxfp4", scale_strategy="group", group_size=32)
-    ref = dequant_native_reference(DelegateKey("mxfp4", "group", 32), packed, scales)
+def _make_fp8_rotated(prefix: str, k: int, n: int, *, seed: int = 1, sides: str = "in_out"):
+    data, meta, ref = _make_fp8_channel(prefix, k, n, seed=seed)
+    data[f"{prefix}.ext.weight"] = data.pop(f"{prefix}.weight")
+    meta["rotation"] = dict(kind="hadamard", block_size=128, sides=sides, scale_dtype="fp16")
+    g = torch.Generator().manual_seed(seed + 1000)
+    for name, size in (("suh", k), ("svh", n)):
+        if sides in ("in_out", "in_only" if name == "suh" else "out_only"):
+            sign = torch.where(torch.randint(0, 2, (size,), generator=g) == 0, 1.0, -1.0).half()
+            data[f"{prefix}.{name}"] = ("F16", [size], _to_bytes(sign))
     return data, meta, ref
 
 
@@ -276,19 +221,6 @@ def _make_fp8_block(prefix: str, k: int, n: int, *, seed: int = 4):
     }
     meta = dict(quant_format="fp8_e4m3", scale_strategy="block", block_structure=[128, 128])
     ref = dequant_native_reference(DelegateKey("fp8_e4m3", "block", None, (128, 128), "weight_scale_inv"), w, s)
-    return data, meta, ref
-
-
-def _make_mxfp8(prefix: str, k: int, n: int, *, seed: int = 5):
-    g = torch.Generator().manual_seed(seed)
-    w = (torch.randn((n, k), generator=g) * 0.5).to(torch.float8_e4m3fn)
-    s = torch.randint(122, 126, (n, k // 32), generator=g, dtype=torch.uint8)
-    data = {
-        f"{prefix}.weight": ("F8_E4M3", [n, k], _to_bytes(w)),
-        f"{prefix}.weight_scale": ("U8", [n, k // 32], _to_bytes(s)),
-    }
-    meta = dict(quant_format="mxfp8_e4m3", scale_strategy="group", group_size=32)
-    ref = dequant_native_reference(DelegateKey("mxfp8_e4m3", "group", 32), w, s)
     return data, meta, ref
 
 
@@ -326,52 +258,43 @@ def _tensors_from_payload(data: dict) -> dict[str, torch.Tensor]:
 # 1. Hardware-Maximal Dispatch Matrix across all 8 silicon profiles
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("arch,want_nvfp4_pre,want_mxfp4_pre,want_fp8_ch_pre,want_uma", [
-    ("sm_121a", "hw_fp4", "dequant_blas", "hw_fp8", True),
-    ("sm_120", "hw_fp4", "hw_fp4", "hw_fp8", False),
-    ("sm_89", "dequant_blas", "dequant_blas", "hw_fp8", False),
-    ("sm_86", "dequant_blas", "dequant_blas", "dequant_blas", False),
-    ("sm_80", "dequant_blas", "dequant_blas", "dequant_blas", False),
-    ("gfx1201", "dequant_blas", "dequant_blas", "hw_fp8", False),
-    ("gfx1151", "dequant_blas", "dequant_blas", "dequant_blas", True),
-    ("apple_metal", "dequant_blas", "dequant_blas", "dequant_blas", True),
+@pytest.mark.parametrize("arch,want_fp8_ch_pre,want_uma", [
+    ("sm_121a", "hw_fp8", True),
+    ("sm_120", "hw_fp8", False),
+    ("sm_89", "hw_fp8", False),
+    ("sm_86", "dequant_blas", False),
+    ("sm_80", "dequant_blas", False),
+    ("gfx1201", "hw_fp8", False),
+    ("gfx1151", "dequant_blas", True),
+    ("apple_metal", "dequant_blas", True),
 ])
-def test_dispatch_matrix_with_native_fp(arch, want_nvfp4_pre, want_mxfp4_pre, want_fp8_ch_pre, want_uma):
+def test_dispatch_matrix_with_native_fp(arch, want_fp8_ch_pre, want_uma):
     profile = profile_for_arch(arch, has_native_fp=True)
     assert profile.is_uma is want_uma
-    nv4 = plan_native_dispatch(DelegateKey("nvfp4", "tensor_group", 16), profile)
-    mx4 = plan_native_dispatch(DelegateKey("mxfp4", "group", 32), profile)
     fp8c = plan_native_dispatch(DelegateKey("fp8_e4m3", "channel"), profile)
     fp8b = plan_native_dispatch(DelegateKey("fp8_e4m3", "block", None, (128, 128), "weight_scale_inv"), profile)
-    mx8 = plan_native_dispatch(DelegateKey("mxfp8_e4m3", "group", 32), profile)
 
-    for plan in (nv4, mx4, fp8c, fp8b, mx8):
+    for plan in (fp8c, fp8b):
         assert plan.decode_backend == "gemv"
         assert plan.decode_m_threshold == 8
-    assert nv4.prefill_backend == want_nvfp4_pre
-    assert mx4.prefill_backend == want_mxfp4_pre
     assert fp8c.prefill_backend == want_fp8_ch_pre
-    # P1-1: WS-16 hw_fp8_gemm_into accepts fp8_e4m3_channel only; block FP8 and MXFP8 route to dequant_blas.
+    # P1-1: WS-16 hw_fp8_gemm_into accepts fp8_e4m3_channel only; block FP8 routes to dequant_blas.
     assert fp8b.prefill_backend == "dequant_blas"
-    assert mx8.prefill_backend == "dequant_blas"
 
 
-@pytest.mark.parametrize("arch,admits_nvfp4,admits_mxfp4,admits_fp8", [
-    ("sm_121a", True, False, True),
-    ("sm_120", True, True, True),
-    ("sm_89", False, False, True),
-    ("sm_86", False, False, False),
-    ("sm_80", False, False, False),
-    ("gfx1201", False, False, True),
-    ("gfx1151", False, False, False),
-    ("apple_metal", False, False, False),
+@pytest.mark.parametrize("arch,admits_fp8", [
+    ("sm_121a", True),
+    ("sm_120", True),
+    ("sm_89", True),
+    ("sm_86", False),
+    ("sm_80", False),
+    ("gfx1201", True),
+    ("gfx1151", False),
+    ("apple_metal", False),
 ])
-def test_dispatch_fail_closed_without_native_fp(arch, admits_nvfp4, admits_mxfp4, admits_fp8):
+def test_dispatch_fail_closed_without_native_fp(arch, admits_fp8):
     profile = profile_for_arch(arch, has_native_fp=False)
     for key, ok in (
-        (DelegateKey("nvfp4", "tensor_group", 16), admits_nvfp4),
-        (DelegateKey("mxfp4", "group", 32), admits_mxfp4),
-        (DelegateKey("mxfp8_e4m3", "group", 32), admits_mxfp4),
         (DelegateKey("fp8_e4m3", "channel"), admits_fp8),
         (DelegateKey("fp8_e4m3", "block", None, (128, 128), "weight_scale_inv"), admits_fp8),
     ):
@@ -390,7 +313,7 @@ def test_dispatch_fail_closed_without_native_fp(arch, admits_nvfp4, admits_mxfp4
 # 2. Stacked & Mixed Linear (QKV, gate_up, fused single native leaf, rotated native, TP=2)
 # ---------------------------------------------------------------------------
 
-def test_stacked_qkv_mixed_utq1_nvfp4_fp8_block_tp2_and_kv_replication(runtime, monkeypatch, tmp_path):
+def test_stacked_qkv_mixed_utq1_fp8_channel_fp8_block_tp2_and_kv_replication(runtime, monkeypatch, tmp_path):
     from test_utq1_runtime import ReferenceLinear
 
     ext = SimpleNamespace(UTQ1_ABI_VERSION=1, utq1_target=lambda index: "sm_121a", Utq1LinearPlan=ReferenceLinear)
@@ -401,7 +324,7 @@ def test_stacked_qkv_mixed_utq1_nvfp4_fp8_block_tp2_and_kv_replication(runtime, 
     k = 128
     nq, nk, nv = 256, 128, 128
     q_data = utq_payload("q_proj", k, nq, rate=4.0, seed=10)
-    k_data, k_meta, k_ref, _, _ = _make_nvfp4("k_proj", k, nk, seed=11)
+    k_data, k_meta, k_ref = _make_fp8_channel("k_proj", k, nk, seed=11)
     v_data, v_meta, v_ref = _make_fp8_block("v_proj", k, nv, seed=12)
     all_data = q_data | k_data | v_data
     leaves = {"q_proj": utq_desc(4.0), "k_proj": k_meta, "v_proj": v_meta}
@@ -433,12 +356,12 @@ def test_stacked_qkv_mixed_utq1_nvfp4_fp8_block_tp2_and_kv_replication(runtime, 
             y_dec = method.apply(layer, x_dec)
             assert [b for _, _, b in stub.calls] == ["gemv", "gemv"]
 
-            # Prefill (M=64 >= hw_fp4_m_threshold): nvfp4 delegates to WS-16 auto (hw_fp4 with capture-safe fallback),
+            # Prefill (M=64 >= hw_fp8_m_threshold): fp8_e4m3_channel delegates to WS-16 auto (hw_fp8 with capture-safe fallback),
             # while fp8_e4m3_block routes to dequant_blas (WS-16 hw_fp8 accepts channel FP8 only).
             stub.calls.clear()
             x_pre = torch.randn((64, k), generator=gen_x, dtype=torch.bfloat16)
             y_pre = method.apply(layer, x_pre)
-            assert stub.calls == [("nvfp4", 64, "auto"), ("fp8_e4m3_block", 64, "dequant_blas")]
+            assert stub.calls == [("fp8_e4m3_channel", 64, "auto"), ("fp8_e4m3_block", 64, "dequant_blas")]
 
             q_slice = q_ref[rank * (nq // 2):(rank + 1) * (nq // 2)]
             want_dec = torch.cat([
@@ -455,17 +378,16 @@ def test_stacked_qkv_mixed_utq1_nvfp4_fp8_block_tp2_and_kv_replication(runtime, 
             torch.testing.assert_close(y_pre, want_pre, atol=2e-2, rtol=2e-2)
             assert ops.utq1_route_census(layer) == {
                 "utq1": {"native": 1, "fallback": 0, "plain": 0},
-                "nvfp4": {"native": 1, "fallback": 0, "plain": 0},
-                "fp8_e4m3": {"native": 1, "fallback": 0, "plain": 0},
+                "fp8_e4m3": {"native": 2, "fallback": 0, "plain": 0},
             }
 
 
-def test_stacked_gate_up_mxfp4_mxfp8_and_rotated_nvfp4(runtime, tmp_path):
+def test_stacked_gate_up_block_fp8_and_rotated_fp8(runtime, tmp_path):
     stub = StubNativeFpModule("gfx1201")
     k, n = 128, 128
-    g_data, g_meta, g_ref = _make_mxfp4("gate_proj", k, n, seed=21)
-    u_data, u_meta, u_ref = _make_mxfp8("up_proj", k, n, seed=22)
-    r_data, r_meta, r_ref, suh, svh = _make_nvfp4("rot_proj", k, n, seed=23, rotated=True, sides="in_out")
+    g_data, g_meta, g_ref = _make_fp8_block("gate_proj", k, n, seed=21)
+    u_data, u_meta, u_ref = _make_fp8_block("up_proj", k, n, seed=22)
+    r_data, r_meta, r_ref = _make_fp8_rotated("rot_proj", k, n, seed=23)
     b_data, b_meta, b_ref = _make_bf16("plain_proj", k, n, seed=24)
 
     all_data = g_data | u_data | r_data | b_data
@@ -478,6 +400,7 @@ def test_stacked_gate_up_mxfp4_mxfp8_and_rotated_nvfp4(runtime, tmp_path):
     write(tmp_path, all_data, extended=True, edit=edit,
           changes=dict(must_understand=["native_fp8_fp4", "custom_rotation"]))
     raw = _tensors_from_payload(all_data)
+    suh, svh = raw["rot_proj.suh"], raw["rot_proj.svh"]
 
     with native_fp_override(stub), hardware_profile_override(profile_for_arch("gfx1201", has_native_fp=True)):
         cfg = configured(runtime, tmp_path)
@@ -508,17 +431,17 @@ def test_stacked_gate_up_mxfp4_mxfp8_and_rotated_nvfp4(runtime, tmp_path):
         m_gu.process_weights_after_loading(gate_up)
         m_rot.process_weights_after_loading(rot_layer)
         cfg.verify_complete_consumption(require_writes=True)
-        assert "rot_proj.ext.weight_packed" in cfg.written_keys
+        assert "rot_proj.ext.weight" in cfg.written_keys
 
-        # On gfx1201 (RDNA 4): prefill M=32 uses dequant_blas for mxfp4 and mxfp8_e4m3 (no HW FP4/MXFP8)
+        # On gfx1201 (RDNA 4): prefill M=32 uses dequant_blas for block FP8
         stub.calls.clear()
         x = torch.randn((32, k), dtype=torch.float16)
         y_gu = m_gu.apply(gate_up, x)
-        assert stub.calls == [("mxfp4", 32, "dequant_blas"), ("mxfp8_e4m3", 32, "dequant_blas")]
+        assert stub.calls == [("fp8_e4m3_block", 32, "dequant_blas")] * 2
         want_gu = torch.cat([(x.double() @ g_ref.T).half(), (x.double() @ u_ref.T).half()], dim=-1)
         torch.testing.assert_close(y_gu, want_gu, atol=1e-3, rtol=1e-3)
 
-        # Rotated NVFP4 exact parity with fwht_128(x * suh) @ W_ref.T -> fwht_128 * svh
+        # Rotated FP8 exact parity with fwht_128(x * suh) @ W_ref.T -> fwht_128 * svh
         y_rot = m_rot.apply(rot_layer, x[:2])
         x_rot = fwht_128(x[:2].float() * suh.float()).half()
         want_rot = (fwht_128((x_rot.double() @ r_ref.T).float()) * svh.float()).half()
@@ -588,7 +511,7 @@ def test_stock_vllm_delegation_in_stacked_native_without_native_fp(runtime, tmp_
 
 
 # ---------------------------------------------------------------------------
-# 3. Heterogeneous & All-Native FusedMoE (UTQ1 + NVFP4 + MXFP4 + FP8 + MXFP8 + BF16)
+# 3. Heterogeneous & All-Native FusedMoE (UTQ1 + FP8 + BF16)
 # ---------------------------------------------------------------------------
 
 def _reference_moe_forward(x, topk_ids, topk_weights, expert_refs, *, gated=True, activation="silu", limit=0.0):
@@ -616,8 +539,8 @@ def _reference_moe_forward(x, topk_ids, topk_weights, expert_refs, *, gated=True
     return acc.to(x.dtype)
 
 
-def test_heterogeneous_moe_all_six_formats_tp2_and_ep(runtime, monkeypatch, tmp_path):
-    """One FusedMoE layer combining UTQ1 + NVFP4 + MXFP4 + FP8_block + MXFP8 + BF16 + split-role expert."""
+def test_heterogeneous_moe_all_served_formats_tp2_and_ep(runtime, monkeypatch, tmp_path):
+    """One FusedMoE layer combining UTQ1 + FP8 channel + FP8 block + BF16 + split-role expert."""
     from test_utq1_runtime import ReferenceLinear, ReferenceMoe
 
     ext = SimpleNamespace(
@@ -633,10 +556,10 @@ def test_heterogeneous_moe_all_six_formats_tp2_and_ep(runtime, monkeypatch, tmp_
     hidden, full_inter = 128, 256
     num_experts = 6
     # Expert 0: UTQ1 (Bucket A)
-    # Expert 1: NVFP4 (Bucket B -> NativeFpMoePlan)
-    # Expert 2: MXFP4 (Bucket B -> NativeFpMoePlan)
+    # Expert 1: FP8 channel (Bucket B -> NativeFpMoePlan)
+    # Expert 2: FP8 block (Bucket B -> NativeFpMoePlan)
     # Expert 3: FP8 block 128x128 (Bucket B -> NativeFpMoePlan)
-    # Expert 4: MXFP8 + FP8_channel split-role (Bucket C -> NativeSliceRunner)
+    # Expert 4: FP8 block + FP8_channel split-role (Bucket C -> NativeSliceRunner)
     # Expert 5: BF16 (Bucket B -> NativeFpMoePlan)
     data = {}
     leaves = {}
@@ -652,7 +575,7 @@ def test_heterogeneous_moe_all_six_formats_tp2_and_ep(runtime, monkeypatch, tmp_
         data |= utq_payload(p, d_in, d_out, rate=4.0, seed=seed)
         leaves[p] = utq_desc(4.0)
 
-    # E1: NVFP4 (same gscale on gate & up so eligible for Bucket B NativeFpMoePlan)
+    # E1: FP8 channel
     e1 = []
     for role, (d_in, d_out), seed in (
         ("gate_proj", (hidden, full_inter), 110),
@@ -660,13 +583,13 @@ def test_heterogeneous_moe_all_six_formats_tp2_and_ep(runtime, monkeypatch, tmp_
         ("down_proj", (full_inter, hidden), 112),
     ):
         p = f"moe.experts.1.{role}"
-        d, m, ref, _, _ = _make_nvfp4(p, d_in, d_out, seed=seed, gscale=16.0)
+        d, m, ref = _make_fp8_channel(p, d_in, d_out, seed=seed)
         data |= d
         leaves[p] = m
         e1.append(ref)
     expert_refs_full[1] = tuple(e1)
 
-    # E2: MXFP4
+    # E2: FP8 block
     e2 = []
     for role, (d_in, d_out), seed in (
         ("gate_proj", (hidden, full_inter), 120),
@@ -674,7 +597,7 @@ def test_heterogeneous_moe_all_six_formats_tp2_and_ep(runtime, monkeypatch, tmp_
         ("down_proj", (full_inter, hidden), 122),
     ):
         p = f"moe.experts.2.{role}"
-        d, m, ref = _make_mxfp4(p, d_in, d_out, seed=seed)
+        d, m, ref = _make_fp8_block(p, d_in, d_out, seed=seed)
         data |= d
         leaves[p] = m
         e2.append(ref)
@@ -694,10 +617,10 @@ def test_heterogeneous_moe_all_six_formats_tp2_and_ep(runtime, monkeypatch, tmp_
         e3.append(ref)
     expert_refs_full[3] = tuple(e3)
 
-    # E4: Split-role MXFP8 (gate) + FP8 channel (up) + NVFP4 (down) -> Bucket C!
-    d_g, m_g, ref_g = _make_mxfp8("moe.experts.4.gate_proj", hidden, full_inter, seed=140)
+    # E4: Split-role FP8 block (gate) + FP8 channel (up, down) -> Bucket C!
+    d_g, m_g, ref_g = _make_fp8_block("moe.experts.4.gate_proj", hidden, full_inter, seed=140)
     d_u, m_u, ref_u = _make_fp8_channel("moe.experts.4.up_proj", hidden, full_inter, seed=141)
-    d_d, m_d, ref_d, _, _ = _make_nvfp4("moe.experts.4.down_proj", full_inter, hidden, seed=142)
+    d_d, m_d, ref_d = _make_fp8_channel("moe.experts.4.down_proj", full_inter, hidden, seed=142)
     data |= d_g | d_u | d_d
     leaves["moe.experts.4.gate_proj"] = m_g
     leaves["moe.experts.4.up_proj"] = m_u
@@ -758,7 +681,6 @@ def test_heterogeneous_moe_all_six_formats_tp2_and_ep(runtime, monkeypatch, tmp_
             # Verify staged gate/up buffers were released for Bucket B experts (zero duplication)
             for lid in (1, 2, 3, 5):
                 assert f"_pqx_moe_w1_weight_{lid}" not in layer._buffers
-                assert f"_pqx_moe_w1_weight_packed_{lid}" not in layer._buffers
             assert ops.resident_tensors(layer)
 
             tp_layers_methods.append((layer, method))
@@ -798,12 +720,12 @@ def test_heterogeneous_moe_all_six_formats_tp2_and_ep(runtime, monkeypatch, tmp_
 
 
 def test_all_native_moe_relu2_non_gated(runtime, tmp_path):
-    """All-native non-gated relu2_no_mul MoE with mxfp4 + fp8_e4m3_channel."""
+    """All-native non-gated relu2_no_mul MoE with fp8_e4m3_block + fp8_e4m3_channel."""
     stub = StubNativeFpModule("sm_86")
     hidden, inter = 128, 128
     data, leaves, refs = {}, {}, {}
-    d1, m1, r1 = _make_mxfp4("moe.experts.0.gate_proj", hidden, inter, seed=200)
-    d2, m2, r2 = _make_mxfp4("moe.experts.0.down_proj", inter, hidden, seed=201)
+    d1, m1, r1 = _make_fp8_block("moe.experts.0.gate_proj", hidden, inter, seed=200)
+    d2, m2, r2 = _make_fp8_block("moe.experts.0.down_proj", inter, hidden, seed=201)
     d3, m3, r3 = _make_fp8_channel("moe.experts.1.gate_proj", hidden, inter, seed=202)
     d4, m4, r4 = _make_fp8_channel("moe.experts.1.down_proj", inter, hidden, seed=203)
     data |= d1 | d2 | d3 | d4
@@ -904,9 +826,9 @@ def test_p0_2_limited_silu_vs_swiglu_oai_separate_formulas(runtime, tmp_path):
         "moe.experts.0.down_proj.weight": ("BF16", [hidden, inter], _to_bytes(w_down)),
     }
     # Add a dummy native expert 1 so PqxMixedMoEMethod is selected.
-    d1, m1, _ = _make_mxfp4("moe.experts.1.gate_proj", hidden, inter, seed=310)
-    d3, m3, _ = _make_mxfp4("moe.experts.1.up_proj", hidden, inter, seed=311)
-    d2, m2, _ = _make_mxfp4("moe.experts.1.down_proj", inter, hidden, seed=312)
+    d1, m1, _ = _make_fp8_block("moe.experts.1.gate_proj", hidden, inter, seed=310)
+    d3, m3, _ = _make_fp8_block("moe.experts.1.up_proj", hidden, inter, seed=311)
+    d2, m2, _ = _make_fp8_block("moe.experts.1.down_proj", inter, hidden, seed=312)
     data |= d1 | d3 | d2
     leaves = {
         "moe.experts.0.gate_proj": {"quant_format": "bf16"},
@@ -948,13 +870,13 @@ def test_p0_3_and_p1_8_stream_workspace_pool_and_capture_guards(runtime, tmp_pat
     """P0-3 & P1-8: Bucket B uses stream workspace pool & forces decode under capture; Bucket C refuses capture."""
     stub = StubNativeFpModule("sm_121a")
     hidden, inter = 128, 128
-    # E0: Bucket B (MXFP4), E1: Bucket C (rotated NVFP4)
-    d0g, m0g, _ = _make_mxfp4("moe.experts.0.gate_proj", hidden, inter, seed=320)
-    d0u, m0u, _ = _make_mxfp4("moe.experts.0.up_proj", hidden, inter, seed=321)
-    d0d, m0d, _ = _make_mxfp4("moe.experts.0.down_proj", inter, hidden, seed=322)
-    d1g, m1g, _, _, _ = _make_nvfp4("moe.experts.1.gate_proj", hidden, inter, seed=323, rotated=True, sides="in_only")
-    d1u, m1u, _, _, _ = _make_nvfp4("moe.experts.1.up_proj", hidden, inter, seed=324, rotated=True, sides="in_only")
-    d1d, m1d, _, _, _ = _make_nvfp4("moe.experts.1.down_proj", inter, hidden, seed=325, rotated=True, sides="in_only")
+    # E0: Bucket B (FP8 block), E1: Bucket C (rotated FP8)
+    d0g, m0g, _ = _make_fp8_block("moe.experts.0.gate_proj", hidden, inter, seed=320)
+    d0u, m0u, _ = _make_fp8_block("moe.experts.0.up_proj", hidden, inter, seed=321)
+    d0d, m0d, _ = _make_fp8_block("moe.experts.0.down_proj", inter, hidden, seed=322)
+    d1g, m1g, _ = _make_fp8_rotated("moe.experts.1.gate_proj", hidden, inter, seed=323, sides="in_only")
+    d1u, m1u, _ = _make_fp8_rotated("moe.experts.1.up_proj", hidden, inter, seed=324, sides="in_only")
+    d1d, m1d, _ = _make_fp8_rotated("moe.experts.1.down_proj", inter, hidden, seed=325, sides="in_only")
     data = d0g | d0u | d0d | d1g | d1u | d1d
     leaves = {
         "moe.experts.0.gate_proj": m0g, "moe.experts.0.up_proj": m0u, "moe.experts.0.down_proj": m0d,
@@ -1000,9 +922,9 @@ def test_p1_2_and_p1_5_exact_zero_byte_resident_reconciliation(runtime, tmp_path
     """P1-2 & P1-5: resident_tensors(layer) matches exact independent byte formula to 0 B (including Bucket B weights)."""
     stub = StubNativeFpModule("sm_121a")
     hidden, inter = 128, 128
-    d1, m1, _ = _make_mxfp4("moe.experts.0.gate_proj", hidden, inter, seed=330)
-    d3, m3, _ = _make_mxfp4("moe.experts.0.up_proj", hidden, inter, seed=331)
-    d2, m2, _ = _make_mxfp4("moe.experts.0.down_proj", inter, hidden, seed=332)
+    d1, m1, _ = _make_fp8_block("moe.experts.0.gate_proj", hidden, inter, seed=330)
+    d3, m3, _ = _make_fp8_block("moe.experts.0.up_proj", hidden, inter, seed=331)
+    d2, m2, _ = _make_fp8_block("moe.experts.0.down_proj", inter, hidden, seed=332)
     data = d1 | d3 | d2
     leaves = {
         "moe.experts.0.gate_proj": m1,
@@ -1025,13 +947,9 @@ def test_p1_2_and_p1_5_exact_zero_byte_resident_reconciliation(runtime, tmp_path
         list(layer.load_weights(mapped))
         method.process_weights_after_loading(layer)
 
-        # Independent exact byte calculation for 1 gated MXFP4 expert (H=128, I=128):
-        # gate_up weight: (256 * 64) = 16,384 B; gate_up scale: (256 * 4) = 1,024 B
-        # down weight:    (128 * 64) =  8,192 B; down scale:    (128 * 4) =   512 B
-        # Bucket B table: 128 * 1 = 128 B; g2l int32: 4 * 1 = 4 B
-        expected_bytes = (2 * inter * (hidden // 2) + 2 * inter * (hidden // 32)
-                          + hidden * (inter // 2) + hidden * (inter // 32)
-                          + 128 * 1 + 4 * 1)
+        # Independent exact byte calculation for 1 gated block-FP8 expert (H=128, I=128): FP8 weights, one FP32 scale
+        # per 128x128 block (2 for gate_up, 1 for down), the 128 B Bucket B table entry and the int32 map.
+        expected_bytes = 2 * inter * hidden + 2 * 4 + hidden * inter + 4 + 128 * 1 + 4 * 1
         actual_bytes = sum(t.untyped_storage().nbytes() for t in ops.resident_tensors(layer))
         assert actual_bytes == expected_bytes, f"0-byte reconciliation mismatch: {actual_bytes} != {expected_bytes}"
         assert not method._native_tensors, "All staging dict references must be released after Bucket B bind"
@@ -1057,9 +975,9 @@ def test_p1_7_fp16_passthrough_moe_declares_fp16_format(runtime, tmp_path):
     d0g, m0g, _ = _make_bf16("moe.experts.0.gate_proj", hidden, inter, seed=340)
     d0u, m0u, _ = _make_bf16("moe.experts.0.up_proj", hidden, inter, seed=341)
     d0d, m0d, _ = _make_bf16("moe.experts.0.down_proj", inter, hidden, seed=342)
-    d1g, m1g, _ = _make_mxfp4("moe.experts.1.gate_proj", hidden, inter, seed=343)
-    d1u, m1u, _ = _make_mxfp4("moe.experts.1.up_proj", hidden, inter, seed=344)
-    d1d, m1d, _ = _make_mxfp4("moe.experts.1.down_proj", inter, hidden, seed=345)
+    d1g, m1g, _ = _make_fp8_block("moe.experts.1.gate_proj", hidden, inter, seed=343)
+    d1u, m1u, _ = _make_fp8_block("moe.experts.1.up_proj", hidden, inter, seed=344)
+    d1d, m1d, _ = _make_fp8_block("moe.experts.1.down_proj", inter, hidden, seed=345)
     data = d0g | d0u | d0d | d1g | d1u | d1d
     leaves = {
         "moe.experts.0.gate_proj": m0g, "moe.experts.0.up_proj": m0u, "moe.experts.0.down_proj": m0d,
@@ -1080,16 +998,16 @@ def test_p1_7_fp16_passthrough_moe_declares_fp16_format(runtime, tmp_path):
         mapped = [(k.removeprefix("moe.experts."), v) for k, v in cfg.get_checkpoint_weight_mapper().apply(raw.items())]
         list(layer.load_weights(mapped))
         method.process_weights_after_loading(layer)
-        assert method._native_fp_plan.fmts == ["fp16", "mxfp4"]
+        assert method._native_fp_plan.fmts == ["fp16", "fp8_e4m3_block"]
 
 
 def test_p1_9_rejects_float_topk_ids(runtime, tmp_path):
     """P1-9: Floating-point topk_ids must fail closed BEFORE any bucket executes."""
     stub = StubNativeFpModule("sm_121a")
     hidden, inter = 128, 128
-    d1, m1, _ = _make_mxfp4("moe.experts.0.gate_proj", hidden, inter, seed=350)
-    d3, m3, _ = _make_mxfp4("moe.experts.0.up_proj", hidden, inter, seed=351)
-    d2, m2, _ = _make_mxfp4("moe.experts.0.down_proj", inter, hidden, seed=352)
+    d1, m1, _ = _make_fp8_block("moe.experts.0.gate_proj", hidden, inter, seed=350)
+    d3, m3, _ = _make_fp8_block("moe.experts.0.up_proj", hidden, inter, seed=351)
+    d2, m2, _ = _make_fp8_block("moe.experts.0.down_proj", inter, hidden, seed=352)
     data = d1 | d3 | d2
     leaves = {"moe.experts.0.gate_proj": m1, "moe.experts.0.up_proj": m3, "moe.experts.0.down_proj": m2}
     write(tmp_path, data, extended=True, edit=lambda s: [s[k].update(v) for k, v in leaves.items()],
@@ -1216,26 +1134,22 @@ def test_p1_20_uma_vs_discrete_sm120_sm121_and_mps_selection(monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.version, "hip", None, raising=False)
 
-    # sm_121a without is_integrated attribute -> still authoritative UMA, has_hw_fp4=True, has_hw_mxfp4=False!
+    # sm_121a without is_integrated attribute -> still authoritative UMA!
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda idx: SimpleNamespace(major=12, minor=1))
     with native_fp_override(None):
         p_gb10 = native_dispatch.detect_hardware_profile()
     assert (
         p_gb10.arch == "sm_121a"
         and p_gb10.is_uma is True
-        and p_gb10.has_hw_fp4 is True
-        and p_gb10.has_hw_mxfp4 is False
     )
 
-    # sm_120 without is_integrated attribute -> discrete, has_hw_fp4=True, has_hw_mxfp4=True!
+    # sm_120 without is_integrated attribute -> discrete!
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda idx: SimpleNamespace(major=12, minor=0))
     with native_fp_override(None):
         p_5090 = native_dispatch.detect_hardware_profile()
     assert (
         p_5090.arch == "sm_120"
         and p_5090.is_uma is False
-        and p_5090.has_hw_fp4 is True
-        and p_5090.has_hw_mxfp4 is True
     )
 
     # Implicit MPS: detect_hardware_profile resolves device='mps' BEFORE calling get_native_fp(dev).
@@ -1253,7 +1167,7 @@ def test_row_parallel_native_and_gelu_tanh_moe(runtime, tmp_path):
     """P3: Direct RowParallelLinear native TP=2 sharding and gelu_tanh gated MoE parity."""
     stub = StubNativeFpModule("sm_89")
     k, n = 256, 128
-    d, m, ref = _make_mxfp4("down_proj", k, n, seed=390)
+    d, m, ref = _make_fp8_block("down_proj", k, n, seed=390)
     (tmp_path / "row").mkdir()
     write(tmp_path / "row", d, extended=True, edit=lambda s: s["down_proj"].update(m),
           changes=dict(must_understand=["native_fp8_fp4"]))
@@ -1282,11 +1196,11 @@ def test_row_parallel_native_and_gelu_tanh_moe(runtime, tmp_path):
         want = (x_full.double() @ ref.T).to(torch.bfloat16)
         torch.testing.assert_close(got, want, atol=2e-2, rtol=2e-2)
 
-    # gelu_tanh MoE with Bucket B (mxfp4)
+    # gelu_tanh MoE with Bucket B (block FP8)
     hidden, inter = 128, 128
-    dg, mg, rg = _make_mxfp4("moe.experts.0.gate_proj", hidden, inter, seed=392)
-    du, mu, ru = _make_mxfp4("moe.experts.0.up_proj", hidden, inter, seed=393)
-    dd, md, rd = _make_mxfp4("moe.experts.0.down_proj", inter, hidden, seed=394)
+    dg, mg, rg = _make_fp8_block("moe.experts.0.gate_proj", hidden, inter, seed=392)
+    du, mu, ru = _make_fp8_block("moe.experts.0.up_proj", hidden, inter, seed=393)
+    dd, md, rd = _make_fp8_block("moe.experts.0.down_proj", inter, hidden, seed=394)
     mdata = dg | du | dd
     mleaves = {"moe.experts.0.gate_proj": mg, "moe.experts.0.up_proj": mu, "moe.experts.0.down_proj": md}
     (tmp_path / "gelu").mkdir()
@@ -1314,12 +1228,12 @@ def test_row_parallel_native_and_gelu_tanh_moe(runtime, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 7. WS-17b Slice A Regression Tests (Live-GPU P1, P1-1 has_hw_mxfp4, P1-8 bind-time)
+# 7. WS-17b Slice A Regression Tests (Live-GPU P1, P1-8 bind-time)
 # ---------------------------------------------------------------------------
 
 def test_slice_a_delegated_sublayer_matches_compressed_tensors_targets_standalone_and_stacked(runtime, monkeypatch, tmp_path):
     """Live-GPU P1: _make_delegated_sublayer exposes Linear(ColumnParallelLinear) so stock vLLM
-    CompressedTensorsConfig (targets=['Linear', 'ParallelLMHead']) resolves FP8/NVFP4 on both
+    CompressedTensorsConfig (targets=['Linear', 'ParallelLMHead']) resolves FP8 on both
     standalone and stacked slices."""
     import vllm_pqx.config as config_mod
 
@@ -1332,7 +1246,7 @@ def test_slice_a_delegated_sublayer_matches_compressed_tensors_targets_standalon
 
     k, n = 128, 128
     g_data, g_meta, g_ref = _make_fp8_channel("gate_proj", k, n, seed=401)
-    u_data, u_meta, u_ref, _, _ = _make_nvfp4("up_proj", k, n, seed=402)
+    u_data, u_meta, u_ref = _make_fp8_channel("up_proj", k, n, seed=402)
     s_data, s_meta, s_ref = _make_fp8_channel("solo_proj", k, n, seed=403)
     all_data = g_data | u_data | s_data
 
@@ -1347,8 +1261,7 @@ def test_slice_a_delegated_sublayer_matches_compressed_tensors_targets_standalon
     seen_layers = []
 
     class StrictCompressedTensorsLinearMethod:
-        def __init__(self, fmt):
-            self.fmt = fmt
+        def __init__(self):
             self.received_weight_loader = False
 
         def create_weights(self, layer, input_size_per_partition, output_partition_sizes,
@@ -1356,38 +1269,20 @@ def test_slice_a_delegated_sublayer_matches_compressed_tensors_targets_standalon
             self.received_weight_loader = callable(extra_weight_attrs.get("weight_loader"))
             wl = extra_weight_attrs.get("weight_loader")
             out_n = output_partition_sizes[0]
-            if self.fmt == "fp8_e4m3":
-                w = torch.nn.Parameter(torch.empty((out_n, input_size_per_partition), dtype=torch.float8_e4m3fn), requires_grad=False)
-                # Register 1D (N,) scale to also verify (N, 1) -> (N,) channel scale equivalence.
-                sc = torch.nn.Parameter(torch.empty((out_n,), dtype=torch.float32), requires_grad=False)
-                if wl is not None:
-                    w.weight_loader = wl
-                    sc.weight_loader = wl
-                layer.register_parameter("weight", w)
-                layer.register_parameter("weight_scale", sc)
-            else:
-                wp = torch.nn.Parameter(torch.empty((out_n, input_size_per_partition // 2), dtype=torch.uint8), requires_grad=False)
-                sc = torch.nn.Parameter(torch.empty((out_n, input_size_per_partition // 16), dtype=torch.float8_e4m3fn), requires_grad=False)
-                gs = torch.nn.Parameter(torch.empty((1,), dtype=torch.float32), requires_grad=False)
-                if wl is not None:
-                    wp.weight_loader = wl
-                    sc.weight_loader = wl
-                    gs.weight_loader = wl
-                layer.register_parameter("weight_packed", wp)
-                layer.register_parameter("weight_scale", sc)
-                layer.register_parameter("weight_global_scale", gs)
+            w = torch.nn.Parameter(torch.empty((out_n, input_size_per_partition), dtype=torch.float8_e4m3fn), requires_grad=False)
+            # Register 1D (N,) scale to also verify (N, 1) -> (N,) channel scale equivalence.
+            sc = torch.nn.Parameter(torch.empty((out_n,), dtype=torch.float32), requires_grad=False)
+            if wl is not None:
+                w.weight_loader = wl
+                sc.weight_loader = wl
+            layer.register_parameter("weight", w)
+            layer.register_parameter("weight_scale", sc)
 
         def process_weights_after_loading(self, layer):
             layer._processed = True
 
         def apply(self, layer, x, bias=None):
-            if self.fmt == "fp8_e4m3":
-                w = layer.weight.double() * layer.weight_scale.double().unsqueeze(-1)
-            else:
-                w = dequant_native_reference(
-                    DelegateKey("nvfp4", "tensor_group", 16),
-                    layer.weight_packed, layer.weight_scale, layer.weight_global_scale,
-                )
+            w = layer.weight.double() * layer.weight_scale.double().unsqueeze(-1)
             return (x.double() @ w.T).to(x.dtype)
 
     class StrictTargetMatchingFactory:
@@ -1407,8 +1302,7 @@ def test_slice_a_delegated_sublayer_matches_compressed_tensors_targets_standalon
             seen_layers.append((prefix, type(layer).__name__, isinstance(layer, runtime.linear.LinearBase)))
             if not isinstance(layer, runtime.linear.LinearBase) or type(layer).__name__ not in targets:
                 return runtime.linear.UnquantizedLinearMethod()
-            fmt = "nvfp4" if self.args["format"] == "nvfp4-pack-quantized" else "fp8_e4m3"
-            return StrictCompressedTensorsLinearMethod(fmt)
+            return StrictCompressedTensorsLinearMethod()
 
     # Patch _stock_config so standalone native leaves take the exact production PqxLinearMethod ->
     # build_native_slice_runner -> _make_delegated_sublayer path as well as stacked layers.
@@ -1540,31 +1434,17 @@ def test_slice_a_rocm_stock_fp8_falls_back_from_w8a16_to_w8a8_dynamic(runtime, m
         torch.testing.assert_close(method.apply(layer, x), (x.double() @ g_ref.T).bfloat16(), atol=1e-2, rtol=1e-2)
 
 
-def test_slice_a_p1_1_gb10_has_hw_fp4_true_and_has_hw_mxfp4_false(monkeypatch):
-    """P1-1: GB10 (sm_121a) tracks has_hw_mxfp4=False separately from has_hw_fp4=True in both
-    SILICON_PROFILES and dynamic native_fp_capabilities discovery."""
-    gb10_contract = SILICON_PROFILES["sm_121a"]
-    assert gb10_contract["has_hw_fp4"] is True
-    assert gb10_contract["has_hw_mxfp4"] is False
-    assert gb10_contract["formats"]["nvfp4"]["prefill"] == "hw_fp4_gemm"
-    assert gb10_contract["formats"]["mxfp4"]["prefill"] == "w4a16_dequant_blas"
-    assert UTQ1_RUNTIME_CONTRACT["native_dispatch"]["hw_fp4_formats"] == ("nvfp4",)
-    assert UTQ1_RUNTIME_CONTRACT["native_dispatch"]["hw_mxfp4_formats"] == ("mxfp4",)
-
-    p_gb10 = profile_for_arch("sm_121a", has_native_fp=True)
-    assert p_gb10.has_hw_fp4 is True and p_gb10.has_hw_mxfp4 is False
-    assert plan_native_dispatch(DelegateKey("nvfp4", "tensor_group", 16), p_gb10).prefill_backend == "hw_fp4"
-    assert plan_native_dispatch(DelegateKey("mxfp4", "group", 32), p_gb10).prefill_backend == "dequant_blas"
-
-    # Dynamic native_fp_capabilities propagates has_hw_mxfp4 independently from has_hw_fp4.
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(torch.version, "hip", None, raising=False)
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda idx: SimpleNamespace(major=12, minor=1, is_integrated=True))
-    stub_gb10 = StubNativeFpModule("sm_121a")
-    with native_fp_override(stub_gb10):
-        detected = native_dispatch.detect_hardware_profile()
-    assert detected.arch == "sm_121a" and detected.has_hw_fp4 is True and detected.has_hw_mxfp4 is False
+@pytest.mark.parametrize("arch", sorted(SILICON_PROFILES))
+@pytest.mark.parametrize("key", [DelegateKey(*k) for k in (("nvfp4", "tensor_group", 16), ("mxfp4", "group", 32), ("mxfp8_e4m3", "group", 32), ("mxfp8_e5m2", "group", 32))])
+def test_removed_formats_have_no_serving_route(arch, key):
+    """FP8 E4M3 is the one native format: no profile, native plan, stock plan or leaf bind serves another one."""
+    assert set(SILICON_PROFILES[arch]["formats"]) == {"utq1", "fp8_e4m3", "fp8_e4m3_block", "bf16"}
+    assert UTQ1_RUNTIME_CONTRACT["native_dispatch"]["formats"] == ("fp8_e4m3",)
+    for native_fp in (True, False):
+        with pytest.raises(ValueError, match="unknown quant_format"):
+            plan_native_dispatch(key, profile_for_arch(arch, has_native_fp=native_fp), stock_supported=True)
+    with pytest.raises(ValueError, match="expected validated native leaf"):
+        native_dispatch.native_leaf_kinds(SimpleNamespace(name="l", quant_format=key.quant_format, plan=object()))
 
 
 def test_slice_a_p1_8_bucket_c_refused_at_bind_time_under_cudagraph_config(runtime, tmp_path):
@@ -1573,13 +1453,13 @@ def test_slice_a_p1_8_bucket_c_refused_at_bind_time_under_cudagraph_config(runti
     allocated plans; eager/NONE/empty-capture and Bucket A/B-only MoE bind cleanly."""
     stub = StubNativeFpModule("sm_121a")
     hidden, inter = 128, 128
-    # E0: Bucket B (MXFP4), E1: Bucket C (rotated NVFP4)
-    d0g, m0g, r0g = _make_mxfp4("moe.experts.0.gate_proj", hidden, inter, seed=410)
-    d0u, m0u, r0u = _make_mxfp4("moe.experts.0.up_proj", hidden, inter, seed=411)
-    d0d, m0d, r0d = _make_mxfp4("moe.experts.0.down_proj", inter, hidden, seed=412)
-    d1g, m1g, _, _, _ = _make_nvfp4("moe.experts.1.gate_proj", hidden, inter, seed=413, rotated=True, sides="in_only")
-    d1u, m1u, _, _, _ = _make_nvfp4("moe.experts.1.up_proj", hidden, inter, seed=414, rotated=True, sides="in_only")
-    d1d, m1d, _, _, _ = _make_nvfp4("moe.experts.1.down_proj", inter, hidden, seed=415, rotated=True, sides="in_only")
+    # E0: Bucket B (FP8 block), E1: Bucket C (rotated FP8)
+    d0g, m0g, r0g = _make_fp8_block("moe.experts.0.gate_proj", hidden, inter, seed=410)
+    d0u, m0u, r0u = _make_fp8_block("moe.experts.0.up_proj", hidden, inter, seed=411)
+    d0d, m0d, r0d = _make_fp8_block("moe.experts.0.down_proj", inter, hidden, seed=412)
+    d1g, m1g, _ = _make_fp8_rotated("moe.experts.1.gate_proj", hidden, inter, seed=413, sides="in_only")
+    d1u, m1u, _ = _make_fp8_rotated("moe.experts.1.up_proj", hidden, inter, seed=414, sides="in_only")
+    d1d, m1d, _ = _make_fp8_rotated("moe.experts.1.down_proj", inter, hidden, seed=415, sides="in_only")
 
     mixed_dir = tmp_path / "with_bucket_c"
     mixed_dir.mkdir()

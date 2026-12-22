@@ -28,15 +28,12 @@ def test_validate_leaf_activation_precision_valid_cases():
     assert validate_leaf_activation_precision("l0.q", 8, "fp8_e4m3") == (
         8, "fp8_e4m3", frozenset({"per_leaf_activation_precision"})
     )
-    assert validate_leaf_activation_precision("l0.q", 4, "nvfp4") == (
-        4, "nvfp4", frozenset({"per_leaf_activation_precision"})
+    assert validate_leaf_activation_precision("l0.q", None, "fp8_e4m3") == (
+        8, "fp8_e4m3", frozenset({"per_leaf_activation_precision"})
     )
-    assert validate_leaf_activation_precision("l0.q", None, "mxfp4") == (
-        4, "mxfp4", frozenset({"per_leaf_activation_precision"})
-    )
-    assert validate_leaf_activation_precision(
-        "l0.q", 4, "nvfp4_static", has_input_global_scale=True
-    ) == (4, "nvfp4_static", frozenset({"per_leaf_activation_precision"}))
+    assert validate_leaf_activation_precision("l0.q", 4) == (4, None, frozenset({"per_leaf_activation_precision"}))
+    # A4 NVFP4 is a runtime activation mode of a UTQ1 or FP8 leaf. It is never a weight format.
+    assert validate_leaf_activation_precision("l0.q", 4, "nvfp4") == (4, "nvfp4", frozenset({"per_leaf_activation_precision"}))
 
 
 def test_validate_leaf_activation_precision_fail_closed():
@@ -45,16 +42,14 @@ def test_validate_leaf_activation_precision_fail_closed():
         with pytest.raises(ValueError, match="invalid activation_bits"):
             validate_leaf_activation_precision("l0.q", bad_bits, None)
     # Reject unknown format.
-    with pytest.raises(ValueError, match="unknown activation_format"):
-        validate_leaf_activation_precision("l0.q", 8, "int8_fake")
+    for bad_format in ("int8_fake", "nvfp4_static", "mxfp4", "mxfp8_e4m3"):
+        with pytest.raises(ValueError, match="unknown activation_format"):
+            validate_leaf_activation_precision("l0.q", None, bad_format)
     # Reject mismatch between bits and format.
     with pytest.raises(ValueError, match="conflicts"):
-        validate_leaf_activation_precision("l0.q", 16, "nvfp4")
+        validate_leaf_activation_precision("l0.q", 16, "fp8_e4m3")
     with pytest.raises(ValueError, match="conflicts"):
         validate_leaf_activation_precision("l0.q", 4, "fp8_e4m3")
-    # Reject nvfp4_static without input_global_scale.
-    with pytest.raises(ValueError, match="input_global_scale"):
-        validate_leaf_activation_precision("l0.q", 4, "nvfp4_static", has_input_global_scale=False)
 
 
 def test_monotonic_runtime_safety_invariant_all_silicon():
@@ -98,14 +93,12 @@ def test_fused_group_monotonic_join():
 def test_leaf_parser_attaches_activation_fields_and_requires_token():
     name = "model.layers.0.mlp.down_proj"
     tensors = {
-        f"{name}.weight_packed": {"dtype": "U8", "shape": [64, 64], "n_bytes": 4096},
-        f"{name}.weight_scale": {"dtype": "F8_E4M3", "shape": [64, 8], "n_bytes": 512},
-        f"{name}.weight_global_scale": {"dtype": "F32", "shape": [1], "n_bytes": 4},
+        f"{name}.weight": {"dtype": "F8_E4M3", "shape": [64, 128], "n_bytes": 8192},
+        f"{name}.weight_scale": {"dtype": "F32", "shape": [64, 1], "n_bytes": 256},
     }
     meta = {
-        "quant_format": "nvfp4",
-        "scale_strategy": "tensor_group",
-        "group_size": 16,
+        "quant_format": "fp8_e4m3",
+        "scale_strategy": "channel",
         "activation_bits": 8,
         "activation_format": "fp8_e4m3",
     }
@@ -129,37 +122,18 @@ def test_leaf_parser_attaches_activation_fields_and_requires_token():
 def test_leaf_parser_rejects_explicit_json_null():
     name = "model.layers.0.mlp.down_proj"
     tensors = {
-        f"{name}.weight_packed": {"dtype": "U8", "shape": [64, 64], "n_bytes": 4096},
-        f"{name}.weight_scale": {"dtype": "F8_E4M3", "shape": [64, 8], "n_bytes": 512},
-        f"{name}.weight_global_scale": {"dtype": "F32", "shape": [1], "n_bytes": 4},
+        f"{name}.weight": {"dtype": "F8_E4M3", "shape": [64, 128], "n_bytes": 8192},
+        f"{name}.weight_scale": {"dtype": "F32", "shape": [64, 1], "n_bytes": 256},
     }
     base = {
-        "quant_format": "nvfp4",
-        "scale_strategy": "tensor_group",
-        "group_size": 16,
+        "quant_format": "fp8_e4m3",
+        "scale_strategy": "channel",
     }
     q = {"compat_profile": COMPAT_PQX}
     with pytest.raises(ValueError, match="explicit null activation_bits"):
         _leaf(name, dict(base, activation_bits=None), q, tensors, None, set(), None)
     with pytest.raises(ValueError, match="explicit null activation_format"):
         _leaf(name, dict(base, activation_format=None), q, tensors, None, set(), None)
-
-
-def test_static_input_global_scale_value_validation():
-    import torch
-    from vllm_pqx.spec_ext import validate_input_global_scale_value
-
-    assert validate_input_global_scale_value(torch.tensor([1.5], dtype=torch.float32), name="l0") == 1.5
-    assert validate_input_global_scale_value(2.0, name="l0") == 2.0
-    for bad in (0.0, -1.0, float("nan"), float("inf"), float("-inf")):
-        with pytest.raises(ValueError, match="invalid input_global_scale"):
-            validate_input_global_scale_value(torch.tensor([bad], dtype=torch.float32), name="l0")
-    with pytest.raises(ValueError, match="must have 1 element"):
-        validate_input_global_scale_value(torch.tensor([1.0, 2.0]), name="l0")
-    with pytest.raises(ValueError, match="invalid input_global_scale"):
-        validate_leaf_activation_precision(
-            "l0", 4, "nvfp4_static", has_input_global_scale=True, input_global_scale_value=0.0
-        )
 
 
 def test_linear_dispatch_enforces_activation_precision_floor(runtime):
@@ -222,10 +196,8 @@ def test_linear_dispatch_enforces_activation_precision_floor(runtime):
     assert k4.calls == ["pqx_gemm_fwd"]
 
 
-def test_native_delegation_enforces_monotonic_floor_and_static_scale():
-    """P0/P1.3 regression: NativeDelegationRegistry rejects precision demotion & invalid static scales."""
-    from types import SimpleNamespace
-    import torch
+def test_native_delegation_enforces_monotonic_floor():
+    """P0/P1.3 regression: NativeDelegationRegistry rejects precision demotion."""
     from vllm_pqx.delegate import DelegateKey, NativeDelegationRegistry, native_executed_activation_bits
 
     class _FakeInner:
@@ -252,44 +224,19 @@ def test_native_delegation_enforces_monotonic_floor_and_static_scale():
         {"native_fp8_fp4", "per_leaf_activation_precision"},
         config_factory=lambda kind, args: _FakeConfig(),
     )
-    key_nvfp4_w4a4 = DelegateKey("nvfp4", "tensor_group", 16, None, "weight_scale", True)
-    key_nvfp4_w4a16 = DelegateKey("nvfp4", "tensor_group", 16, None, "weight_scale", False)
-    key_mxfp4 = DelegateKey("mxfp4", "group", 32, None, "weight_scale", False)
-    key_mxfp8 = DelegateKey("mxfp8_e4m3", "group", 32, None, "weight_scale", False)
-    key_fp8_w8a8 = DelegateKey("fp8_e4m3", "block", None, (128, 128), "weight_scale_inv", False)
-    key_fp8_w8a16 = DelegateKey("fp8_e4m3", "channel", None, None, "weight_scale", False)
+    key_fp8_w8a8 = DelegateKey("fp8_e4m3", "block", None, (128, 128), "weight_scale_inv")
+    key_fp8_w8a16 = DelegateKey("fp8_e4m3", "channel", None, None, "weight_scale")
 
-    assert native_executed_activation_bits(key_nvfp4_w4a4) == 4
-    assert native_executed_activation_bits(key_nvfp4_w4a16) == 16
-    assert native_executed_activation_bits(key_mxfp4) == 4
-    assert native_executed_activation_bits(key_mxfp8) == 8
     assert native_executed_activation_bits(key_fp8_w8a8) == 8
     assert native_executed_activation_bits(key_fp8_w8a16) == 16
 
-    # Refuses demotion of A16 or A8 leaves to W4A4 / W8A8 native kernels!
-    with pytest.raises(RuntimeError, match="monotonic activation safety violation"):
-        reg.get_quant_method(key_nvfp4_w4a4, object(), "l0.down", leaf_activation_bits=16)
-    with pytest.raises(RuntimeError, match="monotonic activation safety violation"):
-        reg.get_quant_method(key_mxfp4, object(), "l0.down", leaf_activation_bits=8)
-    with pytest.raises(RuntimeError, match="monotonic activation safety violation"):
-        reg.get_quant_method(key_mxfp8, object(), "l0.down", leaf_activation_bits=16)
+    # Refuses demotion of A16 or A8 leaves to W8A8 native kernels!
     with pytest.raises(RuntimeError, match="monotonic activation safety violation"):
         reg.get_quant_method(key_fp8_w8a8, object(), "l0.down", leaf_activation_bits=16)
 
-    # Allows monotonic upgrades (A4 leaf on W4A16 or W8A8, A8 leaf on W8A16).
-    assert reg.get_quant_method(key_nvfp4_w4a16, object(), "l0.q", leaf_activation_bits=4) is not None
+    # Allows monotonic upgrades (A4 leaf on W8A8, A8 leaf on W8A16).
+    assert reg.get_quant_method(key_fp8_w8a8, object(), "l0.q", leaf_activation_bits=4) is not None
     assert reg.get_quant_method(key_fp8_w8a16, object(), "l0.q", leaf_activation_bits=8) is not None
-
-    # Static NVFP4 checks finite positive input_global_scale on process_weights_after_loading.
-    method_static = reg.get_quant_method(key_nvfp4_w4a4, object(), "l0.q", leaf_activation_bits=4)
-    with pytest.raises(ValueError, match="invalid input_global_scale"):
-        method_static.process_weights_after_loading(SimpleNamespace(input_global_scale=torch.tensor([0.0])))
-    with pytest.raises(ValueError, match="invalid input_global_scale"):
-        method_static.process_weights_after_loading(SimpleNamespace(input_global_scale=torch.tensor([-2.0])))
-    with pytest.raises(ValueError, match="invalid input_global_scale"):
-        method_static.process_weights_after_loading(SimpleNamespace(input_global_scale=torch.tensor([float("nan")])))
-    method_static.process_weights_after_loading(SimpleNamespace(input_global_scale=torch.tensor([1.5])))
-    assert method_static.inner.processed is True
 
 
 def test_published_json_schema_includes_activation_precision_fields():
@@ -411,7 +358,7 @@ def test_exl3_int8_gemv_decode_guard(runtime, monkeypatch):
 
 
 def test_native_delegation_decode_a16_guard_and_routing():
-    """P0 regression: NativeDelegationRegistry guards M <= decode_m_threshold on W4A4/W8A8 delegates."""
+    """P0 regression: NativeDelegationRegistry guards M <= decode_m_threshold on W8A8 delegates."""
     from types import SimpleNamespace
     import torch
     from vllm_pqx.delegate import (
@@ -451,13 +398,10 @@ def test_native_delegation_decode_a16_guard_and_routing():
             pass
 
     quant_keys = [
-        (DelegateKey("nvfp4", "tensor_group", 16, None, "weight_scale", True), 4),
-        (DelegateKey("mxfp4", "group", 32, None, "weight_scale", False), 4),
-        (DelegateKey("mxfp8_e4m3", "group", 32, None, "weight_scale", False), 8),
-        (DelegateKey("fp8_e4m3", "block", None, (128, 128), "weight_scale_inv", False), 8),
+        (DelegateKey("fp8_e4m3", "block", None, (128, 128), "weight_scale_inv"), 8),
     ]
 
-    # 1) Unguarded W4A4/W8A8 delegate (decode_method=None) MUST fail closed for 0 < M <= 8,
+    # 1) Unguarded W8A8 delegate (decode_method=None) MUST fail closed for 0 < M <= 8,
     #    while permitting prefill M > 8 and opting out of fused pre-quantization!
     for key, leaf_bits in quant_keys:
         box = []
@@ -465,7 +409,7 @@ def test_native_delegation_decode_a16_guard_and_routing():
             {"native_fp8_fp4", "per_leaf_activation_precision"},
             config_factory=lambda kind, args, _b=box: _FakeConfig(_b),
         )
-        layer = SimpleNamespace(input_global_scale=torch.tensor([1.5]))
+        layer = SimpleNamespace()
         method = reg.get_quant_method(key, layer, "l0.proj", leaf_activation_bits=leaf_bits)
         method.create_weights(layer, 128, [128], 128, 128, torch.float16)
         assert layer.requires_unquantized_input is True
@@ -504,9 +448,9 @@ def test_native_delegation_decode_a16_guard_and_routing():
         decode_method_factory=_decode_factory,
         decode_m_threshold=4,
     )
-    key_nv4 = DelegateKey("nvfp4", "tensor_group", 16, None, "weight_scale", True)
-    layer2 = SimpleNamespace(input_global_scale=torch.tensor([2.0]))
-    m2 = reg_routed.get_quant_method(key_nv4, layer2, "l0.q", leaf_activation_bits=4)
+    key_a8 = DelegateKey("fp8_e4m3", "block", None, (128, 128), "weight_scale_inv")
+    layer2 = SimpleNamespace()
+    m2 = reg_routed.get_quant_method(key_a8, layer2, "l0.q", leaf_activation_bits=4)
     m2.create_weights(layer2, 128, [128], 128, 128, torch.float16)
     m2.process_weights_after_loading(layer2)
     assert box2[0].processed is True and decode_box[0].processed is True
@@ -527,7 +471,7 @@ def test_native_delegation_decode_a16_guard_and_routing():
     out_empty = m2.apply(layer2, torch.zeros((0, 128), dtype=torch.float16))
     assert out_empty.shape == (0, 128)
 
-    # 3) Composes cleanly with RotatedNativeLinearMethod + static scale check!
+    # 3) Composes cleanly with RotatedNativeLinearMethod!
     box3 = []
     reg_rot = NativeDelegationRegistry(
         {"native_fp8_fp4", "custom_rotation", "per_leaf_activation_precision"},
@@ -535,7 +479,7 @@ def test_native_delegation_decode_a16_guard_and_routing():
     )
     dec_callable_calls = []
     m_rot = reg_rot.get_quant_method(
-        key_nv4,
+        key_a8,
         SimpleNamespace(),
         "l0.rot",
         rotation=DEFAULT_TRELLIS_ROTATION,
@@ -545,7 +489,6 @@ def test_native_delegation_decode_a16_guard_and_routing():
     assert isinstance(m_rot, RotatedNativeLinearMethod)
     # Build minimal torch.nn.Module layer for rotation parameter registration.
     mod = torch.nn.Module()
-    mod.input_global_scale = torch.tensor([1.5])
     m_rot.create_weights(mod, 128, [128], 128, 128, torch.float16)
     mod.suh.weight_loader(mod.suh, torch.ones(128, dtype=torch.float16))
     mod.svh.weight_loader(mod.svh, torch.ones(128, dtype=torch.float16))
@@ -555,16 +498,15 @@ def test_native_delegation_decode_a16_guard_and_routing():
     m_rot.apply(mod, torch.ones((16, 128), dtype=torch.float16))
     assert dec_callable_calls == [(2, 128)] and box3[0].calls == [("quant_prefill", (16, 128))]
 
-    # 4) Already-A16 native keys (nvfp4 W4A16, fp8 channel W8A16) are NOT wrapped in decode guard,
+    # 4) Already-A16 native keys (fp8 channel W8A16) are NOT wrapped in decode guard,
     #    and legacy pre-WS-18 checkpoints without per_leaf_activation_precision stay backward-compatible!
     box4 = []
     reg_a16 = NativeDelegationRegistry(
         {"native_fp8_fp4", "per_leaf_activation_precision"},
         config_factory=lambda kind, args: _FakeConfig(box4),
     )
-    key_nv16 = DelegateKey("nvfp4", "tensor_group", 16, None, "weight_scale", False)
-    m_nv16 = reg_a16.get_quant_method(key_nv16, SimpleNamespace(), "l0.w4a16", leaf_activation_bits=4)
-    assert not isinstance(m_nv16, _DecodeA16GuardedNativeMethod)
+    m_a16 = reg_a16.get_quant_method(DelegateKey("fp8_e4m3", "channel"), SimpleNamespace(), "l0.w8a16", leaf_activation_bits=4)
+    assert not isinstance(m_a16, _DecodeA16GuardedNativeMethod)
 
     box5 = []
     reg_legacy = NativeDelegationRegistry(
@@ -572,6 +514,6 @@ def test_native_delegation_decode_a16_guard_and_routing():
         config_factory=lambda kind, args: _FakeConfig(box5),
     )
     m_legacy = reg_legacy.get_quant_method(
-        DelegateKey("mxfp4", "group", 32, None, "weight_scale", False), SimpleNamespace(), "l0.legacy"
+        key_a8, SimpleNamespace(), "l0.legacy"
     )
     assert not isinstance(m_legacy, _DecodeA16GuardedNativeMethod)

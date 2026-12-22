@@ -697,7 +697,7 @@ def _leaf(name, meta, q, tensors, sidecars, required, auxiliary, *, defaults=Non
     elif fmt in NATIVE_FORMATS:
         layout = (meta.get("scale_strategy"), meta.get("group_size"), meta.get("block_structure"))
         plan = leaf.plan = validate_native_leaf(name, fmt, parts, *layout, rot)
-        leaf.delegate_key = DelegateKey(fmt, *layout, plan.weight_scale_name, plan.has_input_global_scale)
+        leaf.delegate_key = DelegateKey(fmt, *layout, plan.weight_scale_name)
         required.update(plan.required_tokens)
     elif fmt == QUANT_FORMAT_UTQ1:
         required.update(_utq1(leaf, meta, parts))
@@ -714,7 +714,6 @@ def _leaf(name, meta, q, tensors, sidecars, required, auxiliary, *, defaults=Non
             name,
             meta.get("activation_bits"),
             meta.get("activation_format"),
-            has_input_global_scale="input_global_scale" in parts,
         )
         leaf.activation_bits = act_bits
         leaf.activation_format = act_fmt
@@ -750,20 +749,6 @@ def _cohorts(leaves, required):
     if mixed:
         required.add("per_expert_mixed_k")
     return mixed
-
-
-def _check_mx_scales(leaves, physical, locations):
-    by_file = {}
-    for leaf in leaves.values():
-        if leaf.quant_format in ("mxfp8_e4m3", "mxfp8_e5m2", "mxfp4"):
-            key = leaf.raw_name + ".weight_scale"
-            path, offset = locations[key]
-            by_file.setdefault(path, []).append((offset, key))
-    for path, scales in by_file.items():
-        with path.open("rb", buffering=0) as file:
-            for offset, key in sorted(scales):
-                for block in _blocks(file, offset, physical[key]["n_bytes"]):
-                    require(b"\xff" not in block, f"{key} invalid E8M0 byte 0xFF")
 
 
 def _tied(cfg, hf_config, leaves):
@@ -833,7 +818,6 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
         require(not any(key.startswith(s.raw_name + ".ext.")
                         for s in leaves.values() for key in s.stored_tensors), "strict forbids .ext.*")
     tied = _tied(cfg, hf_config, leaves)
-    _check_mx_scales(leaves, physical, locations)
     return CheckpointSpec(profile, q.get("format_version"), current, tokens, q.get("bits"), leaves,
                           pads, frozenset(physical), bool(tables), q, tied,
                           sidecar_specs=tuple(table for _, table, _ in tables.values()),

@@ -698,13 +698,13 @@ def test_runtime_contract_numeric_tables_and_stack_eligibility():
     }
     assert stacked_codec_set_admitted(("rtq1", "rtq1")) is True
     assert stacked_codec_set_admitted(("fp8_e4m3",)) is True
-    assert stacked_codec_set_admitted(("nvfp4",)) is True
+    assert not any(stacked_codec_set_admitted(("utq1", c)) for c in ("nvfp4", "mxfp4", "mxfp8_e4m3", "mxfp8_e5m2"))
     # WS-17: stacked & mixed native projections are admitted alongside UTQ1 and BF16.
     assert stacked_codec_set_admitted(("fp8_e4m3", "fp8_e4m3")) is True
-    assert stacked_codec_set_admitted(("utq1", "nvfp4")) is True
-    assert stacked_codec_set_admitted(("utq1", "nvfp4", "bf16")) is True
-    assert stacked_codec_set_admitted(("mxfp4", "mxfp8_e4m3", "bf16")) is True
-    assert stacked_launch_structure(("utq1", "nvfp4", "bf16")) == {
+    assert stacked_codec_set_admitted(("utq1", "fp8_e4m3")) is True
+    assert stacked_codec_set_admitted(("utq1", "fp8_e4m3", "bf16")) is True
+    assert stacked_codec_set_admitted(("fp8_e4m3", "fp8_e4m3_block", "bf16")) is True
+    assert stacked_launch_structure(("utq1", "fp8_e4m3", "bf16")) == {
         "admitted": True, "reason": None, "utq_plans": 1, "legacy_leaves": 0, "plain_slots": 1, "native_leaves": 1,
     }
     # Still refused: legacy+plain without UTQ1/native, and >4 UTQ1 leaves.

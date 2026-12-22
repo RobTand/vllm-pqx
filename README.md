@@ -45,9 +45,8 @@ See [third-party notices](THIRD_PARTY_NOTICES.md).
   stacked BF16 decode epilogue keeps its scratch the same way and allocates
   none in capture, so warm up on the capture stream first.
   See the [source status](docs/PQX_SPEC_v1.0.md#runtime-support).
-- The plugin delegates native FP8 and FP4 linears to vLLM. Rotated layers
-  apply the transforms on the specified sides. Packed native projections
-  and MXFP8 E5M2 have no delegate. Token embeddings support `mul1_ring`.
+- The plugin serves native FP8 E4M3 linears. Rotated layers
+  apply the transforms on the specified sides. Token embeddings support `mul1_ring`.
   The reader validates n-gram sidecars. Serving requires an explicit binding.
   A `pqx-1.0` configuration can list several tables in `ngram_sidecars`.
 - Expert gate and up rates must match. Mixed rates across experts require

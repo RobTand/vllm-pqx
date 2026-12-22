@@ -1,4 +1,4 @@
-"""Hardware capability discovery, optional pqx_ext.native_fp hooks, and native 4/8-bit dispatch."""
+"""Hardware capability discovery, optional pqx_ext.native_fp hooks, and native 8-bit dispatch."""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ from torch import nn
 from .delegate import DelegateKey, declared_activation_bits, fwht_128
 from .runtime_contract import (
     DECODE_M_THRESHOLD,
-    HW_FP4_M_THRESHOLD,
     HW_FP8_M_THRESHOLD,
     NATIVE_FP_ABI_VERSION,
     SILICON_PROFILES,
@@ -34,19 +33,16 @@ class HardwareProfile:
     arch: str
     backend: str
     is_uma: bool
-    has_hw_fp4: bool
     has_hw_fp8: bool
     has_native_fp: bool
-    has_hw_mxfp4: bool = False
     decode_m_threshold: int = DECODE_M_THRESHOLD
     hw_fp8_m_threshold: int = HW_FP8_M_THRESHOLD
-    hw_fp4_m_threshold: int = HW_FP4_M_THRESHOLD
 
 
 @dataclass(frozen=True)
 class NativeDispatchPlan:
     decode_backend: str  # "gemv" | "stock_vllm"
-    prefill_backend: str  # "hw_fp4" | "hw_fp8" | "dequant_blas" | "stock_vllm"
+    prefill_backend: str  # "hw_fp8" | "dequant_blas" | "stock_vllm"
     fallback_prefill_backend: str  # "dequant_blas" | "stock_vllm"
     decode_m_threshold: int
     hw_m_threshold: int
@@ -120,13 +116,10 @@ def profile_for_arch(arch: str, *, has_native_fp: bool = False) -> HardwareProfi
         arch=entry["arch"],
         backend=entry["backend"],
         is_uma=bool(entry["is_uma"]),
-        has_hw_fp4=bool(entry["has_hw_fp4"]),
-        has_hw_mxfp4=bool(entry["has_hw_mxfp4"]),
         has_hw_fp8=bool(entry["has_hw_fp8"]),
         has_native_fp=bool(has_native_fp),
         decode_m_threshold=int(entry["decode_m_threshold"]),
         hw_fp8_m_threshold=int(entry["hw_fp8_m_threshold"]),
-        hw_fp4_m_threshold=int(entry["hw_fp4_m_threshold"]),
     )
 
 
@@ -164,12 +157,9 @@ def detect_hardware_profile(
     arch = "cpu"
     backend = "cpu"
     is_uma = False
-    has_hw_fp4 = False
-    has_hw_mxfp4 = False
     has_hw_fp8 = False
     decode_m = DECODE_M_THRESHOLD
     fp8_m = HW_FP8_M_THRESHOLD
-    fp4_m = HW_FP4_M_THRESHOLD
 
     if dev.type == "cuda" and torch.cuda.is_available():
         idx = dev.index if dev.index is not None else torch.cuda.current_device()
@@ -181,8 +171,6 @@ def detect_hardware_profile(
             backend = "rocm"
             raw_arch = str(getattr(props, "gcnArchName", "") or "")
             arch = raw_arch.split(":", 1)[0] or f"gfx_{props.major}{props.minor}"
-            has_hw_fp4 = False
-            has_hw_mxfp4 = False
             # RDNA 4 (gfx12xx) and CDNA3+ (gfx94x/gfx95x) provide hardware FP8 tensor/WMMA ops.
             has_hw_fp8 = arch.startswith(("gfx12", "gfx94", "gfx95"))
             if arch in SILICON_PROFILES and SILICON_PROFILES[arch]["is_uma"]:
@@ -191,13 +179,6 @@ def detect_hardware_profile(
             backend = "cuda"
             major, minor = int(props.major), int(props.minor)
             arch = _normalize_cuda_arch(major, minor)
-            has_hw_fp4 = major >= 10
-            # GB10 (sm_121a) cuBLASLt supports NVFP4 (VEC16_UE4M3) but not MXFP4 (VEC32_UE8M0).
-            has_hw_mxfp4 = (
-                bool(SILICON_PROFILES[arch]["has_hw_mxfp4"])
-                if arch in SILICON_PROFILES
-                else (major >= 10 and (major, minor) != (12, 1))
-            )
             has_hw_fp8 = major >= 9 or (major == 8 and minor >= 9)
             # Authoritative UMA topology (e.g., GB10 sm_121a): never misclassify as discrete
             # when PyTorch DeviceProperties omits is_integrated.
@@ -207,8 +188,6 @@ def detect_hardware_profile(
         arch = "apple_metal"
         backend = "metal"
         is_uma = True
-        has_hw_fp4 = False
-        has_hw_mxfp4 = False
         has_hw_fp8 = False
 
     if mod is not None and callable(getattr(mod, "native_fp_capabilities", None)):
@@ -216,12 +195,6 @@ def detect_hardware_profile(
             dev_idx = dev.index if (dev.type == "cuda" and dev.index is not None) else -1
             caps = mod.native_fp_capabilities(dev_idx)
             if isinstance(caps, dict):
-                if "has_hw_fp4" in caps:
-                    has_hw_fp4 = bool(caps["has_hw_fp4"])
-                if "has_hw_mxfp4" in caps:
-                    has_hw_mxfp4 = bool(caps["has_hw_mxfp4"])
-                elif "has_hw_fp4" in caps and not has_hw_fp4:
-                    has_hw_mxfp4 = False
                 if "has_hw_fp8" in caps:
                     has_hw_fp8 = bool(caps["has_hw_fp8"])
                 if "is_uma" in caps:
@@ -231,8 +204,6 @@ def detect_hardware_profile(
                     decode_m = int(caps["decode_m_threshold"])
                 if "hw_fp8_m_threshold" in caps:
                     fp8_m = int(caps["hw_fp8_m_threshold"])
-                if "hw_fp4_m_threshold" in caps:
-                    fp4_m = int(caps["hw_fp4_m_threshold"])
         except Exception:
             pass
 
@@ -240,31 +211,11 @@ def detect_hardware_profile(
         arch=arch,
         backend=backend,
         is_uma=is_uma,
-        has_hw_fp4=has_hw_fp4,
-        has_hw_mxfp4=has_hw_mxfp4,
         has_hw_fp8=has_hw_fp8,
         has_native_fp=has_native_fp,
         decode_m_threshold=decode_m,
         hw_fp8_m_threshold=fp8_m,
-        hw_fp4_m_threshold=fp4_m,
     )
-
-
-def hw_supports_format(profile: HardwareProfile, key: DelegateKey) -> bool:
-    """True when the silicon has native hardware tensor-core support for key's wire format."""
-    fmt = key.quant_format
-    if fmt == "mxfp8_e5m2":
-        raise NotImplementedError("vLLM CompressedTensorsW8A8Mxfp8 requires float8_e4m3fn for MXFP8")
-    if fmt == "nvfp4":
-        return profile.has_hw_fp4
-    if fmt == "mxfp4":
-        return profile.has_hw_mxfp4
-    if fmt == "mxfp8_e4m3":
-        # Hardware UE8M0 microscaling FP8 requires Blackwell-class UE8M0 MX tensor cores.
-        return profile.has_hw_mxfp4
-    if fmt == "fp8_e4m3":
-        return profile.has_hw_fp8
-    raise ValueError(f"unsupported native quant_format {fmt!r}")
 
 
 def plan_native_dispatch(
@@ -286,18 +237,13 @@ def plan_native_dispatch(
         key.group_size,
         key.block_structure,
         key.weight_scale_name,
-        key.has_input_global_scale,
     )
-    hw_ok = hw_supports_format(profile, key)
+    hw_ok = profile.has_hw_fp8
     if profile.has_native_fp:
-        fmt = key.quant_format
         # WS-16 native_fp hw_fp8_gemm_into supports fp8_e4m3_channel only;
-        # block-128 FP8 and MXFP8 route prefill to dequant_blas (W8A16).
+        # block-128 FP8 routes prefill to dequant_blas (W8A16).
         floor = activation_bits or 0
-        if fmt in ("nvfp4", "mxfp4") and hw_ok and floor <= 4:
-            prefill = "hw_fp4"
-            hw_m = profile.hw_fp4_m_threshold
-        elif fmt == "fp8_e4m3" and key.scale_strategy == "channel" and hw_ok and floor <= 8:
+        if key.scale_strategy == "channel" and hw_ok and floor <= 8:
             prefill = "hw_fp8"
             hw_m = profile.hw_fp8_m_threshold
         else:
@@ -322,8 +268,7 @@ def plan_native_dispatch(
         )
     raise NotImplementedError(
         f"native format {key.quant_format} ({key.scale_strategy}) cannot be served on {profile.arch}: "
-        f"silicon lacks hardware support (has_hw_fp4={profile.has_hw_fp4}, "
-        f"has_hw_mxfp4={profile.has_hw_mxfp4}, has_hw_fp8={profile.has_hw_fp8}) "
+        f"silicon lacks hardware support (has_hw_fp8={profile.has_hw_fp8}) "
         f"and pqx_ext.native_fp (ABI v{NATIVE_FP_ABI_VERSION}) is unavailable"
     )
 
@@ -332,13 +277,8 @@ def native_leaf_kinds(spec) -> dict[str, str]:
     """Return checkpoint-mapped parameter kinds -> normalized kind names for a native LeafSpec."""
     require(spec.quant_format in NATIVE_FORMATS and spec.plan is not None,
             f"{spec.name} expected validated native leaf")
-    weight_kind = "weight_packed" if spec.quant_format in ("nvfp4", "mxfp4") else "weight"
     scale_kind = spec.plan.weight_scale_name
-    kinds = {weight_kind: weight_kind, scale_kind: scale_kind}
-    if spec.quant_format == "nvfp4":
-        kinds["weight_global_scale"] = "weight_global_scale"
-    if spec.plan.has_input_global_scale:
-        kinds["input_global_scale"] = "input_global_scale"
+    kinds = {"weight": "weight", scale_kind: scale_kind}
     if spec.plan.is_rotated:
         sides = spec.rotation["sides"]
         if sides in ("in_only", "in_out"):
@@ -349,9 +289,7 @@ def native_leaf_kinds(spec) -> dict[str, str]:
 
 
 def native_placeholder_dtype(kind: str, params_dtype: torch.dtype) -> torch.dtype:
-    if kind == "weight_packed":
-        return torch.uint8
-    if kind in ("weight_scale", "weight_scale_inv", "weight_global_scale", "input_global_scale"):
+    if kind in ("weight_scale", "weight_scale_inv"):
         return torch.float32
     if kind in ("suh", "svh"):
         return params_dtype
@@ -360,18 +298,9 @@ def native_placeholder_dtype(kind: str, params_dtype: torch.dtype) -> torch.dtyp
 
 def check_native_partition(spec, dim: int, segments, full_widths, total: int, prefix: str) -> None:
     """Validate TP alignment constraints for a native leaf across all partition segments."""
-    fmt = spec.quant_format
     plan = spec.plan
     if dim == 0:
-        if fmt == "nvfp4":
-            for first, width in segments:
-                require(first % 16 == 0 and width % 16 == 0,
-                        f"{prefix} {spec.name} row TP split needs 16-col alignment for nvfp4")
-        elif fmt in ("mxfp4", "mxfp8_e4m3"):
-            for first, width in segments:
-                require(first % 32 == 0 and width % 32 == 0,
-                        f"{prefix} {spec.name} row TP split needs 32-col alignment for {fmt}")
-        elif plan.weight_scale_name == "weight_scale_inv":
+        if plan.weight_scale_name == "weight_scale_inv":
             for (first, width), full_width in zip(segments, full_widths):
                 if full_width > width:
                     require(first % PAD_TO == 0 and (width % PAD_TO == 0 or first + width == total),
@@ -411,27 +340,13 @@ def load_native_shard(
     discard: bool = False,
 ) -> torch.Tensor | None:
     """Validate and TP-slice one native leaf tensor onto param.device."""
-    fmt = spec.quant_format
     plan = spec.plan
     d_full, n_full = plan.in_features, plan.out_features
     require(not loaded_weight.is_neg() and not loaded_weight.is_conj(),
             f"{spec.name}.{kind} invalid negated/conjugated view")
 
-    if kind == "weight_packed":
-        require(fmt in ("nvfp4", "mxfp4") and loaded_weight.dtype == torch.uint8
-                and tuple(loaded_weight.shape) == (n_full, d_full // 2),
-                f"{spec.name}.{kind} invalid packed weight storage")
-        if discard:
-            return None
-        if dim == 1:
-            t = _slice_along(loaded_weight, 0, ranges)
-        else:
-            t = _slice_along(loaded_weight, 1, tuple((s // 2, e // 2) for s, e in ranges))
-        return t.to(device=param.device, copy=True, memory_format=torch.contiguous_format)
-
     if kind == "weight":
-        expected_dtype = torch.float8_e5m2 if fmt == "mxfp8_e5m2" else torch.float8_e4m3fn
-        require(fmt in ("fp8_e4m3", "mxfp8_e4m3", "mxfp8_e5m2") and loaded_weight.dtype == expected_dtype
+        require(loaded_weight.dtype == torch.float8_e4m3fn
                 and tuple(loaded_weight.shape) == (n_full, d_full),
                 f"{spec.name}.{kind} invalid FP8 weight storage")
         require(bool(torch.isfinite(loaded_weight.float()).all().item()),
@@ -442,47 +357,19 @@ def load_native_shard(
         return t.to(device=param.device, copy=True, memory_format=torch.contiguous_format)
 
     if kind == "weight_scale":
-        if fmt == "fp8_e4m3":
-            require(loaded_weight.dtype == torch.float32
-                    and tuple(loaded_weight.shape) in ((n_full,), (n_full, 1)),
-                    f"{spec.name}.{kind} invalid FP8 channel scale storage")
-            require(bool(torch.isfinite(loaded_weight).all().item()),
-                    f"{spec.name}.{kind} non-finite FP8 channel scale")
-            if discard:
-                return None
-            t = _slice_along(loaded_weight, 0, ranges) if dim == 1 else loaded_weight
-            return t.to(device=param.device, copy=True, memory_format=torch.contiguous_format)
-        if fmt == "nvfp4":
-            require(loaded_weight.dtype == torch.float8_e4m3fn
-                    and tuple(loaded_weight.shape) == (n_full, d_full // 16),
-                    f"{spec.name}.{kind} invalid NVFP4 scale storage")
-            require(bool(torch.isfinite(loaded_weight.float()).all().item()),
-                    f"{spec.name}.{kind} non-finite NVFP4 group scale")
-            if discard:
-                return None
-            if dim == 1:
-                t = _slice_along(loaded_weight, 0, ranges)
-            else:
-                t = _slice_along(loaded_weight, 1, tuple((s // 16, e // 16) for s, e in ranges))
-            return t.to(device=param.device, copy=True, memory_format=torch.contiguous_format)
-        if fmt in ("mxfp4", "mxfp8_e4m3", "mxfp8_e5m2"):
-            require(loaded_weight.dtype == torch.uint8
-                    and tuple(loaded_weight.shape) == (n_full, d_full // 32),
-                    f"{spec.name}.{kind} invalid MX scale storage")
-            require(bool((loaded_weight != 0xFF).all().item()),
-                    f"{spec.name}.{kind} invalid E8M0 scale byte 0xFF")
-            if discard:
-                return None
-            if dim == 1:
-                t = _slice_along(loaded_weight, 0, ranges)
-            else:
-                t = _slice_along(loaded_weight, 1, tuple((s // 32, e // 32) for s, e in ranges))
-            return t.to(device=param.device, copy=True, memory_format=torch.contiguous_format)
-        raise ValueError(f"{spec.name} unexpected weight_scale for {fmt}")
+        require(loaded_weight.dtype == torch.float32
+                and tuple(loaded_weight.shape) in ((n_full,), (n_full, 1)),
+                f"{spec.name}.{kind} invalid FP8 channel scale storage")
+        require(bool(torch.isfinite(loaded_weight).all().item()),
+                f"{spec.name}.{kind} non-finite FP8 channel scale")
+        if discard:
+            return None
+        t = _slice_along(loaded_weight, 0, ranges) if dim == 1 else loaded_weight
+        return t.to(device=param.device, copy=True, memory_format=torch.contiguous_format)
 
     if kind == "weight_scale_inv":
         expected_shape = (math.ceil(n_full / PAD_TO), math.ceil(d_full / PAD_TO))
-        require(fmt == "fp8_e4m3" and loaded_weight.dtype == torch.float32
+        require(loaded_weight.dtype == torch.float32
                 and tuple(loaded_weight.shape) == expected_shape,
                 f"{spec.name}.{kind} invalid FP8 block scale storage")
         require(bool(torch.isfinite(loaded_weight).all().item()),
@@ -492,16 +379,6 @@ def load_native_shard(
         blk_ranges = tuple((s // PAD_TO, math.ceil(e / PAD_TO)) for s, e in ranges)
         t = _slice_along(loaded_weight, 0 if dim == 1 else 1, blk_ranges)
         return t.to(device=param.device, copy=True, memory_format=torch.contiguous_format)
-
-    if kind in ("weight_global_scale", "input_global_scale"):
-        require(fmt == "nvfp4" and loaded_weight.dtype == torch.float32
-                and tuple(loaded_weight.shape) == (1,),
-                f"{spec.name}.{kind} invalid NVFP4 global scale storage")
-        val = float(loaded_weight.item())
-        require(math.isfinite(val) and val > 0.0, f"{spec.name}.{kind} must be finite and > 0")
-        if discard:
-            return None
-        return loaded_weight.to(device=param.device, copy=True, memory_format=torch.contiguous_format)
 
     if kind in ("suh", "svh"):
         expected_dtype = torch.bfloat16 if spec.rotation["scale_dtype"] == "bf16" else torch.half
@@ -689,7 +566,7 @@ def _format_for_native_fp(key: DelegateKey) -> tuple[str, str | None]:
 
 
 class NativeSliceRunner:
-    """Executes one local (K, N) native 4-bit/8-bit projection with hardware-maximal dispatch."""
+    """Executes one local (K, N) native 8-bit projection with hardware-maximal dispatch."""
 
     def __init__(
         self,
@@ -701,8 +578,6 @@ class NativeSliceRunner:
         native_fp_mod=None,
         weight: torch.Tensor | None = None,
         weight_scale: torch.Tensor | None = None,
-        weight_global_scale: torch.Tensor | None = None,
-        input_global_scale: torch.Tensor | None = None,
         stock_layer: nn.Module | None = None,
         stock_method: Any = None,
         suh: torch.Tensor | None = None,
@@ -715,8 +590,6 @@ class NativeSliceRunner:
         self.native_fp_mod = native_fp_mod
         self.weight = weight
         self.weight_scale = weight_scale
-        self.weight_global_scale = weight_global_scale
-        self.input_global_scale = input_global_scale
         self.stock_layer = stock_layer
         self.stock_method = stock_method
         self.suh = suh
@@ -731,10 +604,6 @@ class NativeSliceRunner:
         if m <= self.plan.decode_m_threshold:
             return self.plan.decode_backend
         prefill = self.plan.prefill_backend
-        if prefill == "hw_fp4":
-            if m >= self.plan.hw_m_threshold and self.local_k % 32 == 0 and self.local_n % 16 == 0:
-                return "hw_fp4"
-            return self.plan.fallback_prefill_backend
         if prefill == "hw_fp8":
             if m >= self.plan.hw_m_threshold and self.local_k % 16 == 0 and self.local_n % 16 == 0:
                 return "hw_fp8"
@@ -753,18 +622,15 @@ class NativeSliceRunner:
         else:
             # For HW tensor-core routes, pass backend="auto" so WS-16 applies its exact
             # hardware/capture eligibility checks with accelerated dequant_blas fallback
-            # instead of raising on forced backend refusal (e.g., NVFP4 during CUDA graph capture).
-            call_backend = "auto" if backend in ("hw_fp4", "hw_fp8") else backend
+            # instead of raising on forced backend refusal (e.g., BLAS handles not prepared before graph capture).
+            call_backend = "auto" if backend == "hw_fp8" else backend
             y = self.native_fp_mod.native_fp_linear(
                 x,
                 self.weight,
                 self.weight_scale,
                 self._fmt,
-                weight_global_scale=self.weight_global_scale,
-                input_global_scale=self.input_global_scale,
                 scale_strategy=self._scale_strategy,
                 backend=call_backend,
-                validate_scales=False,
             )
         if self.svh is not None:
             y = (fwht_128(y.float()) * self.svh.float()).to(orig_dtype)
@@ -794,13 +660,10 @@ def build_native_slice_runner(
         arch=profile.arch,
         backend=profile.backend,
         is_uma=profile.is_uma,
-        has_hw_fp4=profile.has_hw_fp4,
-        has_hw_mxfp4=profile.has_hw_mxfp4,
         has_hw_fp8=profile.has_hw_fp8,
         has_native_fp=mod is not None,
         decode_m_threshold=profile.decode_m_threshold,
         hw_fp8_m_threshold=profile.hw_fp8_m_threshold,
-        hw_fp4_m_threshold=profile.hw_fp4_m_threshold,
     )
     activation_bits = declared_activation_bits(spec, native_registry.tokens if native_registry is not None else ())
     plan = plan_native_dispatch(key, eff_profile, stock_supported=native_registry is not None,
@@ -811,20 +674,13 @@ def build_native_slice_runner(
             return tensors.get(kind)
         return getattr(layer, f"{buffer_prefix}_{kind}_{slot_index}", None)
 
-    weight_kind = "weight_packed" if spec.quant_format in ("nvfp4", "mxfp4") else "weight"
     scale_kind = spec.plan.weight_scale_name
-    weight = fetch(weight_kind)
+    weight = fetch("weight")
     scale = fetch(scale_kind)
-    gscale = fetch("weight_global_scale")
-    iscale = fetch("input_global_scale")
     suh = fetch("suh")
     svh = fetch("svh")
     require(weight is not None and scale is not None, f"{prefix} missing native weight or scale")
     require(weight.device == device and scale.device == device, f"{prefix} native tensors must reside on {device}")
-    if spec.quant_format == "nvfp4":
-        require(gscale is not None and gscale.device == device, f"{prefix} missing nvfp4 weight_global_scale")
-    if spec.plan.has_input_global_scale:
-        require(iscale is not None and iscale.device == device, f"{prefix} missing nvfp4 input_global_scale")
     if suh is not None:
         require(suh.device == device, f"{prefix} suh must reside on {device}")
     if svh is not None:
@@ -871,11 +727,7 @@ def build_native_slice_runner(
                         sub_layer, local_k, [local_n], local_k, local_n, params_dtype, **cw_kwargs
                     )
         sub_layer.to(device)
-        payload = {weight_kind: weight, scale_kind: scale}
-        if gscale is not None:
-            payload["weight_global_scale"] = gscale
-        if iscale is not None:
-            payload["input_global_scale"] = iscale
+        payload = {"weight": weight, scale_kind: scale}
         _load_into_sublayer(sub_layer, payload, device, prefix or spec.name)
         stock_method.process_weights_after_loading(sub_layer)
         # Release ONLY transferred staging buffers (never suh/svh!) AFTER transfer & post-load succeed.
@@ -907,8 +759,6 @@ def build_native_slice_runner(
         native_fp_mod=mod,
         weight=weight,
         weight_scale=scale,
-        weight_global_scale=gscale,
-        input_global_scale=iscale,
         suh=suh,
         svh=svh,
     )

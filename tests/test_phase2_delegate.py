@@ -185,19 +185,9 @@ def test_reconstruct(sides, wide):
 @pytest.mark.parametrize("fmt,strategy,group,block,weight,scale", [
     ("fp8_e4m3", "channel", None, None, "F8_E4M3", ("F32", [128, 1])),
     ("fp8_e4m3", "block", None, [128, 128], "F8_E4M3", ("F32", [1, 1])),
-    ("mxfp8_e4m3", "group", 32, None, "F8_E4M3", ("U8", [128, 4])),
-    ("mxfp8_e5m2", "group", 32, None, "F8_E5M2", ("U8", [128, 4])),
-    ("mxfp4", "group", 32, None, "U8", ("U8", [128, 4])),
-    ("nvfp4", "tensor_group", 16, None, "U8", ("F8_E4M3", [128, 8])),
 ])
 def test_native_leaf(fmt, strategy, group, block, weight, scale):
-    parts = dict(weight_scale=scale)
-    if weight == "U8":
-        parts["weight_packed"] = (weight, [128, 64])
-    else:
-        parts["weight"] = (weight, [128, 128])
-    if fmt == "nvfp4":
-        parts["weight_global_scale"] = ("F32", [1])
+    parts = dict(weight_scale=scale, weight=(weight, [128, 128]))
 
     def validate(rotation=spec.DEFAULT_NATIVE_ROTATION, **updates):
         return spec.validate_native_leaf("a", fmt, parts | updates, strategy, group, block, rotation)
@@ -207,10 +197,6 @@ def test_native_leaf(fmt, strategy, group, block, weight, scale):
             validate()
         parts["weight_scale_inv"] = parts.pop("weight_scale")
     assert validate().required_tokens == {"native_fp8_fp4"}
-    if fmt == "nvfp4":
-        assert validate(input_global_scale=("F32", [1])).has_input_global_scale
-        with pytest.raises(ValueError, match="weight_global_scale"):
-            validate(weight_global_scale=("F32", []))
     with pytest.raises(ValueError, match="weight_scale"):
         validate(weight_scale=("F8_E8M0", scale[1]))
     with pytest.raises(ValueError, match="weight_scale"):
@@ -226,12 +212,26 @@ def test_native_leaf(fmt, strategy, group, block, weight, scale):
     rot = dict(spec.DEFAULT_TRELLIS_ROTATION, scale_dtype="bf16")
     with pytest.raises(ValueError, match="ext.weight"):
         validate(rot, suh=("BF16", [128]), svh=("BF16", [128]))
-    key = "weight_packed" if weight == "U8" else "weight"
-    parts["ext." + key] = parts.pop(key)
+    parts["ext.weight"] = parts.pop("weight")
     with pytest.raises(ValueError, match="suh"):
         validate(rot)
     plan = validate(rot, suh=("BF16", [128]), svh=("BF16", [128]))
     assert plan.required_tokens == {"native_fp8_fp4", "custom_rotation", "bf16_scales"}
+
+
+@pytest.mark.parametrize("fmt,strategy,group", [("nvfp4", "tensor_group", 16), ("mxfp4", "group", 32), ("mxfp8_e4m3", "group", 32), ("mxfp8_e5m2", "group", 32)])
+def test_removed_native_formats_are_refused_at_load(tmp_path, fmt, strategy, group):
+    from _checkpoint import write
+    from vllm_pqx.spec import load_and_validate_checkpoint
+
+    with pytest.raises(ValueError, match="unknown quant_format"):
+        spec.validate_native_leaf("a", fmt, dict(weight=("F8_E4M3", [128, 128]), weight_scale=("U8", [128, 4])), strategy, group, None,
+                                  spec.DEFAULT_NATIVE_ROTATION)
+    data = {"proj.weight": ("F8_E4M3", [32, 32], bytes(1024)), "proj.weight_scale": ("U8", [32, 1], bytes(32))}
+    write(tmp_path, data, extended=True, changes=dict(must_understand=["native_fp8_fp4"]),
+          edit=lambda s: s["proj"].update(quant_format=fmt, scale_strategy=strategy, group_size=group))
+    with pytest.raises(ValueError, match="proj quant_format"):
+        load_and_validate_checkpoint(tmp_path)
 
 
 def test_ragged_fp8_block():
@@ -334,10 +334,6 @@ Key = delegate.DelegateKey
 CHANNEL = Key("fp8_e4m3", "channel")
 BLOCK = Key("fp8_e4m3", "block", block_structure=[128, 128])
 INV = Key("fp8_e4m3", "block", None, (128, 128), ".weight_scale_inv")
-MX8 = Key("mxfp8_e4m3", "group", 32)
-MX4 = Key("mxfp4", "group", 32)
-NV4 = Key("nvfp4", "tensor_group", 16, has_input_global_scale=True)
-NV16 = Key("nvfp4", "tensor_group", 16)
 NATIVE = {"native_fp8_fp4", "custom_rotation", "bf16_scales"}
 
 
@@ -376,40 +372,16 @@ def test_lazy_config_and_mapper():
         registry.get_config(BLOCK)
     assert fp8.maps == channel.maps == ["first", "second"]
     assert calls == ["Fp8Config", "CompressedTensorsConfig"]
-    assert registry.get_config(Key("mxfp4", "group", 32)).maps == ["first", "second"]
     assert channel.args["format"] == "float-quantized"
     group = channel.args["config_groups"]["native"]
     assert group["weights"]["strategy"] == "channel" and group["input_activations"] is None
 
 
-@pytest.mark.parametrize("key,label,bits,scale", [
-    (MX8, "mxfp8-pack-quantized", 8, "uint8"), (MX4, "mxfp4-pack-quantized", 4, "uint8"),
-    (NV4, "nvfp4-pack-quantized", 4, "float8_e4m3fn"),
-    (NV16, "nvfp4-pack-quantized", 4, "float8_e4m3fn"),
-])
-def test_compressed_scheme(key, label, bits, scale):
-    registry = delegate.NativeDelegationRegistry(NATIVE, config_factory=FakeConfig)
-    config = registry.get_config(key)
-    assert config.kind == "CompressedTensorsConfig" and config.args["format"] == label
-    group = config.args["config_groups"]["native"]
-    assert group["weights"] == dict(type="float", num_bits=bits, symmetric=True, dynamic=False,
-                                    strategy=key.scale_strategy, group_size=key.group_size, scale_dtype=scale)
-    if key == NV16:
-        assert group["input_activations"] is None
-    else:
-        assert group["input_activations"]["dynamic"] == ("local" if key == NV4 else True)
-    if key == NV4:
-        assert registry.get_config(NV16) is not config
-
-
 def test_unknown_and_unsupported_delegates():
     registry = delegate.NativeDelegationRegistry(NATIVE, config_factory=FakeConfig)
-    with pytest.raises(NotImplementedError, match="float8_e4m3fn"):
-        registry.get_config(Key("mxfp8_e5m2", "group", 32))
-    for key in (Key("other", "group", 32), Key("mxfp4", "group", 16), Key("nvfp4", "group", 16),
-                Key("fp8_e4m3", "channel", weight_scale_name="weight_scale_inv"),
-                Key("fp8_e4m3", "block", None, (128, 64)), Key("mxfp4", "group", 32.0),
-                Key("mxfp8_e4m3", "group", 32, has_input_global_scale=True)):
+    for key in (Key("other", "group", 32), *(Key(*k) for k in (("nvfp4", "tensor_group", 16), ("mxfp4", "group", 32), ("mxfp8_e4m3", "group", 32), ("mxfp8_e5m2", "group", 32))),
+                Key("fp8_e4m3", "channel", weight_scale_name="weight_scale_inv"), Key("fp8_e4m3", "channel", 32),
+                Key("fp8_e4m3", "block", None, (128, 64))):
         with pytest.raises(ValueError):
             registry.get_config(key)
     layer = SimpleNamespace(method=None)
@@ -431,31 +403,6 @@ def test_fp8_reference():
         delegate.dequant_native_reference(BLOCK, weight, scales)
     result = delegate.dequant_native_reference(INV, weight, scales)
     assert result[::128, ::128].tolist() == [[2, 4], [8, 16]]
-
-
-def test_mx_reference():
-    scales = torch.tensor([[125, 127, 130]], dtype=torch.uint8)
-    weight = torch.full((1, 96), -2.).to(torch.float8_e4m3fn)
-    mx8 = delegate.dequant_native_reference(MX8, weight, scales)
-    assert mx8.tolist() == [[-0.5] * 32 + [-2.] * 32 + [-16.] * 32]
-    codes = torch.full((1, 48), 0xF3, dtype=torch.uint8)
-    mx4 = delegate.dequant_native_reference(MX4, codes, scales)
-    assert mx4.tolist() == [[.375, -1.5] * 16 + [1.5, -6.] * 16 + [12., -48.] * 16]
-    bad = torch.tensor([[125, 255, 130]], dtype=torch.uint8)
-    for key, data in ((MX8, weight), (MX4, codes)):
-        with pytest.raises(ValueError, match="0xFF"):
-            delegate.dequant_native_reference(key, data, bad)
-
-
-def test_nvfp4_divisor_and_nibble_order():
-    codes = torch.tensor([[0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE]], dtype=torch.uint8)
-    groups = torch.tensor([[2.]]).to(torch.float8_e4m3fn)
-    values = [0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6]
-    for key in (NV4, NV16):
-        w = delegate.dequant_native_reference(key, codes, groups, torch.tensor([8.]))
-        assert w.tolist() == [[v * 2 / 8 for v in values]]
-    with pytest.raises(ValueError, match="divisor"):
-        delegate.dequant_native_reference(NV4, codes, groups, torch.tensor([0.]))
 
 
 class DenseMethod:
@@ -536,14 +483,14 @@ def test_rotated_linear_opts_out_of_fused_act_quant():
     class PreQuantDenseMethod(DenseMethod):
         def create_weights(self, layer, d, ns, input_size, output_size, params_dtype, **attrs):
             super().create_weights(layer, d, ns, input_size, output_size, params_dtype, **attrs)
-            layer._input_quant_key = "kNvfp4Dynamic"
+            layer._input_quant_key = "kFp8Dynamic"
             layer.requires_unquantized_input = False
 
     method = delegate.RotatedNativeLinearMethod(PreQuantDenseMethod(), spec.DEFAULT_TRELLIS_ROTATION,
                                                 must_understand=NATIVE)
     layer = nn.Module()
     method.create_weights(layer, 128, [128], 128, 128, torch.float)
-    assert layer._input_quant_key == "kNvfp4Dynamic"
+    assert layer._input_quant_key == "kFp8Dynamic"
     assert layer.requires_unquantized_input is True
     load_param(layer, "suh", torch.ones(128).half())
     load_param(layer, "svh", torch.ones(128).half())
@@ -824,14 +771,12 @@ def test_mask_capabilities():
 
 
 @pytest.mark.parametrize("sides", ["in_only", "out_only", "in_out"])
-@pytest.mark.parametrize("packed", [True, False])
-def test_native_mapper_and_delegate(runtime, tmp_path, sides, packed):
+def test_native_mapper_and_delegate(runtime, tmp_path, sides):
     from _checkpoint import configured, write
 
-    base = "weight_packed" if packed else "weight"
+    base = "weight"
     raw = "orig.proj.ext." + base
-    weight = ("U8", [128, 64], bytes(8192)) if packed else ("F8_E4M3", [128, 128], bytes(16384))
-    scale = ("U8", [128, 4], bytes(512)) if packed else ("F32", [128, 1], bytes(512))
+    weight, scale = ("F8_E4M3", [128, 128], bytes(16384)), ("F32", [128, 1], bytes(512))
     data = {raw: weight, "orig.proj.weight_scale": scale}
     rotation = dict(spec.DEFAULT_TRELLIS_ROTATION, sides=sides)
     names = {"suh", "svh"} if sides == "in_out" else {"suh" if sides == "in_only" else "svh"}
@@ -839,8 +784,7 @@ def test_native_mapper_and_delegate(runtime, tmp_path, sides, packed):
         data["orig.proj." + name] = ("F16", [128], bytes(256))
 
     def edit(storage):
-        storage["orig.proj"].update(dict(quant_format="mxfp4", scale_strategy="group", group_size=32)
-                                    if packed else dict(quant_format="fp8_e4m3", scale_strategy="channel"))
+        storage["orig.proj"].update(dict(quant_format="fp8_e4m3", scale_strategy="channel"))
 
     def load(tensors):
         return configured(runtime, write(tmp_path, tensors, extended=True, edit=edit,
@@ -889,27 +833,6 @@ def test_native_mapper_and_delegate(runtime, tmp_path, sides, packed):
             invalid[key] = ("F16", [128], bytes(256))
         with pytest.raises(ValueError, match=name):
             load(invalid)
-
-
-@pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "mxfp8_e5m2", "mxfp4"])
-def test_physical_e8m0(tmp_path, fmt):
-    from _checkpoint import write
-    from vllm_pqx.spec import load_and_validate_checkpoint
-
-    n = 65537
-    key = "proj.weight_packed" if fmt == "mxfp4" else "proj.weight"
-    dtype = {"mxfp4": "U8", "mxfp8_e5m2": "F8_E5M2"}.get(fmt, "F8_E4M3")
-    d = 16 if fmt == "mxfp4" else 32
-    for last in (0xFE, 0xFF):
-        data = {key: (dtype, [n, d], bytes(n*d)),
-                "proj.weight_scale": ("U8", [n, 1], bytes(n-1) + bytes([last]))}
-        write(tmp_path, data, extended=True, changes=dict(must_understand=["native_fp8_fp4"]),
-              edit=lambda s: s["proj"].update(quant_format=fmt, scale_strategy="group", group_size=32))
-        if last == 0xFE:
-            assert load_and_validate_checkpoint(tmp_path).leaves["proj"].plan.out_features == n
-        else:
-            with pytest.raises(ValueError, match="E8M0"):
-                load_and_validate_checkpoint(tmp_path)
 
 
 def test_hint_aliases(resolve, monkeypatch):

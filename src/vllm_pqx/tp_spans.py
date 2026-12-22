@@ -167,25 +167,18 @@ def _trellis(leaf, parts, row, rotation):
 
 
 def _native(leaf, parts, row, rotation):
-    fmt = leaf.quant_format
     block = "weight_scale_inv" in parts
-    if fmt == "fp8_e4m3":
-        strategy, group = ("block" if block else "channel"), None
-    else:
-        strategy, group = ("tensor_group", 16) if fmt == "nvfp4" else ("group", 32)
-    plan = validate_native_leaf(leaf.name, fmt, parts, strategy, group,
+    plan = validate_native_leaf(leaf.name, leaf.quant_format, parts, "block" if block else "channel", None,
                                 (PAD_TO, PAD_TO) if block else None, rotation)
-    for attr in ("weight_name", "weight_scale_name", "in_features", "out_features", "has_input_global_scale"):
+    for attr in ("weight_name", "weight_scale_name", "in_features", "out_features"):
         value = getattr(plan, attr)
         require(getattr(leaf.plan, attr, value) == value, f"{leaf.name} {attr} mismatch")
     require(bool(leaf.has_bias) == ("bias" in parts), f"{leaf.name} bias mismatch")
-    pack = 2 if fmt in ("mxfp4", "nvfp4") else 1
     axis = 1 if row else 0
-    layout = {plan.weight_name: (axis, pack if row else 1), "suh" if row else "svh": (0, 1)}
-    unit = PAD_TO if block else (group if row else 1)
-    if unit:
-        layout[plan.weight_scale_name] = axis, unit
-    return (plan.in_features if row else plan.out_features), unit or 1, layout
+    layout = {plan.weight_name: (axis, 1), "suh" if row else "svh": (0, 1)}
+    if block or not row:  # a channel scale has no input axis
+        layout[plan.weight_scale_name] = axis, PAD_TO if block else 1
+    return (plan.in_features if row else plan.out_features), PAD_TO if block else 1, layout
 
 
 def _ranges(shape, itemsize, axis, unit, segments):

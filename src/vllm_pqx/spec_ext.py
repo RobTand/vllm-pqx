@@ -55,17 +55,14 @@ ACTIVATION_PRECISION_BITS = (4, 8, 16)
 DEFAULT_ACTIVATION_BITS = 16
 DEFAULT_DECODE_M_THRESHOLD = 8
 ACTIVATION_FORMAT_BITS = {
-    "nvfp4": 4,
-    "nvfp4_static": 4,
-    "mxfp4": 4,
+    "nvfp4": 4,  # runtime activation mode only (1x16, UE4M3 scale); never a weight format
     "fp8_e4m3": 8,
-    "mxfp8_e4m3": 8,
     "bf16": 16,
     "fp16": 16,
 }
 DEFAULT_TRELLIS_ROTATION = dict(kind="hadamard", block_size=128, sides="in_out", scale_dtype="fp16")
 DEFAULT_NATIVE_ROTATION = dict(kind="none", block_size=0, sides="none", scale_dtype="none")
-NATIVE_FORMATS = ("fp8_e4m3", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "nvfp4")
+NATIVE_FORMATS = ("fp8_e4m3",)
 FLOAT_DTYPES = ("F16", "BF16", "F32")
 SIDES = ("in_out", "in_only", "out_only", "none")
 MAX_SAFETENSORS_HEADER_BYTES = 100_000_000
@@ -578,16 +575,11 @@ def validate_trellis_layout(leaf, parts, logical):
     return pads, words
 
 
-def validate_native_layout(fmt, strategy, group, block, scale, has_input):
+def validate_native_layout(fmt, strategy, group, block, scale):
     require(fmt in NATIVE_FORMATS, f"unknown quant_format {fmt}")
-    require(type(has_input) is bool and (not has_input or fmt == "nvfp4"), "input_global_scale")
-    expected_scale = "weight_scale_inv" if fmt == "fp8_e4m3" and strategy == "block" else "weight_scale"
+    require(strategy in ("block", "channel") and group is None, f"{fmt} scale_strategy or group_size")
+    expected_scale = "weight_scale_inv" if strategy == "block" else "weight_scale"
     require(scale == expected_scale, f"{fmt} {strategy} requires {expected_scale}")
-    if fmt == "fp8_e4m3":
-        require(strategy in ("block", "channel") and group is None, f"{fmt} scale_strategy or group_size")
-    else:
-        expected = ("tensor_group", 16) if fmt == "nvfp4" else ("group", 32)
-        require(type(group) is int and (strategy, group) == expected, f"{fmt} scale_strategy or group_size")
     if strategy == "block":
         require(isinstance(block, (list, tuple)) and tuple(block) == (PAD_TO, PAD_TO)
                 and all(type(n) is int for n in block), f"{fmt} block_structure")
@@ -612,7 +604,6 @@ class NativeLeafPlan:
     out_features: int
     weight_name: str
     weight_scale_name: str
-    has_input_global_scale: bool
     is_rotated: bool
     required_tokens: frozenset
 
@@ -621,32 +612,17 @@ def validate_native_leaf(name, quant_format, parts, scale_strategy, group_size, 
     """Use the plugin's suffix -> (wire dtype, shape) map."""
     fmt = quant_format
     scale = "weight_scale_inv" if "weight_scale_inv" in parts else "weight_scale"
-    has_input = "input_global_scale" in parts
-    validate_native_layout(fmt, scale_strategy, group_size, block_structure, scale, has_input)
-    packed = fmt in ("nvfp4", "mxfp4")
-    weight = "weight_packed" if packed else "weight"
-    if rotation != DEFAULT_NATIVE_ROTATION:
-        weight = "ext." + weight
+    validate_native_layout(fmt, scale_strategy, group_size, block_structure, scale)
+    weight = "weight" if rotation == DEFAULT_NATIVE_ROTATION else "ext.weight"
     actual = {}
     for key, (tag, shape) in parts.items():
         require(isinstance(shape, (list, tuple)) and all(type(i) is int and i > 0 for i in shape),
                 f"{name}.{key} shape")
         actual[key] = (tag, tuple(shape))
     require(weight in actual and len(actual[weight][1]) == 2, f"{name}.{weight} shape")
-    n, cols = actual[weight][1]
-    d = cols * 2 if packed else cols
-    tag = "U8" if packed else ("F8_E5M2" if fmt == "mxfp8_e5m2" else "F8_E4M3")
-    expected = {weight: (tag, (n, cols))}
-    if fmt == "fp8_e4m3":
-        shape = (n, 1) if scale_strategy == "channel" else (-(-n // PAD_TO), -(-d // PAD_TO))
-        expected[scale] = ("F32", shape)
-    else:
-        require(d % group_size == 0, f"{name} input width must divide into groups of {group_size}")
-        expected[scale] = ("F8_E4M3" if fmt == "nvfp4" else "U8", (n, d // group_size))
-        if fmt == "nvfp4":
-            expected["weight_global_scale"] = ("F32", (1,))
-            if has_input:
-                expected["input_global_scale"] = ("F32", (1,))
+    n, d = actual[weight][1]
+    shape = (n, 1) if scale_strategy == "channel" else (-(-n // PAD_TO), -(-d // PAD_TO))
+    expected = {weight: ("F8_E4M3", (n, d)), scale: ("F32", shape)}
     tokens = native_rotation_tokens(name, rotation, d, n)
     if "custom_rotation" in tokens:
         dtype = "BF16" if rotation["scale_dtype"] == "bf16" else "F16"
@@ -662,37 +638,18 @@ def validate_native_leaf(name, quant_format, parts, scale_strategy, group_size, 
     require(actual.keys() == expected.keys(), f"{name} invalid suffixes {actual.keys() ^ expected.keys()}")
     for key, desc in expected.items():
         require(actual[key] == desc, f"{name}.{key} expected {desc}, got {actual[key]}")
-    return NativeLeafPlan(d, n, weight, scale, has_input, "custom_rotation" in tokens, frozenset(tokens))
-
-
-def validate_input_global_scale_value(value, *, name=""):
-    """Fail-closed validation that a static NVFP4 input_global_scale value is finite and strictly positive."""
-    prefix = f"{name} " if name else ""
-    if hasattr(value, "numel"):
-        require(int(value.numel()) == 1, f"{prefix}input_global_scale must have 1 element")
-        val = float(value.detach().double().reshape(()).item())
-    else:
-        require(type(value) is not bool and isinstance(value, (int, float)),
-                f"{prefix}input_global_scale must be numeric, got {value!r}")
-        val = float(value)
-    require(math.isfinite(val) and val > 0.0,
-            f"{prefix}invalid input_global_scale={val!r}; must be finite and > 0")
-    return val
+    return NativeLeafPlan(d, n, weight, scale, "custom_rotation" in tokens, frozenset(tokens))
 
 
 def validate_leaf_activation_precision(
     name,
     activation_bits=None,
     activation_format=None,
-    *,
-    has_input_global_scale=False,
-    input_global_scale_value=None,
 ):
     """Validate optional per-leaf activation_bits (4 | 8 | 16) and activation_format.
 
     Returns ``(resolved_bits, resolved_format, required_tokens)``.
-    Fails closed on bool/non-int bit widths, unknown formats, bit/format mismatch,
-    or ``nvfp4_static`` without a valid finite positive ``input_global_scale``.
+    Fails closed on bool/non-int bit widths, unknown formats and bit/format mismatch.
     """
     if activation_bits is None and activation_format is None:
         return DEFAULT_ACTIVATION_BITS, None, frozenset()
@@ -711,11 +668,6 @@ def validate_leaf_activation_precision(
         bits = activation_bits
     else:
         bits = fmt_bits
-    if activation_format == "nvfp4_static":
-        require(bool(has_input_global_scale),
-                f"{name} activation_format='nvfp4_static' requires input_global_scale tensor")
-        if input_global_scale_value is not None:
-            validate_input_global_scale_value(input_global_scale_value, name=name)
     tokens = frozenset({"per_leaf_activation_precision"}) if bits < DEFAULT_ACTIVATION_BITS else frozenset()
     return bits, activation_format, tokens
 

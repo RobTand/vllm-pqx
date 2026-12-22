@@ -1,4 +1,4 @@
-"""Universal native 4/8-bit and heterogeneous mixed-codec routed experts for vLLM."""
+"""Native 8-bit and heterogeneous mixed-codec routed experts for vLLM."""
 
 from __future__ import annotations
 
@@ -48,13 +48,9 @@ from .tp_spans import require_tp
 
 _NATIVE_EXPERT_SUFFIXES = frozenset((
     "weight",
-    "weight_packed",
     "ext.weight",
-    "ext.weight_packed",
     "weight_scale",
     "weight_scale_inv",
-    "weight_global_scale",
-    "input_global_scale",
     "suh",
     "svh",
 ))
@@ -166,7 +162,7 @@ _MIXED_ACTIVATIONS = _ACTIVATIONS | {"swiglu_oai": (3, "swiglu_oai", True)}
 
 
 class PqxMixedMoEMethod(FusedMoEMethodBase):
-    """Routed MoE supporting all-native 4/8-bit and heterogeneous UTQ1 + native + BF16 experts."""
+    """Routed MoE supporting all-native 8-bit and heterogeneous UTQ1 + native + BF16 experts."""
 
     is_monolithic = supports_eplb = False
     supports_swiglu_limit = True
@@ -418,10 +414,10 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                     if s.trellis_suffix != "ext.trellis":
                         raise ValueError(f"{s.name} unexpected {suffix} shard")
                     kind = UTQ1_WEIGHT if s.quant_format == QUANT_FORMAT_UTQ1 else "trellis"
-                elif suffix in ("ext.weight", "ext.weight_packed"):
+                elif suffix == "ext.weight":
                     if not (s.quant_format in NATIVE_FORMATS and s.plan.is_rotated and suffix == s.plan.weight_name):
                         raise ValueError(f"{s.name} unexpected {suffix} shard")
-                    kind = suffix.removeprefix("ext.")
+                    kind = "weight"
                 else:
                     kind = suffix
                 if kind not in kinds:
@@ -544,11 +540,6 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         # Route such experts to Bucket C where gate and up execute with independent scale grids.
         if self.gated and fmt == "fp8_e4m3_block" and (self.inter_logical % PAD_TO) != 0:
             return False
-        if fmt == "nvfp4" and self.gated:
-            g1 = self._native_tensors["w1", local]["weight_global_scale"]
-            g3 = self._native_tensors["w3", local]["weight_global_scale"]
-            if not torch.equal(g1, g3):
-                return False
         return True
 
     def process_weights_after_loading(self, layer):
@@ -657,7 +648,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                 g2l_b[e] = idx
             g2l_b_t = _keep(layer, "g2l_native_fp", torch.tensor(g2l_b, dtype=torch.int32, device=device))
             gu_w, gu_s, d_w, d_s = [], [], [], []
-            gu_gs, d_gs, fmts, strategies = [], [], [], []
+            fmts, strategies = [], []
             for idx, (e, local) in enumerate(bucket_b):
                 s1 = self.shards["w1", e][0]
                 fmt, strat = _native_fp_moe_fmt(s1, self._params_dtype)
@@ -674,32 +665,23 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                         w_gu = _keep(layer, f"nfp_gu_w_{idx}", w_gu)
                     gu_w.append(w_gu)
                     gu_s.append(None)
-                    gu_gs.append(None)
                     d_w.append(w_dn)
                     d_s.append(None)
-                    d_gs.append(None)
                 else:
-                    w_key = "weight_packed" if s1.quant_format in ("nvfp4", "mxfp4") else "weight"
                     s_key = s1.plan.weight_scale_name
                     t1 = self._native_tensors["w1", local]
                     t2 = self._native_tensors["w2", local]
                     if self.gated:
                         t3 = self._native_tensors["w3", local]
-                        w_gu = _keep(layer, f"nfp_gu_w_{idx}", torch.cat([t1[w_key], t3[w_key]], dim=0).contiguous())
+                        w_gu = _keep(layer, f"nfp_gu_w_{idx}", torch.cat([t1["weight"], t3["weight"]], dim=0).contiguous())
                         s_gu = _keep(layer, f"nfp_gu_s_{idx}", torch.cat([t1[s_key], t3[s_key]], dim=0).contiguous())
-                        gs_gu = t1.get("weight_global_scale")
-                        if gs_gu is not None:
-                            gs_gu = _keep(layer, f"nfp_gu_gs_{idx}", gs_gu)
                     else:
-                        w_gu = t1[w_key]
+                        w_gu = t1["weight"]
                         s_gu = t1[s_key]
-                        gs_gu = t1.get("weight_global_scale")
                     gu_w.append(w_gu)
                     gu_s.append(s_gu)
-                    gu_gs.append(gs_gu)
-                    d_w.append(t2[w_key])
+                    d_w.append(t2["weight"])
                     d_s.append(t2[s_key])
-                    d_gs.append(t2.get("weight_global_scale"))
             # P0-2: preserve exact activation formula (never remap limited "silu" to "swiglu_oai").
             act_map = {
                 "silu": "silu",
@@ -711,13 +693,10 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
             self._native_fp_plan = native_fp_mod.NativeFpMoePlan(
                 gu_w, gu_s, d_w, d_s,
                 expert_formats=fmts,
-                gate_up_global_scales=gu_gs,
-                down_global_scales=d_gs,
                 scale_strategies=strategies,
                 activation=act_map[self.act_name],
                 limit=float(self.act_limit),
                 g2l=g2l_b_t,
-                validate_scales=False,
             )
             layer._pqx_native_fp_plans = (self._native_fp_plan,)
             # P0-3: reserve capture-bound workspace on the stream-keyed workspace pool before capture.

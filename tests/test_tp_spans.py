@@ -17,7 +17,7 @@ from vllm_pqx.tp_spans import (
 )
 
 DTYPES = dict(I16=torch.int16, I32=torch.int32, F16=torch.half, BF16=torch.bfloat16, F32=torch.float,
-              U8=torch.uint8, F8_E4M3=torch.float8_e4m3fn, F8_E5M2=torch.float8_e5m2)
+              U8=torch.uint8, F8_E4M3=torch.float8_e4m3fn)
 
 
 def checkpoint(root, leaf, parts, *, stored=False):
@@ -178,19 +178,11 @@ def test_mixed_experts(tmp_path):
 
 
 def native(root, fmt, *, block=False, rotated=False, d=256, n=384):
-    pack = 2 if fmt in ("nvfp4", "mxfp4") else 1
-    weight = ("ext." if rotated else "") + ("weight_packed" if pack == 2 else "weight")
-    tag = "U8" if pack == 2 else ("F8_E5M2" if fmt == "mxfp8_e5m2" else "F8_E4M3")
-    parts = {"bias": ("BF16", [n]), weight: (tag, [n, d // pack])}
+    parts = {"bias": ("BF16", [n]), "ext.weight" if rotated else "weight": ("F8_E4M3", [n, d])}
     if block:
         parts["weight_scale_inv"] = ("F32", [math.ceil(n / 128), math.ceil(d / 128)])
-    elif fmt == "fp8_e4m3":
-        parts["weight_scale"] = ("F32", [n, 1])
-    elif fmt == "nvfp4":
-        parts.update(weight_scale=("F8_E4M3", [n, d // 16]), weight_global_scale=("F32", [1]),
-                     input_global_scale=("F32", [1]))
     else:
-        parts["weight_scale"] = ("U8", [n, d // 32])
+        parts["weight_scale"] = ("F32", [n, 1])
     if rotated:
         parts.update(suh=("F16", [d]), svh=("F16", [n]))
     rotation = DEFAULT_TRELLIS_ROTATION if rotated else DEFAULT_NATIVE_ROTATION
@@ -198,23 +190,19 @@ def native(root, fmt, *, block=False, rotated=False, d=256, n=384):
     return checkpoint(root, leaf, parts, stored=rotated)
 
 
-@pytest.mark.parametrize("fmt,block,unit", [("fp8_e4m3", False, None), ("fp8_e4m3", True, 128),
-                                            ("mxfp8_e4m3", False, 32), ("mxfp8_e5m2", False, 32),
-                                            ("mxfp4", False, 32), ("nvfp4", False, 16)])
+@pytest.mark.parametrize("block", [False, True])
 @pytest.mark.parametrize("rotated", [False, True])
-def test_native(tmp_path, fmt, block, unit, rotated):
-    args, path, tensors = native(tmp_path, fmt, block=block, rotated=rotated)
-    weight = next(k for k in tensors if k.endswith(("weight", "weight_packed")))
-    pack = 2 if weight.endswith("packed") else 1
+def test_native(tmp_path, block, rotated):
+    args, path, tensors = native(tmp_path, "fp8_e4m3", block=block, rotated=rotated)
+    weight = next(k for k in tensors if k.endswith("weight"))
     assert len(check(args, path, tensors)) == len(tensors)
     for row in (False, True):
-        w = 128 if rotated or block else (unit or 1) if row else 13
+        w = 128 if rotated or block else 1 if row else 13
         expected = tensors.copy()
         if row:
-            expected[weight] = tensors[weight][:, w // pack:2 * w // pack]
-            if unit:
-                scale = "weight_scale_inv" if block else "weight_scale"
-                expected[scale] = tensors[scale][:, w // unit:2 * w // unit]
+            expected[weight] = tensors[weight][:, w:2 * w]
+            if block:
+                expected["weight_scale_inv"] = tensors["weight_scale_inv"][:, 1:2]
             if rotated:
                 expected["suh"] = tensors["suh"][w:2 * w]
         else:
@@ -240,8 +228,7 @@ def test_partial_block(tmp_path):
 
 @pytest.mark.parametrize("fmt,kwargs,axis,w", [
     ("mul1", {}, "row", 64), ("mul1", {}, "col", 96), ("rtq1", {"rotated": False}, "row", 8),
-    ("nvfp4", {}, "row", 8), ("mxfp4", {}, "row", 16), ("mxfp8_e4m3", {}, "row", 16),
-    ("mxfp8_e5m2", {}, "row", 16), ("fp8_e4m3", {"rotated": True}, "col", 64),
+    ("fp8_e4m3", {"rotated": True}, "col", 64),
     ("fp8_e4m3", {"block": True}, "row", 64), ("fp8_e4m3", {"block": True}, "col", 64),
 ])
 def test_alignment(tmp_path, fmt, kwargs, axis, w):
@@ -297,7 +284,7 @@ def test_bad_header(tmp_path):
         path.write_bytes(raw)
         with pytest.raises(ValueError):
             read_safetensors_header(path)
-    for fmt in ("rtq2", "unknown"):
+    for fmt in ("rtq2", "unknown", "nvfp4", "mxfp4", "mxfp8_e4m3"):
         leaf.quant_format = fmt
         with pytest.raises(ValueError, match=fmt):
             plan_leaf_spans(leaf, header, length)
@@ -306,9 +293,9 @@ def test_bad_header(tmp_path):
         plan_leaf_spans(leaf, header, length)
 
 
-@pytest.mark.parametrize("suffix", ["trellis", "suh", "svh", "bias", "mul1", "weight_packed", "weight_scale"])
+@pytest.mark.parametrize("suffix", ["trellis", "suh", "svh", "bias", "mul1", "weight", "weight_scale_inv"])
 def test_bad_descriptor(tmp_path, suffix):
-    args, _, _ = native(tmp_path, "nvfp4") if suffix.startswith("weight") else trellis(tmp_path)
+    args, _, _ = native(tmp_path, "fp8_e4m3", block=True) if suffix.startswith("weight") else trellis(tmp_path)
     leaf, header, length = args
     key = "proj." + suffix
     desc = header.pop(key)

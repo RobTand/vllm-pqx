@@ -390,7 +390,7 @@ def test_fused_config(runtime, ext, tmp_path, qkv):
     from vllm_pqx.spec_ext import NativeLeafPlan
     cfg.checkpoint.leaves = {
         prefix: LeafSpec(prefix, "fp8_e4m3",
-                         plan=NativeLeafPlan(128, n, "weight", "weight_scale", False, False, frozenset({"native_fp8_fp4"})))
+                         plan=NativeLeafPlan(128, n, "weight", "weight_scale", False, frozenset({"native_fp8_fp4"})))
     }
     fused_native = cfg.get_quant_method(layer, prefix)
     assert len(fused_native.leaf_specs) == 1 and fused_native.leaf_specs[0].quant_format == "fp8_e4m3"
