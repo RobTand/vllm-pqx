@@ -19,7 +19,7 @@ from .spec_ext import (
     FLOAT_DTYPES, FORMAT_VERSION, HALF_MASK, LEAF_TRELLIS_FORMATS, MUL1_MULTIPLIER,
     NATIVE_FORMATS, PAD_TO, QUANT_FORMAT_UTQ1, QUANT_FORMAT_EXL3, QUANT_FORMAT_MUL1, QUANT_FORMAT_RTQ1,
     QUANT_FORMAT_RTQ2, QUANT_METHOD, QUANT_METHODS, RESERVED_MUST_UNDERSTAND_TOKENS,
-    SIDECAR_NGRAM, STRICT_DTYPES, TILE, TORCH_TO_WIRE_DTYPE, WIRE_WIDTH, extract_leaf_suffix, is_pad_key,
+    SIDECAR_NGRAM, STRICT_DTYPES, TILE, TORCH_TO_WIRE_DTYPE, UTQ1_ACTIVATION_FORMATS, WIRE_WIDTH, extract_leaf_suffix, is_pad_key,
     native_rotation_tokens, read_header, read_metadata, require, rotation_tokens, split_tensor_key,
     valid_shape, validate_utq1_leaf, validate_extended_tokens, validate_leaf_activation_precision,
     validate_native_leaf, validate_pad_tensors,
@@ -715,6 +715,8 @@ def _leaf(name, meta, q, tensors, sidecars, required, auxiliary, *, defaults=Non
             meta.get("activation_bits"),
             meta.get("activation_format"),
         )
+        require(leaf.quant_format != QUANT_FORMAT_UTQ1 or act_fmt in UTQ1_ACTIVATION_FORMATS[act_bits],
+                f"{name} utq1 has no activation_format {act_fmt!r}")
         leaf.activation_bits = act_bits
         leaf.activation_format = act_fmt
         leaf.activation_precision_explicit = True

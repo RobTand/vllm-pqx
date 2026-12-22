@@ -1648,8 +1648,9 @@ def test_rocm_w8a8_retry_refuses_a_leaf_with_an_activation_contract(runtime, mon
             method.process_weights_after_loading(layer)
 
 
-def test_mixed_moe_plan_keys_carry_the_checkpoint_identity(runtime, monkeypatch, tmp_path):
-    """Each UTQ1 plan of a mixed MoE layer has the sidecar digest, its prefix and its ranks in the plan key."""
+@pytest.mark.parametrize("low", [None, 0, 2])                # the expert whose gate declares INT8: bucket A or bucket C
+def test_mixed_moe_plan_keys_carry_the_checkpoint_identity(runtime, monkeypatch, tmp_path, low):
+    """Each UTQ1 plan of a mixed MoE layer has the sidecar digest, its prefix and its ranks in the plan key. A low-bit expert is refused."""
     from test_utq1_runtime import ReferenceLinear, ReferenceMoe
 
     ext = SimpleNamespace(UTQ1_ABI_VERSION=1, utq1_target=lambda index: "sm_121a",
@@ -1668,7 +1669,9 @@ def test_mixed_moe_plan_keys_carry_the_checkpoint_identity(runtime, monkeypatch,
             else:
                 part, leaves[name], _ = _make_fp8_block(name, 128, 128, seed=521 + e)
                 data |= part
-    utq_checkpoint(tmp_path, data, leaves, tokens=("native_fp8_fp4",))
+    if low is not None:
+        leaves[f"moe.experts.{low}.gate_proj"] |= dict(activation_bits=8, activation_format="int8")
+    utq_checkpoint(tmp_path, data, leaves, tokens=("native_fp8_fp4", *(() if low is None else ("per_leaf_activation_precision",))))
     with native_fp_override(StubNativeFpModule("sm_121a")), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
         layer = runtime.experts(num_experts=3, topk=1)
         layer.moe_config.hidden_dim = layer.moe_config.intermediate_size_per_partition = 128
@@ -1678,7 +1681,14 @@ def test_mixed_moe_plan_keys_carry_the_checkpoint_identity(runtime, monkeypatch,
         method.create_weights(layer, 3, 128, 128, torch.bfloat16)
         mapped = cfg.get_checkpoint_weight_mapper().apply(_tensors_from_payload(data).items())
         list(layer.load_weights([(k.removeprefix("moe.experts."), v) for k, v in mapped]))
+        if low is not None:
+            with pytest.raises(ValueError, match="routed experts run A16"):
+                method.process_weights_after_loading(layer)
+            assert not seen
+            return
         method.process_weights_after_loading(layer)
+    assert ops.utq1_activation_census(layer) == {f"moe.experts.{e}.{p}": ("bf16", "bf16") for e, ps in
+                                                 ((0, ("gate_proj", "up_proj", "down_proj")), (2, ("gate_proj",))) for p in ps}
     assert [(kind, kw["prefix"]) for kind, kw in seen] == [("moe", "moe.experts"), ("linear", "moe.experts.2.gate_proj")]
     assert all(kw["sidecar_sha256"] == cfg.checkpoint.sidecar_sha256 != "" for _, kw in seen)
     assert all((kw["tp_rank"], kw["tp_size"], kw["ep_rank"], kw["ep_size"]) == (0, 1, 0, 1) for _, kw in seen[:1])

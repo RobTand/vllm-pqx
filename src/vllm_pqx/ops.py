@@ -1,5 +1,6 @@
 """PQX extension calls and graph-visible tensor schemas."""
 
+import collections
 import contextlib
 import hashlib
 import itertools
@@ -17,10 +18,10 @@ from torch import Tensor
 from ._runtime import get_utq_ext, get_ext, get_ext_rates_ext, get_mixed_moe_ext
 from .ring import _embedding_forward
 from .runtime_contract import SLAB_ALIGNMENT, utq1_moe_table_bytes
-from .spec_ext import (UTQ1_K2, UTQ1_MARKER, UTQ1_WEIGHT, DEFAULT_TRELLIS_ROTATION, EXTENDED_HALF_RATES,
+from .spec_ext import (UTQ1_K2, UTQ1_MARKER, UTQ1_WEIGHT, ACTIVATION_FORMAT_BITS, UTQ1_ACTIVATION_FORMATS, DEFAULT_ACTIVATION_BITS, DEFAULT_TRELLIS_ROTATION, EXTENDED_HALF_RATES,
                        HALF_MASK, LEGACY_TRELLIS_FORMATS,
                        MUL1_MULTIPLIER, PAD_TO, QUANT_FORMAT_UTQ1, QUANT_FORMAT_RTQ1, QUANT_FORMAT_RTQ2, SIDES, STRICT_RATES,
-                       TILE, reconstruct_rotated_forward, require, rotation_tokens)
+                       TILE, assert_activation_precision_monotonic, reconstruct_rotated_forward, require, rotation_tokens)
 from .tp_spans import pad_128
 
 MAX_RECONSTRUCT_SLICE_N = 32768
@@ -764,7 +765,8 @@ class _Utq1Handle:
         self.plan, self.pool, self.device = plan, pool, device
         self.k, self.n, self.rows, self.selected, self.topk = k, n, rows, selected, topk
         self.codecs = codecs
-        self._need_cache = {}
+        self.act = {}  # {leaf: declared activation format}
+        self._need_cache, self._format_cache = {}, {}
         self._empty_work = torch.empty(0, device=device, dtype=torch.uint8)
         capacity = self.need(rows)
         if selected is not None:
@@ -775,6 +777,16 @@ class _Utq1Handle:
         pool.reserve(device, capacity)
         self.plan_id = plan_id
         _UTQ1_PLANS.register(self.plan_id, self)
+
+    def formats(self, rows=-1):
+        """The activation format that each leaf executes in a call of ``rows`` rows; -1 is a long call."""
+        if self.topk is not None:
+            return ("bf16",) * len(self.act)
+        if rows not in self._format_cache:
+            if len(self._format_cache) >= 256:
+                self._format_cache.clear()
+            self._format_cache[rows] = tuple(self.plan.activation_formats(rows))
+        return self._format_cache[rows]
 
     def need(self, rows, selected=-1):
         key = (rows, selected)
@@ -831,13 +843,32 @@ def _utq1_operands(trellises, su, sv, k2):
     return device
 
 
-def prepare_utq1_linear(trellises, su, sv, k2, pool, *, rows, head=False,
+def utq1_activation_format(leaf):
+    """The prefill activation format of a UTQ1 leaf as the native plan names it; fp16 and no declaration are A16."""
+    if leaf.activation_bits == DEFAULT_ACTIVATION_BITS:
+        return "bf16"
+    return leaf.activation_format or UTQ1_ACTIVATION_FORMATS[leaf.activation_bits][1]
+
+
+def require_a16_experts(prefix, leaves):
+    """Routed UTQ1 experts run A16 on every route. A declaration of fewer bits is refused before any expert is bound."""
+    for leaf in leaves:
+        require(leaf.quant_format != QUANT_FORMAT_UTQ1 or utq1_activation_format(leaf) == "bf16",
+                f"{prefix} routed experts run A16 activations, but {leaf.name} declares {leaf.activation_format or leaf.activation_bits}")
+
+
+def prepare_utq1_linear(trellises, su, sv, k2, act, pool, *, names=(), rows, head=False,
                         sidecar_sha256="", prefix="", tp_rank=0, tp_size=1):
     device = _utq1_operands(trellises, su, sv, k2)
     require(1 <= len(k2) <= 4 and all(rate in UTQ1_K2 for rate in k2) and len({u.numel() for u in su}) == 1
-            and (not head or len(k2) == 1), "UTQ1 invalid linear plan geometry")
+            and (not head or len(k2) == 1) and len(act) == len(k2), "UTQ1 invalid linear plan geometry")
+    require(not head or act[0] == "bf16", f"{prefix} UTQ1 head needs A16 activations")
     ext = get_utq_ext(device)
-    plan = ext.Utq1LinearPlan(trellises, su, sv, k2)
+    plan = ext.Utq1LinearPlan(trellises, su, sv, k2, act)
+    executed = tuple(plan.activation_formats())  # of each leaf: the declared format, or bf16 when this GPU has no kernel for it
+    require(len(executed) == len(act), "UTQ1 invalid plan activation modes")
+    for want, have in zip(act, executed):
+        assert_activation_precision_monotonic(ACTIVATION_FORMAT_BITS[want], ACTIVATION_FORMAT_BITS[have], name=prefix)
     info = plan.info()
     require(isinstance(info, dict) and type(info.get("m_gemv")) is int and info["m_gemv"] > 0,
             "UTQ1 invalid linear plan info")
@@ -852,16 +883,18 @@ def prepare_utq1_linear(trellises, su, sv, k2, pool, *, rows, head=False,
         prefix=prefix,
         tp_rank=tp_rank,
         tp_size=tp_size,
-        geometry=(k, n, bool(head), tuple(int(r) for r in k2), tuple(v.numel() for v in sv)),
+        geometry=(k, n, bool(head), tuple(int(r) for r in k2), tuple(v.numel() for v in sv), executed),
         tensors=tuple(itertools.chain(trellises, su, sv)),
     )
     handle = _Utq1Handle(plan, pool, device, k, n, plan_id=plan_id, rows=rows, selected=n if head else None)
-    handle.info = info
+    names = names or [f"{prefix}#{i}" for i in range(len(act))]
+    require(len(names) == len(act), "UTQ1 invalid leaf names")
+    handle.info, handle.act = info, dict(zip(names, act))
     return handle
 
 
 def prepare_utq1_moe(trellises, su, sv, codec, k2, rotation, g2l, h, i, topk, activation, limit, pool,
-                     *, rows, codecs, sidecar_sha256="", prefix="", tp_rank=0, tp_size=1, ep_rank=0, ep_size=1):
+                     *, names, rows, codecs, sidecar_sha256="", prefix="", tp_rank=0, tp_size=1, ep_rank=0, ep_size=1):
     device = _utq1_operands(trellises, su, sv, k2)
     require(g2l.device == device and g2l.dtype == torch.long and g2l.ndim == 1 and g2l.is_contiguous()
             and not g2l.is_neg() and g2l.data_ptr() % 16 == 0, "UTQ1 invalid expert map storage")
@@ -890,7 +923,9 @@ def prepare_utq1_moe(trellises, su, sv, codec, k2, rotation, g2l, h, i, topk, ac
         ),
         tensors=tuple(itertools.chain(trellises, su, sv, (g2l,))),
     )
-    return _Utq1Handle(plan, pool, device, h, h, plan_id=plan_id, rows=rows, topk=topk, codecs=codecs)
+    handle = _Utq1Handle(plan, pool, device, h, h, plan_id=plan_id, rows=rows, topk=topk, codecs=codecs)
+    handle.act = {name: "bf16" for name, utq1 in zip(names, codec) if utq1}
+    return handle
 
 
 def _utq1_handle(plan_id, t, *, moe=False):
@@ -934,6 +969,8 @@ def pqx_utq1_linear_fwd(x: Tensor, plan_id: str, width: int, out_fp32: bool, bia
     if out.numel():
         h.plan.run_into(x, out, h.work(x), bias)
         h.pool.record("utq1", "native")
+        if set(h.act.values()) != {"bf16"}:        # a plan with a low-bit declaration also counts the format that each leaf ran
+            h.pool.record_many([f"utq1_{f}" for f in h.formats(x.shape[0])], "native")
     return out
 
 
@@ -1030,6 +1067,15 @@ def utq1_route_census(mod):
             counts = result.setdefault(codec, {"native": 0, "fallback": 0, "plain": 0})
             counts[route] += 1
     return result
+
+
+def utq1_activation_census(mod, rows=-1):
+    """{leaf: (declared, executed)} of the activation format of every UTQ1 leaf, routed experts included, in a call of ``rows`` rows.
+
+    -1 is a long prefill call. The executed format is A16 when this GPU has no kernel for the declared one or the call is short.
+    """
+    return {leaf: (declared, executed) for sub in mod.modules() for h in getattr(sub, "_pqx_utq1_plans", ())
+            for (leaf, declared), executed in zip(h.act.items(), h.formats(rows))}
 
 
 def utq1_dispatch_counts(mod, *, reset=False):

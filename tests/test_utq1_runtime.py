@@ -25,8 +25,11 @@ from vllm_pqx.stacked_linear import utq1_stack_leaves
 class ReferenceLinear:
     """CPU ABI test double that interprets whichever views the loader binds."""
 
-    def __init__(self, trellises, su, sv, k2):
+    native_formats = ("bf16", "fp8_e4m3", "int8", "nvfp4")          # prefill activation formats of the emulated GPU
+
+    def __init__(self, trellises, su, sv, k2, act):
         self.views = list(zip(trellises, su, sv))
+        self.act = list(act)
         self.codes = [decode(b, rate).float() for b, rate in zip(trellises, k2)]
         self.calls = []
         self.fused_biases = []
@@ -34,6 +37,9 @@ class ReferenceLinear:
 
     def info(self):
         return {"m_gemv": 4}
+
+    def activation_formats(self, rows=-1):
+        return [a if a in self.native_formats and not 0 <= rows <= 256 else "bf16" for a in self.act]
 
     def resident_tensors(self):
         return [t for triple in self.views for t in triple]
@@ -273,6 +279,13 @@ def test_utq_requires_symbols_target_and_cuda(monkeypatch, utq_native):
         _runtime.get_utq_ext(dev)
     with pytest.raises(ValueError, match="cannot serve"):
         _runtime.get_utq_ext(torch.device("cpu"))
+    methods = ReferenceLinear.activation_formats
+    del ReferenceLinear.activation_formats                       # a pqx_ext from before the activation formats
+    try:
+        with pytest.raises(ImportError, match="newer pqx_ext.*activation_formats"):
+            _runtime.get_utq_ext(dev)
+    finally:
+        ReferenceLinear.activation_formats = methods
     del utq_native.Utq1MoePlan
     with pytest.raises(ImportError, match="Utq1MoePlan"):
         _runtime.get_utq_ext(dev)
@@ -959,19 +972,19 @@ def test_utq1_linear_content_key_plan_ids_isolate_two_models_and_survive_reload(
     raw = tensors(data_x)
     pool = ops.Utq1WorkspacePool()
     base_h = ops.prepare_utq1_linear(
-        (raw["proj.ext.trellis"],), (raw["proj.su"],), (raw["proj.sv"],), (8,), pool,
+        (raw["proj.ext.trellis"],), (raw["proj.su"],), (raw["proj.sv"],), (8,), ("bf16",), pool,
         rows=4, sidecar_sha256="a" * 64, prefix="layer.0.proj", tp_rank=0, tp_size=2,
     )
     diff_sidecar = ops.prepare_utq1_linear(
-        (raw["proj.ext.trellis"],), (raw["proj.su"],), (raw["proj.sv"],), (8,), pool,
+        (raw["proj.ext.trellis"],), (raw["proj.su"],), (raw["proj.sv"],), (8,), ("bf16",), pool,
         rows=4, sidecar_sha256="b" * 64, prefix="layer.0.proj", tp_rank=0, tp_size=2,
     )
     diff_prefix = ops.prepare_utq1_linear(
-        (raw["proj.ext.trellis"],), (raw["proj.su"],), (raw["proj.sv"],), (8,), pool,
+        (raw["proj.ext.trellis"],), (raw["proj.su"],), (raw["proj.sv"],), (8,), ("bf16",), pool,
         rows=4, sidecar_sha256="a" * 64, prefix="layer.1.proj", tp_rank=0, tp_size=2,
     )
     diff_rank = ops.prepare_utq1_linear(
-        (raw["proj.ext.trellis"],), (raw["proj.su"],), (raw["proj.sv"],), (8,), pool,
+        (raw["proj.ext.trellis"],), (raw["proj.su"],), (raw["proj.sv"],), (8,), ("bf16",), pool,
         rows=4, sidecar_sha256="a" * 64, prefix="layer.0.proj", tp_rank=1, tp_size=2,
     )
     assert len({base_h.plan_id, diff_sidecar.plan_id, diff_prefix.plan_id, diff_rank.plan_id}) == 4
@@ -983,7 +996,7 @@ def test_utq1_moe_content_key_plan_ids_isolate_two_models_and_fail_closed(runtim
     prefix = "model.layers.0.mlp.experts"
     h, inter = 16, 32
 
-    def build_moe(root, seed_base):
+    def build_moe(root, seed_base, **low):
         root.mkdir()
         data, leaves = {}, {}
         for e in range(2):
@@ -992,7 +1005,8 @@ def test_utq1_moe_content_key_plan_ids_isolate_two_models_and_fail_closed(runtim
                 dims = (h, inter) if r != 2 else (inter, h)
                 data.update(payload(name, *dims, 3, seed=seed_base + 3 * e + r))
                 leaves[name] = descriptor(3)
-        checkpoint(root, data, leaves)
+        leaves[name] |= low
+        checkpoint(root, data, leaves, tokens=("per_leaf_activation_precision",) if low else ())
         return data
 
     def load_moe(root, data):
@@ -1045,6 +1059,12 @@ def test_utq1_moe_content_key_plan_ids_isolate_two_models_and_fail_closed(runtim
     with pytest.raises(ValueError, match="invalid plan ID"):
         ops.pqx_utq1_moe_fwd(x, ids, rw, id_b)
     assert torch.equal(ops.pqx_utq1_moe_fwd(x, ids, rw, id_a), out_a)
+
+    # Routed experts run A16: the census shows it, and one expert leaf that declares fewer bits refuses the layer.
+    assert set(ops.utq1_activation_census(layer_a).values()) == {("bf16", "bf16")} and len(ops.utq1_activation_census(layer_a)) == 6
+    data_c = build_moe(tmp_path / "moe_c", seed_base=10, activation_bits=8, activation_format="int8")
+    with pytest.raises(ValueError, match="routed experts run A16"):
+        load_moe(tmp_path / "moe_c", data_c)
 
 
 def test_utq1_content_key_hashes_every_byte_of_large_trellis_without_sampling(
@@ -1145,3 +1165,53 @@ def test_utq1_content_key_hashes_every_byte_of_large_trellis_without_sampling(
     monkeypatch.setattr(ops, "_UTQ1_DIGEST_CHUNK_BYTES", 1024)
     assert ops._utq1_tensor_digest((t1, raw_1["proj.su"], raw_1["proj.sv"])) == d1_default
     assert ops._utq1_tensor_digest((t2, raw_2["proj.su"], raw_2["proj.sv"])) == d2_default
+
+
+def test_utq1_activation_modes_reach_the_plan_and_the_telemetry(runtime, utq_native, monkeypatch):
+    """One set of trellis bytes runs A16, A8 and A4 leaves in one stacked plan. Precision is raised, never lowered."""
+    raw = tensors(payload("proj", k=32, n=16, rate=4.0, seed=11))
+    leaf = [(raw["proj.ext.trellis"],) * 3, (raw["proj.su"],) * 3, (raw["proj.sv"],) * 3, (8,) * 3]
+
+    def plan(act, native=("bf16", "fp8_e4m3", "int8", "nvfp4"), **kw):
+        monkeypatch.setattr(ReferenceLinear, "native_formats", native)
+        return ops.prepare_utq1_linear(*leaf, act, ops.Utq1WorkspacePool(), names=("q", "k", "v"), rows=16, prefix="layer.0.qkv", **kw)
+
+    modes = "bf16", "int8", "nvfp4"
+    mixed = plan(modes)
+    assert mixed.act == dict(zip(("q", "k", "v"), modes)) and mixed.formats() == modes
+    ids = {plan(act).plan_id for act in (modes, ("bf16",) * 3, ("fp8_e4m3",) * 3, ("int8",) * 3)}
+    assert len(ids) == 4                                         # equal weights, other modes: another plan
+    raised = plan(modes, native=("bf16", "int8"))
+    monkeypatch.setattr(ReferenceLinear, "native_formats", ("bf16", "int8"))
+
+    layer = torch.nn.Module()
+    layer._pqx_utq1_plans = (raised,)
+    assert ops.utq1_activation_census(layer) == {"q": ("bf16", "bf16"), "k": ("int8", "int8"), "v": ("nvfp4", "bf16")}     # raised, and it says so
+    monkeypatch.setattr(ReferenceLinear, "native_formats", ("bf16", "fp8_e4m3", "int8", "nvfp4"))
+    layer._pqx_utq1_plans, layer._pqx_utq1_workspace = (mixed,), mixed.pool
+    assert ops.utq1_activation_census(layer) == {n: (m, m) for n, m in zip("qkv", modes)}
+    assert ops.utq1_activation_census(layer, rows=256) == {n: (m, "bf16") for n, m in zip("qkv", modes)}
+
+    def counts(handle, rows):
+        handle.pool.dispatch.clear()
+        ops.pqx_utq1_linear_fwd(torch.zeros(rows, handle.k, dtype=torch.half), handle.plan_id, handle.n, False, None)
+        return {codec: c["native"] for codec, c in handle.pool.dispatch.items()}
+
+    for rows in (1, 8, 9, 256):                                  # short calls run A16, and the counters say so
+        assert counts(mixed, rows) == {"utq1": 1, "utq1_bf16": 3}
+    assert counts(mixed, 257) == {"utq1": 1, "utq1_bf16": 1, "utq1_int8": 1, "utq1_nvfp4": 1}
+    assert counts(plan(("bf16",) * 3), 257) == {"utq1": 1}
+    raised = plan(("iu4",) * 3)                                  # a format of the other GPU runs as A16
+    assert counts(raised, 257) == {"utq1": 1, "utq1_bf16": 3}
+
+    monkeypatch.setattr(ReferenceLinear, "activation_formats", lambda self, rows=-1: ["nvfp4"] * 3)
+    with pytest.raises(RuntimeError, match="refused to demote"):
+        ops.prepare_utq1_linear(*leaf, modes, ops.Utq1WorkspacePool(), rows=16)
+    with pytest.raises(ValueError, match="head needs A16"):
+        ops.prepare_utq1_linear(*(p[:1] for p in leaf), ("int8",), ops.Utq1WorkspacePool(), rows=16, head=True)
+
+
+@pytest.mark.parametrize("bits,fmt,native", [(16, None, "bf16"), (16, "fp16", "bf16"), (8, None, "fp8_e4m3"), (8, "int8", "int8"),
+                                              (4, None, "nvfp4"), (4, "nvfp4", "nvfp4"), (4, "iu4", "iu4")])
+def test_utq1_activation_format_names(bits, fmt, native):
+    assert ops.utq1_activation_format(SimpleNamespace(activation_bits=bits, activation_format=fmt)) == native

@@ -52,7 +52,7 @@
     },
     "activationFormat": {
       "type": "string",
-      "enum": ["bf16", "fp16", "fp8_e4m3", "nvfp4"]
+      "enum": ["bf16", "fp16", "fp8_e4m3", "int8", "nvfp4", "iu4"]
     },
     "strictDtype": {
       "type": "string",

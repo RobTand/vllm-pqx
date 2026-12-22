@@ -53,7 +53,7 @@ UTQ1_CUDA_TARGETS = frozenset(("sm_80", "sm_86", "sm_89", "sm_90", "sm_120", "sm
 UTQ1_ROCM_TARGETS = frozenset(("gfx1201", "gfx1151", "gfx1100"))
 _UTQ1_METHODS = {
     "Utq1LinearPlan": ("workspace_bytes", "run_into", "columns_into", "decode_tiles_into",
-                       "resident_tensors", "info"),
+                       "resident_tensors", "info", "activation_formats"),
     "Utq1MoePlan": ("workspace_bytes", "run_into", "resident_tensors"),
 }
 
@@ -72,7 +72,8 @@ def get_utq_ext(device):
     for name, methods in _UTQ1_METHODS.items():
         cls = getattr(pqx_ext, name, None)
         if not callable(cls) or not all(callable(getattr(cls, method, None)) for method in methods):
-            raise ImportError(f"UTQ1 requires pqx_ext.{name} with {methods}")
+            missing = [method for method in methods if not callable(getattr(cls, method, None))]
+            raise ImportError(f"UTQ1 requires a newer pqx_ext: pqx_ext.{name} has no {', '.join(missing)}")
     target = getattr(pqx_ext, "utq1_target", None)
     if not callable(target):
         raise ImportError("UTQ1 requires pqx_ext.utq1_target")

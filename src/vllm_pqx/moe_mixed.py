@@ -580,6 +580,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         #   Bucket A: all-trellis experts (served by Utq1MoePlan)
         #   Bucket B: homogeneous unrotated native/bf16 experts (served by NativeFpMoePlan when installed)
         #   Bucket C: general heterogeneous / rotated / stock-delegated experts
+        ops.require_a16_experts(self.prefix, (self.shards[r, e][0] for e in self._active_experts for r in role_order))
         bucket_a = []
         bucket_b = []
         bucket_c = []
@@ -618,7 +619,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
             for idx, (e, _) in enumerate(bucket_a):
                 g2l_a[e] = idx
             g2l_a_t = _keep(layer, "g2l_utq1", torch.tensor(g2l_a, dtype=torch.long, device=device))
-            trellises, su, sv, codecs, rates, rotations = [], [], [], [], [], []
+            trellises, su, sv, codecs, rates, rotations, names = [], [], [], [], [], [], []
             codec_names = set()
             for e, local in bucket_a:
                 for role in role_order:
@@ -631,12 +632,13 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                     codecs.append(int(leaf.quant_format == QUANT_FORMAT_UTQ1))
                     rates.append(int(2 * leaf.bits_per_weight))
                     rotations.append(_ROTATION_CODES[leaf.rotation["sides"]])
+                    names.append(leaf.name)
             _, rows = ops.utq1_capture_bounds()
             self._utq_handle = ops.prepare_utq1_moe(
                 trellises, su, sv, codecs, rates, rotations, g2l_a_t,
                 self.hidden_size, self.inter_logical, self.topk,
                 self._native_activation, self.act_limit, self._utq_pool,
-                rows=rows, codecs=tuple(sorted(codec_names)), prefix=self.prefix,
+                names=names, rows=rows, codecs=tuple(sorted(codec_names)), prefix=self.prefix,
                 ep_rank=getattr(self.moe, "ep_rank", 0) or 0, ep_size=getattr(self.moe, "ep_size", 1) or 1, **identity,
             )
             ops.register_custom_ops()
@@ -758,8 +760,8 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                         _, rows = ops.utq1_capture_bounds()
                         planes = tuple(self._plane_views[role, p, local] for p in _PLANES)
                         handle = ops.prepare_utq1_linear(
-                            (planes[0],), (planes[1],), (planes[2],), (leaf.plan.k2,),
-                            self._utq_pool, rows=rows, head=False, prefix=leaf.name, **identity,
+                            (planes[0],), (planes[1],), (planes[2],), (leaf.plan.k2,), ("bf16",),
+                            self._utq_pool, names=(leaf.name,), rows=rows, head=False, prefix=leaf.name, **identity,
                         )
                         self._role_utq_handles.append(handle)
                         role_runners[role] = ("utq1", (handle, out_dim))

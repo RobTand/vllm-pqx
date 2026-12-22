@@ -533,6 +533,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
 
     def _bind_utq1_plan(self, layer, g2l):
         require(not getattr(layer, "_pqx_utq1_plans", ()), f"{self.prefix} UTQ1 requires a fresh layer binding")
+        ops.require_a16_experts(self.prefix, (self.shards[key][0] for key in self._ordered_roles))
         _outside_capture()
         param = next(p for name, p in layer.named_parameters(recurse=False)
                      if name.endswith(("_utq1_trellis", "_trellis")))
@@ -545,7 +546,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
             layer._pqx_routes = ()
             return
         g2l_tensor = _keep(layer, "g2l", torch.tensor(g2l, dtype=torch.long, device=device))
-        trellises, su, sv, codecs, rates, rotations = [], [], [], [], [], []
+        trellises, su, sv, codecs, rates, rotations, names = [], [], [], [], [], [], []
         codec_names = set()
         routes = []
         for role, e in self._ordered_roles:
@@ -560,6 +561,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
             codecs.append(int(name == QUANT_FORMAT_UTQ1))
             rates.append(int(2 * leaf.bits_per_weight))
             rotations.append(_ROTATION_CODES[leaf.rotation["sides"]])
+            names.append(leaf.name)
         sizes, rows = ops.utq1_capture_bounds()
         sidecar_sha256 = getattr(getattr(self.config, "checkpoint", None), "sidecar_sha256", "")
         tp_rank = getattr(self.moe, "tp_rank", 0)
@@ -570,7 +572,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
             trellises, su, sv, codecs, rates, rotations, g2l_tensor,
             self.hidden_size, self.inter_logical, self.topk,
             self._native_activation, self.act_limit, self._utq_pool,
-            rows=rows, codecs=tuple(sorted(codec_names)),
+            names=names, rows=rows, codecs=tuple(sorted(codec_names)),
             sidecar_sha256=sidecar_sha256, prefix=self.prefix,
             tp_rank=0 if tp_rank is None else tp_rank,
             tp_size=1 if tp_size is None else tp_size,

@@ -325,7 +325,7 @@ class PqxLinearMethod(LinearMethodBase):
         self._utq_width = 0
         self._native_runners = []
         legacy_width = 0
-        planes = []
+        planes, names = [], []
         if self._utq1:
             ops.get_utq_ext(device)
         profile = (getattr(self.config, "_hardware_profile", None) if self.config else None) or detect_hardware_profile(device)
@@ -335,7 +335,8 @@ class PqxLinearMethod(LinearMethodBase):
                 self._utq_slots.append(("utq1", self._utq_width, self._utq_width + n, None))
                 self._utq_width += n
                 if n:
-                    planes.append((*[getattr(layer, f"_pqx_{p}_{i}") for p in ("trellis", "suh", "svh")], s.plan.k2))
+                    planes.append((*[getattr(layer, f"_pqx_{p}_{i}") for p in ("trellis", "suh", "svh")], s.plan.k2, ops.utq1_activation_format(s)))
+                    names.append(s.name)
             elif s.quant_format == "bf16":
                 self._utq_slots.append(("bf16", 0, n, getattr(layer, f"_pqx_weight_{i}")))
             elif s.quant_format in NATIVE_FORMATS:
@@ -357,7 +358,7 @@ class PqxLinearMethod(LinearMethodBase):
             tp_rank = getattr(layer, "tp_rank", 0)
             tp_size = getattr(layer, "tp_size", 1)
             self._utq_handle = ops.prepare_utq1_linear(
-                *zip(*planes), self._utq_pool, rows=rows, head=self.is_lm_head,
+                *zip(*planes), self._utq_pool, names=names, rows=rows, head=self.is_lm_head,
                 sidecar_sha256=sidecar_sha256, prefix=self.prefix,
                 tp_rank=0 if tp_rank is None else tp_rank,
                 tp_size=1 if tp_size is None else tp_size,

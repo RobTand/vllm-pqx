@@ -54,9 +54,13 @@ RESERVED_MUST_UNDERSTAND_TOKENS = frozenset({
 ACTIVATION_PRECISION_BITS = (4, 8, 16)
 DEFAULT_ACTIVATION_BITS = 16
 DEFAULT_DECODE_M_THRESHOLD = 8
+# Activation formats of a UTQ1 leaf per precision. The trellis bytes are the same in every mode.
+UTQ1_ACTIVATION_FORMATS = {16: (None, "bf16", "fp16"), 8: (None, "fp8_e4m3", "int8"), 4: (None, "nvfp4", "iu4")}
 ACTIVATION_FORMAT_BITS = {
     "nvfp4": 4,  # runtime activation mode only (1x16, UE4M3 scale); never a weight format
+    "iu4": 4,  # the gfx1201 4-bit activation mode of UTQ1 leaves; never a weight format
     "fp8_e4m3": 8,
+    "int8": 8,  # activation mode of UTQ1 leaves
     "bf16": 16,
     "fp16": 16,
 }
