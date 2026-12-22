@@ -12,6 +12,7 @@ from torch.nn import functional as F
 
 from _checkpoint import configured, write
 from _utq1 import checkpoint as utq_checkpoint, decode as utq_decode, descriptor as utq_desc, payload as utq_payload, tensors as utq_tensors, weight as utq_weight
+from test_linear_and_ops import called, compile_apply, vllm_ops
 from vllm_pqx import delegate, native_dispatch, ops
 from vllm_pqx.delegate import DelegateKey, dequant_native_reference, fwht_128
 from vllm_pqx.native_dispatch import (
@@ -1737,3 +1738,34 @@ def test_bucket_b_layers_share_one_workspace(runtime, monkeypatch, tmp_path):
     pool = bound[0][0]._pqx_utq1_workspace
     assert pool is bound[1][0]._pqx_utq1_workspace is cfg._utq_pool
     assert needs == [1024, 2048] and pool.workspace_bytes() == 2048 and len(set(buffers)) == 1
+
+
+def test_native_slice_compiles_to_one_graph_that_selects_the_backend_at_run_time(runtime, vllm_ops, monkeypatch, tmp_path):
+    """One fullgraph trace of a UTQ1 + FP8 stack serves decode and both prefill routes, although vLLM drops the guards."""
+    from test_utq1_runtime import ReferenceLinear
+
+    monkeypatch.setattr(ops, "get_utq_ext", lambda device: SimpleNamespace(UTQ1_ABI_VERSION=1, Utq1LinearPlan=ReferenceLinear))
+    monkeypatch.setattr(ops, "utq1_capture_bounds", lambda: ((1, 2), 64))
+    fp8, meta, ref = _make_fp8_channel("up_proj", 128, 128, seed=611)
+    data = utq_payload("gate_proj", 128, 128, rate=4.0, seed=610) | fp8
+    utq_checkpoint(tmp_path, data, {"gate_proj": utq_desc(4.0), "up_proj": meta}, defaults=utq_desc(4.0), tokens=("native_fp8_fp4",))
+    stub = StubNativeFpModule("sm_121a")
+    with native_fp_override(stub), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
+        cfg = configured(runtime, tmp_path)
+        layer = runtime.linear.MergedColumnParallelLinear()
+        method = layer.quant_method = cfg.get_quant_method(layer, "gate_up_proj")
+        method.create_weights(layer, 128, [128, 128], 128, 256, torch.bfloat16)
+        for name, val in cfg.get_checkpoint_weight_mapper().apply(_tensors_from_payload(data).items()):
+            prefix, _, kind = name.rpartition(".")
+            p = getattr(layer, kind)
+            p.weight_loader(p, val, 0 if prefix == "gate_proj" else 1)
+        method.process_weights_after_loading(layer)
+        run, graphs = compile_apply(method, layer)
+        gen = torch.Generator().manual_seed(612)
+        for rows in (64, 4, 16):  # the first trace is a long prefill, as in a vLLM start
+            x = torch.randn((rows, 128), generator=gen, dtype=torch.bfloat16)
+            got, eager = run(x, None), method.apply(layer, x)
+            assert torch.equal(got, eager)
+            torch.testing.assert_close(got[:, 128:], (x.double() @ ref.T).bfloat16(), atol=2e-2, rtol=2e-2)
+    assert len(graphs) == 1 and called(graphs[0]).count("pqx_native_fp_linear_fwd") == 1
+    assert [call[1:] for call in stub.calls] == [(64, "auto")] * 2 + [(4, "gemv")] * 2 + [(16, "dequant_blas")] * 2

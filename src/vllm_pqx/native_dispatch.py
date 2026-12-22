@@ -43,7 +43,6 @@ class HardwareProfile:
 class NativeDispatchPlan:
     decode_backend: str  # "gemv" | "stock_vllm"
     prefill_backend: str  # "hw_fp8" | "dequant_blas" | "stock_vllm"
-    fallback_prefill_backend: str  # "dequant_blas" | "stock_vllm"
     decode_m_threshold: int
     hw_m_threshold: int
     route_kind: str  # "native"
@@ -252,7 +251,6 @@ def plan_native_dispatch(
         return NativeDispatchPlan(
             decode_backend="gemv",
             prefill_backend=prefill,
-            fallback_prefill_backend="dequant_blas",
             decode_m_threshold=profile.decode_m_threshold,
             hw_m_threshold=hw_m,
             route_kind="native",
@@ -261,7 +259,6 @@ def plan_native_dispatch(
         return NativeDispatchPlan(
             decode_backend="stock_vllm",
             prefill_backend="stock_vllm",
-            fallback_prefill_backend="stock_vllm",
             decode_m_threshold=profile.decode_m_threshold,
             hw_m_threshold=0,
             route_kind="native",
@@ -557,14 +554,6 @@ def _load_into_sublayer(sub_layer: nn.Module, tensors: dict[str, torch.Tensor], 
             param.data.copy_(value_to_load)
 
 
-def _format_for_native_fp(key: DelegateKey) -> tuple[str, str | None]:
-    if key.quant_format == "fp8_e4m3":
-        if key.weight_scale_name == "weight_scale_inv":
-            return "fp8_e4m3_block", "block"
-        return "fp8_e4m3_channel", "channel"
-    return key.quant_format, None
-
-
 class NativeSliceRunner:
     """Executes one local (K, N) native 8-bit projection with hardware-maximal dispatch."""
 
@@ -572,10 +561,7 @@ class NativeSliceRunner:
         self,
         key: DelegateKey,
         plan: NativeDispatchPlan,
-        local_k: int,
-        local_n: int,
         *,
-        native_fp_mod=None,
         weight: torch.Tensor | None = None,
         weight_scale: torch.Tensor | None = None,
         stock_layer: nn.Module | None = None,
@@ -585,53 +571,25 @@ class NativeSliceRunner:
     ):
         self.key = key
         self.plan = plan
-        self.local_k = local_k
-        self.local_n = local_n
-        self.native_fp_mod = native_fp_mod
         self.weight = weight
         self.weight_scale = weight_scale
         self.stock_layer = stock_layer
         self.stock_method = stock_method
         self.suh = suh
         self.svh = svh
-        self._fmt, self._scale_strategy = _format_for_native_fp(key)
+        self._fmt = f"{key.quant_format}_{key.scale_strategy}"
         self.route_kind = plan.route_kind
-        self.last_backend: str | None = None
 
-    def select_backend(self, m: int) -> str:
-        if self.plan.decode_backend == "stock_vllm":
-            return "stock_vllm"
-        if m <= self.plan.decode_m_threshold:
-            return self.plan.decode_backend
-        prefill = self.plan.prefill_backend
-        if prefill == "hw_fp8":
-            if m >= self.plan.hw_m_threshold and self.local_k % 16 == 0 and self.local_n % 16 == 0:
-                return "hw_fp8"
-            return self.plan.fallback_prefill_backend
-        return prefill
-
-    def apply(self, x: torch.Tensor) -> torch.Tensor:
+    def apply(self, x: torch.Tensor, kernel) -> torch.Tensor:
+        """Run the slice. ``kernel`` is ``ops``, or ``torch.ops.vllm`` while torch.compile traces the layer."""
         orig_dtype = x.dtype
         if self.suh is not None:
             x = fwht_128(x.float() * self.suh.float()).to(orig_dtype)
-        m = x.shape[0]
-        backend = self.select_backend(m)
-        self.last_backend = backend
-        if backend == "stock_vllm":
+        if self.stock_method is not None:
             y = self.stock_method.apply(self.stock_layer, x, bias=None)
         else:
-            # For HW tensor-core routes, pass backend="auto" so WS-16 applies its exact
-            # hardware/capture eligibility checks with accelerated dequant_blas fallback
-            # instead of raising on forced backend refusal (e.g., BLAS handles not prepared before graph capture).
-            call_backend = "auto" if backend == "hw_fp8" else backend
-            y = self.native_fp_mod.native_fp_linear(
-                x,
-                self.weight,
-                self.weight_scale,
-                self._fmt,
-                scale_strategy=self._scale_strategy,
-                backend=call_backend,
-            )
+            y = kernel.pqx_native_fp_linear_fwd(x, self.weight, self.weight_scale, self._fmt, self.plan.prefill_backend,
+                                                self.plan.decode_m_threshold, self.plan.hw_m_threshold)
         if self.svh is not None:
             y = (fwht_128(y.float()) * self.svh.float()).to(orig_dtype)
         return y if y.dtype == orig_dtype else y.to(orig_dtype)
@@ -648,14 +606,13 @@ def build_native_slice_runner(
     *,
     profile: HardwareProfile,
     native_registry=None,
-    native_fp_mod=None,
     prefix: str = "",
     tensors: dict[str, torch.Tensor] | None = None,
     buffer_prefix: str = "_pqx",
 ) -> NativeSliceRunner:
     """Bind one loaded native slice to pqx_ext.native_fp or stock vLLM delegation, failing closed otherwise."""
     key = spec.delegate_key
-    mod = _validate_native_fp_module(native_fp_mod) if native_fp_mod is not None else get_native_fp(device)
+    mod = get_native_fp(device)
     eff_profile = profile if (mod is not None) == profile.has_native_fp else HardwareProfile(
         arch=profile.arch,
         backend=profile.backend,
@@ -743,8 +700,6 @@ def build_native_slice_runner(
         return NativeSliceRunner(
             key,
             plan,
-            local_k,
-            local_n,
             stock_layer=sub_layer,
             stock_method=stock_method,
             suh=suh,
@@ -754,9 +709,6 @@ def build_native_slice_runner(
     return NativeSliceRunner(
         key,
         plan,
-        local_k,
-        local_n,
-        native_fp_mod=mod,
         weight=weight,
         weight_scale=scale,
         suh=suh,

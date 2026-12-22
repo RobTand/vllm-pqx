@@ -784,12 +784,12 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
 
     def _run_role(self, runner_entry, x: torch.Tensor) -> torch.Tensor:
         kind, obj = runner_entry
+        kernel = torch.ops.vllm if torch.compiler.is_compiling() else ops
         if kind == "native":
-            return obj.apply(x)
+            return obj.apply(x, kernel)
         if kind == "bf16":
             return F.linear(x, obj)
         handle, width = obj
-        kernel = torch.ops.vllm if torch.compiler.is_compiling() else ops
         return kernel.pqx_utq1_linear_fwd(x, handle.plan_id, width, False, None)
 
     def _apply_general(self, x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:

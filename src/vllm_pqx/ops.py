@@ -16,6 +16,7 @@ import torch
 from torch import Tensor
 
 from ._runtime import get_utq_ext, get_ext, get_ext_rates_ext, get_mixed_moe_ext
+from .native_dispatch import get_native_fp
 from .ring import _embedding_forward
 from .runtime_contract import SLAB_ALIGNMENT, utq1_moe_table_bytes
 from .spec_ext import (UTQ1_K2, UTQ1_MARKER, UTQ1_WEIGHT, ACTIVATION_FORMAT_BITS, UTQ1_ACTIVATION_FORMATS, DEFAULT_ACTIVATION_BITS, DEFAULT_TRELLIS_ROTATION, EXTENDED_HALF_RATES,
@@ -1023,6 +1024,23 @@ def pqx_utq1_moe_fwd(x: Tensor, ids: Tensor, weights: Tensor, plan_id: str) -> T
     return out
 
 
+def _native_fp_linear_fake(x, weight, weight_scale, fmt, prefill, decode_rows, hw_rows):
+    return x.new_empty((x.shape[0], weight.shape[0]))
+
+
+def pqx_native_fp_linear_fwd(x: Tensor, weight: Tensor, weight_scale: Tensor, fmt: str, prefill: str,
+                             decode_rows: int, hw_rows: int) -> Tensor:
+    """Run one native FP8 slice. The row count selects the backend here, at run time: vLLM drops the guards of a
+    compiled graph, so a branch in traced code would serve every batch size with the backend of the first trace."""
+    if x.shape[0] <= decode_rows:
+        backend = "gemv"
+    elif prefill == "hw_fp8" and x.shape[0] >= hw_rows and weight.shape[0] % TILE == weight.shape[1] % TILE == 0:
+        backend = "auto"  # hw_fp8, or dequant_blas when the call is not eligible (for example in graph capture)
+    else:
+        backend = "dequant_blas"
+    return get_native_fp(x.device).native_fp_linear(x, weight, weight_scale, fmt, backend=backend)
+
+
 def _resident_storages(tensors):
     seen = set()
     for tensor in tensors:
@@ -1139,6 +1157,7 @@ def register_custom_ops():
 
     for fn, fake in ((pqx_utq1_linear_fwd, _utq1_linear_fake), (pqx_utq1_columns_fwd, _utq1_columns_fake),
                      (pqx_utq1_tiles_fwd, _utq1_tiles_fake), (pqx_utq1_moe_fwd, _utq1_moe_fake),
+                     (pqx_native_fp_linear_fwd, _native_fp_linear_fake),
                      (pqx_reconstruct_fwd, reconstruct), (pqx_ring_embedding, embedding),
                      (pqx_ext_rates_fwd, ext_rates), (pqx_gemm_fwd, gemm),
                      (pqx_fp16_prefill, prefill), (pqx_int8_prefill, prefill),

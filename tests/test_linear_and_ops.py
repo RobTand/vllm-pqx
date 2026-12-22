@@ -571,7 +571,8 @@ def test_op_registration(runtime):
                                    "pqx_bf16_linear_fwd", "pqx_bf16_rescale_fwd", "pqx_bf16_unscale_fwd",
                                    "pqx_moe_bf16_prep_fwd", "pqx_moe_swiglu_clamp_fwd",
                                    "pqx_moe_weighted_reduce_bf16_fwd", "pqx_utq1_linear_fwd",
-                                   "pqx_utq1_columns_fwd", "pqx_utq1_tiles_fwd", "pqx_utq1_moe_fwd"}
+                                   "pqx_utq1_columns_fwd", "pqx_utq1_tiles_fwd", "pqx_utq1_moe_fwd",
+                                   "pqx_native_fp_linear_fwd"}
     args = tuple(t.to("meta") for t in inputs(2))
     x = args[0].bfloat16()
 
@@ -623,6 +624,10 @@ def test_op_registration(runtime):
             for hidden, want in ((0, 128), (100, 100)):
                 y = fake(meta(6, 128), meta(2, 3, dtype=torch.long), meta(2, 3), None, False, None, None, hidden)
                 assert y.shape == (2, want) and y.dtype == torch.bfloat16 and y.device.type == "meta"
+            continue
+        if name == "pqx_native_fp_linear_fwd":
+            y = fake(x, meta(100, 128, dtype=torch.float8_e4m3fn), meta(100, 1), "fp8_e4m3_channel", "hw_fp8", 8, 32)
+            assert y.shape == (2, 100) and y.dtype == torch.bfloat16 and y.device.type == "meta"
             continue
         if name == "pqx_ring_embedding":
             ids = torch.empty((2, 3), dtype=torch.long, device="meta")

@@ -375,7 +375,7 @@ class PqxLinearMethod(LinearMethodBase):
         if self._utq1:
             layer._pqx_utq1_plans = (self._utq_handle,) if self._utq_handle else ()
             layer._pqx_utq1_workspace = self._utq_pool
-            ops.register_custom_ops()
+        ops.register_custom_ops()
 
     def _layer_device(self, layer):
         for kind in ("utq1_trellis", "trellis", "weight_packed", "weight"):
@@ -639,7 +639,7 @@ class PqxLinearMethod(LinearMethodBase):
                     if not compiling and self._utq_pool is not None:
                         self._utq_pool.record(codec, "plain")
                 elif codec == "native":
-                    slots.append(extra.apply(x))
+                    slots.append(extra.apply(x, kernel))
                     if not compiling and self._utq_pool is not None:
                         self._utq_pool.record(extra.key.quant_format, extra.route_kind)
                 else:
