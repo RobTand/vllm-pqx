@@ -616,7 +616,7 @@ def build_native_slice_runner(
 ) -> NativeSliceRunner:
     """Bind one loaded native slice to pqx_ext.native_fp or stock vLLM delegation, failing closed otherwise.
 
-    ``activation_bits`` replaces the declaration of the leaf. A routed expert passes 16."""
+    ``activation_bits`` replaces the declaration of the leaf. An output head and a routed expert pass 16."""
     key = spec.delegate_key
     mod = get_native_fp(device)
     eff_profile = profile if (mod is not None) == profile.has_native_fp else HardwareProfile(

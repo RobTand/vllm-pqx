@@ -1604,6 +1604,53 @@ def test_activation_bits_bound_the_native_fp_prefill_route(runtime, tmp_path, bi
     assert [(m, backend) for _, m, backend in stub.calls] == [(64, prefill), (4, "gemv")]
 
 
+def _bind_fp8_head(runtime, path, bits=None, *, utq1_body=False):
+    """An untied, aligned 128 x 128 channel FP8 lm_head, alone or with a UTQ1 body leaf that declares A8 (the v2 token)."""
+    head, meta, ref = _make_fp8_channel("lm_head", 128, 128, seed=512)
+    body = "model.layers.0.mlp.gate_proj"
+    kwargs = dict(config=dict(tie_word_embeddings=False))
+    if bits:
+        meta = meta | dict(activation_bits=bits)
+    tokens = ["native_fp8_fp4", *_ACT_TOKENS[bits]]
+    path.mkdir()
+    if utq1_body:
+        tokens.append("per_leaf_activation_precision_v2")
+        utq_checkpoint(path, utq_payload(body, 128, 128, rate=4.0, seed=513) | head,
+                       {body: utq_desc(4.0) | dict(activation_bits=8, activation_format="fp8_e4m3"), "lm_head": meta}, tokens=tokens, **kwargs)
+    else:
+        write(path, head, extended=True, edit=lambda s: s["lm_head"].update(meta), changes=dict(must_understand=tokens), **kwargs)
+    cfg = configured(runtime, path)
+    if utq1_body:
+        cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), body)
+    layer = runtime.head()
+    layer.input_size, layer.output_size = 128, 128
+    method = layer.quant_method = cfg.get_quant_method(layer, "lm_head")
+    method.create_weights(layer, 128, [128], 128, 128, torch.bfloat16)
+    for name, val in cfg.get_checkpoint_weight_mapper().apply(_tensors_from_payload(head).items()):
+        p = getattr(layer, name.rpartition(".")[2])
+        p.weight_loader(p, val)
+    return layer, method, ref
+
+
+@pytest.mark.parametrize("bits", [None, 8])
+@pytest.mark.parametrize("utq1_body", [False, True])
+def test_untied_fp8_head_runs_a16_with_and_without_a_v2_utq1_body(runtime, tmp_path, utq1_body, bits):
+    """K, N and M = 64 are eligible for the A8 hardware prefill, but a head has the A16 floor of a routed expert. A low-bit declaration is refused."""
+    stub = StubNativeFpModule("sm_121a")
+    with native_fp_override(stub), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
+        layer, method, ref = _bind_fp8_head(runtime, tmp_path / "ckpt", bits, utq1_body=utq1_body)
+        if bits:
+            with pytest.raises(ValueError, match="output heads run A16"):
+                method.process_weights_after_loading(layer)
+            assert not layer._pqx_ready and not stub.calls
+            return
+        method.process_weights_after_loading(layer)
+        x = torch.randn((64, 128), generator=torch.Generator().manual_seed(514)).bfloat16()
+        torch.testing.assert_close(method.apply(layer, x), (x.double() @ ref.T).bfloat16(), atol=2e-2, rtol=2e-2)
+        method.apply(layer, x[:4])
+    assert stub.calls == [("fp8_e4m3_channel", 64, "dequant_blas"), ("fp8_e4m3_channel", 4, "gemv")]
+
+
 class _StockFp8:
     def __init__(self, scale_name, scale_shape, kernel):
         self.scale_name, self.scale_shape, self.kernel = scale_name, scale_shape, kernel
@@ -1650,14 +1697,14 @@ def test_installed_native_fp_with_another_abi_is_refused(module):
 
 
 def test_rocm_w8a8_retry_refuses_a_leaf_with_an_activation_contract(runtime, monkeypatch, tmp_path):
-    """The W8A8 retry has no A16 decode, so a leaf that declares its activation bits keeps the kernel error."""
+    """The W8A8 retry has no A16 decode, so a leaf that declares its activation bits and an output head keep the kernel error."""
     _stock_factory(monkeypatch, "weight_scale", (128, 1), False)
     monkeypatch.setattr(native_dispatch, "_build_stock_w8a8_fp8_channel_config",
                         lambda registry: pytest.fail("A8 retry for a leaf with an activation contract"))
     with native_fp_override(None), hardware_profile_override(profile_for_arch("gfx1201", has_native_fp=False)):
-        layer, method = _bind_fp8_leaf(runtime, tmp_path / "ckpt", _make_fp8_channel, 16)
-        with pytest.raises(ValueError, match="Failed to find a kernel"):
-            method.process_weights_after_loading(layer)
+        for layer, method, *_ in (_bind_fp8_leaf(runtime, tmp_path / "leaf", _make_fp8_channel, 16), _bind_fp8_head(runtime, tmp_path / "head")):
+            with pytest.raises(ValueError, match="Failed to find a kernel"):
+                method.process_weights_after_loading(layer)
 
 
 @pytest.mark.parametrize("low", [None, 0, 2])                # the expert whose gate declares INT8: bucket A or bucket C

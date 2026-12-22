@@ -20,7 +20,7 @@ from .linear import PqxLinearMethod
 from .native_dispatch import detect_hardware_profile, plan_native_dispatch
 from .spec import (component_names, in_component, load_and_validate_checkpoint, register_auxiliary_group,
                    validate_raw_quant_config)
-from .spec_ext import (UTQ1_WEIGHT, COMPAT_QUANT_METHOD, LEAF_TRELLIS_FORMATS, NATIVE_FORMATS,
+from .spec_ext import (UTQ1_WEIGHT, COMPAT_QUANT_METHOD, DEFAULT_ACTIVATION_BITS, LEAF_TRELLIS_FORMATS, NATIVE_FORMATS,
                        PAD_TENSOR_PREFIXES, QUANT_FORMAT_UTQ1, QUANT_METHOD, TORCH_TO_WIRE_DTYPE,
                        extract_leaf_suffix, is_pad_key, require, split_tensor_key)
 from .stacked_linear import utq1_stack_leaves, lookup_stacked_linear
@@ -681,7 +681,7 @@ class PqxConfig(QuantizationConfig):
                 if self.native._factory is not _stock_config:
                     method = self.native.get_quant_method(
                         s.delegate_key, layer, prefix, rotation=s.rotation,
-                        leaf_activation_bits=declared_activation_bits(s, self.native.tokens),
+                        leaf_activation_bits=DEFAULT_ACTIVATION_BITS if head else declared_activation_bits(s, self.native.tokens),
                     )
                 else:
                     profile = self._hardware_profile or detect_hardware_profile()

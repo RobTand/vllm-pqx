@@ -288,7 +288,7 @@ Every compliant PQX reader **MUST** perform a `must_understand` preflight **befo
 | `arbitrary_period16_mask` | No | No | Rejected | Reserved for future support. |
 | `custom_rotation` | Partial, native FP8 via wrapper, no `reconstruct_slice` for trellis | Yes, `reconstruct_slice` and `ExtRatesPlan` | Supported | The plugin uses a native wrapper, `reconstruct_slice` at strict rates or `ExtRatesPlan` at extended half rates. See §6.1 for `in_only`. |
 | `bf16_scales` | Partial, plugin factors in-range scales, no `reconstruct_slice` | Yes, both reconstruction methods support wide ranges | Supported | The plugin factors scales. Wide ranges use `reconstruct_slice` at strict rates or `ExtRatesPlan.reconstruct` at extended half rates. |
-| `native_fp8_fp4` | N/A (delegated) | N/A (delegated) | Supported | `fp8_e4m3`. |
+| `native_fp8_fp4` | N/A (delegated) | N/A (delegated) | Supported | `fp8_e4m3`. An output head and a routed expert run A16. |
 | `utq1` | No | Yes, ABI 1 | Supported on CUDA (`sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_120`, `sm_121a`) and ROCm (`gfx1201`, `gfx1151`, `gfx1100`) with a matching native build | See §5.2.1. |
 | `per_leaf_activation_precision` | N/A | N/A | Supported | Prefill runs at or above the declared bits. Decode is A16. |
 | `per_leaf_activation_precision_v2` | No | Yes, ABI 1 | Supported | Heads and routed experts are A16 only. |

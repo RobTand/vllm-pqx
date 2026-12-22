@@ -851,11 +851,11 @@ def utq1_activation_format(leaf):
     return leaf.activation_format or UTQ1_ACTIVATION_FORMATS[leaf.activation_bits][1]
 
 
-def require_a16_experts(prefix, leaves):
-    """Routed experts of each format run A16 on every route. A declaration of fewer bits is refused before any expert is bound."""
+def require_a16_role(prefix, role, leaves):
+    """Output heads and routed experts of each format run A16 on every route. A declaration of fewer bits is refused at bind."""
     for leaf in leaves:
         require(leaf.activation_bits == DEFAULT_ACTIVATION_BITS,
-                f"{prefix} routed experts run A16 activations, but {leaf.name} declares {leaf.activation_format or leaf.activation_bits}")
+                f"{prefix} {role} run A16 activations, but {leaf.name} declares {leaf.activation_format or leaf.activation_bits}")
 
 
 def prepare_utq1_linear(trellises, su, sv, k2, act, pool, *, names=(), rows, head=False,

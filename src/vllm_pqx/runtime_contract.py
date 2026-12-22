@@ -10,6 +10,7 @@ DECODE_M_THRESHOLD = 8
 HW_FP8_M_THRESHOLD = 32
 # The lowest prefill activation bits of a dense native FP8 leaf that declares none, by scale strategy. These are the
 # activations that the planner prices: W8A8 for channel scales and W8A16 for block scales. Decode is always A16.
+# An output head and a routed expert have a floor of A16 for each scale strategy (heads_and_routed_experts below).
 UNDECLARED_FP8_ACTIVATION_BITS = {"channel": 8, "block": 16}
 
 # Canonical silicon capability table (published via UTQ1_RUNTIME_CONTRACT["silicon_profiles"]).

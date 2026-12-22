@@ -579,7 +579,8 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         #   Bucket A: all-trellis experts (served by Utq1MoePlan)
         #   Bucket B: homogeneous unrotated native/bf16 experts (served by NativeFpMoePlan when installed)
         #   Bucket C: general heterogeneous / rotated / stock-delegated experts
-        ops.require_a16_experts(self.prefix, (self.shards[r, e][0] for e in self._active_experts for r in role_order))
+        ops.require_a16_role(self.prefix, "routed experts",
+                             (self.shards[r, e][0] for e in self._active_experts for r in role_order))
         bucket_a = []
         bucket_b = []
         bucket_c = []

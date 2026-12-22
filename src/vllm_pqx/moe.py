@@ -533,7 +533,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
 
     def _bind_utq1_plan(self, layer, g2l):
         require(not getattr(layer, "_pqx_utq1_plans", ()), f"{self.prefix} UTQ1 requires a fresh layer binding")
-        ops.require_a16_experts(self.prefix, (self.shards[key][0] for key in self._ordered_roles))
+        ops.require_a16_role(self.prefix, "routed experts", (self.shards[key][0] for key in self._ordered_roles))
         _outside_capture()
         param = next(p for name, p in layer.named_parameters(recurse=False)
                      if name.endswith(("_utq1_trellis", "_trellis")))

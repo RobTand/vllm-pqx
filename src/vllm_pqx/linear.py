@@ -21,6 +21,7 @@ from .native_dispatch import (
     native_placeholder_dtype,
 )
 from .spec_ext import (
+    DEFAULT_ACTIVATION_BITS,
     NATIVE_FORMATS,
     PAD_TO,
     QUANT_FORMAT_EXL3,
@@ -326,6 +327,8 @@ class PqxLinearMethod(LinearMethodBase):
         self._native_runners = []
         legacy_width = 0
         planes, names = [], []
+        if self.is_lm_head:
+            ops.require_a16_role(self.prefix, "output heads", self.leaf_specs)
         if self._utq1:
             ops.get_utq_ext(device)
         profile = (getattr(self.config, "_hardware_profile", None) if self.config else None) or detect_hardware_profile(device)
@@ -346,6 +349,7 @@ class PqxLinearMethod(LinearMethodBase):
                     runner = build_native_slice_runner(
                         s, layer, i, device, self.d, n, self.params_dtype,
                         profile=profile, native_registry=native_registry, prefix=f"{self.prefix}.slot_{i}",
+                        activation_bits=DEFAULT_ACTIVATION_BITS if self.is_lm_head else None,
                     )
                     self._native_runners.append((s.quant_format, runner))
                     self._utq_slots.append(("native", 0, n, runner))
