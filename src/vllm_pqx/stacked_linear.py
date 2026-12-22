@@ -78,6 +78,3 @@ def utq1_stack_leaves(leaves):
             n, k = dims
             result.append(replace(leaf, quant_format="bf16", in_pad=k, out_pad=n, logical_shape=(k, n)))
     return result
-
-
-normalize_stack_leaves = utq1_stack_leaves
