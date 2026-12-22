@@ -15,7 +15,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 
 from . import ops, ring
-from .delegate import NativeDelegationRegistry, _stock_config
+from .delegate import NativeDelegationRegistry, _stock_config, declared_activation_bits
 from .linear import PqxLinearMethod
 from .native_dispatch import detect_hardware_profile, plan_native_dispatch
 from .spec import (component_names, in_component, load_and_validate_checkpoint, register_auxiliary_group,
@@ -679,13 +679,9 @@ class PqxConfig(QuantizationConfig):
                 if actual != (d, n):
                     raise ValueError(f"{prefix} native shape {(d, n)} does not match {actual}")
                 if self.native._factory is not _stock_config:
-                    contract_active = (
-                        s.activation_precision_explicit
-                        or "per_leaf_activation_precision" in self.checkpoint.must_understand
-                    )
                     method = self.native.get_quant_method(
                         s.delegate_key, layer, prefix, rotation=s.rotation,
-                        leaf_activation_bits=s.activation_bits if contract_active else None,
+                        leaf_activation_bits=declared_activation_bits(s, self.native.tokens),
                     )
                 else:
                     profile = self._hardware_profile or detect_hardware_profile()

@@ -89,6 +89,13 @@ def native_executed_activation_bits(key):
     return DEFAULT_ACTIVATION_BITS
 
 
+def declared_activation_bits(leaf, tokens):
+    """The activation bits of a leaf under a per-leaf activation contract, or None when it has no contract."""
+    if leaf.activation_precision_explicit or "per_leaf_activation_precision" in tokens:
+        return leaf.activation_bits
+    return None
+
+
 class NativeDelegationRegistry:
     def __init__(self, must_understand, *, config_factory=None, decode_method_factory=None,
                  decode_m_threshold=DEFAULT_DECODE_M_THRESHOLD):

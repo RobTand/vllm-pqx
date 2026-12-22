@@ -12,7 +12,7 @@ from typing import Any
 import torch
 from torch import nn
 
-from .delegate import DelegateKey, fwht_128
+from .delegate import DelegateKey, declared_activation_bits, fwht_128
 from .runtime_contract import (
     DECODE_M_THRESHOLD,
     HW_FP4_M_THRESHOLD,
@@ -272,8 +272,11 @@ def plan_native_dispatch(
     profile: HardwareProfile,
     *,
     stock_supported: bool = False,
+    activation_bits: int | None = None,
 ) -> NativeDispatchPlan:
     """Resolve hardware-maximal decode/prefill dispatch, failing closed if unsupported.
+
+    ``activation_bits`` is the declared activation precision of the leaf: a hardware route below it is not eligible.
 
     Never silently falls back to an unquantized FP64 reference path.
     """
@@ -290,10 +293,11 @@ def plan_native_dispatch(
         fmt = key.quant_format
         # WS-16 native_fp hw_fp8_gemm_into supports fp8_e4m3_channel only;
         # block-128 FP8 and MXFP8 route prefill to dequant_blas (W8A16).
-        if fmt in ("nvfp4", "mxfp4") and hw_ok:
+        floor = activation_bits or 0
+        if fmt in ("nvfp4", "mxfp4") and hw_ok and floor <= 4:
             prefill = "hw_fp4"
             hw_m = profile.hw_fp4_m_threshold
-        elif fmt == "fp8_e4m3" and key.scale_strategy == "channel" and hw_ok:
+        elif fmt == "fp8_e4m3" and key.scale_strategy == "channel" and hw_ok and floor <= 8:
             prefill = "hw_fp8"
             hw_m = profile.hw_fp8_m_threshold
         else:
@@ -798,7 +802,9 @@ def build_native_slice_runner(
         hw_fp8_m_threshold=profile.hw_fp8_m_threshold,
         hw_fp4_m_threshold=profile.hw_fp4_m_threshold,
     )
-    plan = plan_native_dispatch(key, eff_profile, stock_supported=native_registry is not None)
+    activation_bits = declared_activation_bits(spec, native_registry.tokens if native_registry is not None else ())
+    plan = plan_native_dispatch(key, eff_profile, stock_supported=native_registry is not None,
+                                activation_bits=activation_bits)
 
     def fetch(kind: str) -> torch.Tensor | None:
         if tensors is not None:
@@ -827,7 +833,8 @@ def build_native_slice_runner(
     if plan.decode_backend == "stock_vllm":
         with _default_torch_dtype(params_dtype):
             sub_layer = _make_delegated_sublayer(local_k, local_n, params_dtype)
-            stock_method = native_registry.get_quant_method(key, sub_layer, prefix or spec.name, rotation=None)
+            stock_method = native_registry.get_quant_method(key, sub_layer, prefix or spec.name, rotation=None,
+                                                            leaf_activation_bits=activation_bits)
             cw_kwargs = (
                 {"weight_loader": sub_layer.weight_loader}
                 if _create_weights_accepts_weight_loader(stock_method.create_weights)
@@ -840,8 +847,10 @@ def build_native_slice_runner(
                     )
             except ValueError:
                 # ROCm gfx1201 stock vLLM has no W8A16 FP8 Marlin kernel; retry with dynamic per-token W8A8 FP8.
+                # W8A8 decodes at A8, so a leaf with an activation contract cannot use it.
                 if not (
-                    key.quant_format == "fp8_e4m3"
+                    activation_bits is None
+                    and key.quant_format == "fp8_e4m3"
                     and key.scale_strategy == "channel"
                     and key.weight_scale_name == "weight_scale"
                     and eff_profile.has_hw_fp8

@@ -582,6 +582,8 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         native_fp_mod = get_native_fp(device) if profile.has_native_fp else None
         native_registry = self.config.native if self.config else None
         role_order = ("w1", "w3", "w2") if self.gated else ("w1", "w2")
+        ranks = dict(tp_rank=getattr(self.moe, "tp_rank", 0) or 0, tp_size=getattr(self.moe, "tp_size", 1) or 1)
+        identity = dict(sidecar_sha256=getattr(getattr(self.config, "checkpoint", None), "sidecar_sha256", ""), **ranks)
 
         # Partition local experts into disjoint execution cohorts:
         #   Bucket A: all-trellis experts (served by Utq1MoePlan)
@@ -643,7 +645,8 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                 trellises, su, sv, codecs, rates, rotations, g2l_a_t,
                 self.hidden_size, self.inter_logical, self.topk,
                 self._native_activation, self.act_limit, self._utq_pool,
-                rows=rows, codecs=tuple(sorted(codec_names)),
+                rows=rows, codecs=tuple(sorted(codec_names)), prefix=self.prefix,
+                ep_rank=getattr(self.moe, "ep_rank", 0) or 0, ep_size=getattr(self.moe, "ep_size", 1) or 1, **identity,
             )
             ops.register_custom_ops()
 
@@ -777,7 +780,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                         planes = tuple(self._plane_views[role, p, local] for p in _PLANES)
                         handle = ops.prepare_utq1_linear(
                             (planes[0],), (planes[1],), (planes[2],), (leaf.plan.k2,),
-                            self._utq_pool, rows=rows, head=False,
+                            self._utq_pool, rows=rows, head=False, prefix=leaf.name, **identity,
                         )
                         self._role_utq_handles.append(handle)
                         role_runners[role] = ("utq1", (handle, out_dim))

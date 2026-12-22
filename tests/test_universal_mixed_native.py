@@ -1680,3 +1680,125 @@ def test_slice_a_p1_8_bucket_c_refused_at_bind_time_under_cudagraph_config(runti
             layer_ok, method_ok = _build_and_load(mixed_dir, raw_c, 2)
             method_ok.process_weights_after_loading(layer_ok)
             assert layer_ok._pqx_ready is True and len(method_ok._general_experts) == 1
+
+
+# ---------------------------------------------------------------------------
+# Consolidation seams: WS-18 activation contract and WS-20 plan identity on the WS-17 dispatch path
+# ---------------------------------------------------------------------------
+
+_ACT_TOKENS = {16: ["native_fp8_fp4"], 8: ["native_fp8_fp4", "per_leaf_activation_precision"]}
+
+
+def _bind_fp8_leaf(runtime, path, make, bits):
+    data, meta, ref = make("gate_proj", 128, 128, seed=511)
+    meta = meta | dict(activation_bits=bits, activation_format={16: "bf16", 8: "fp8_e4m3"}[bits])
+    path.mkdir()
+    write(path, data, extended=True, edit=lambda s: s["gate_proj"].update(meta), changes=dict(must_understand=_ACT_TOKENS[bits]))
+    cfg = configured(runtime, path)
+    layer = runtime.linear.ColumnParallelLinear()
+    layer.input_size, layer.output_size = 128, 128
+    method = layer.quant_method = cfg.get_quant_method(layer, "gate_proj")
+    method.create_weights(layer, 128, [128], 128, 128, torch.bfloat16)
+    for name, val in cfg.get_checkpoint_weight_mapper().apply(_tensors_from_payload(data).items()):
+        p = getattr(layer, name.rpartition(".")[2])
+        p.weight_loader(p, val)
+    return layer, method
+
+
+@pytest.mark.parametrize("bits,prefill", [(16, "dequant_blas"), (8, "auto")])
+def test_declared_activation_bits_bound_the_native_fp_prefill_route(runtime, tmp_path, bits, prefill):
+    """An A16 leaf never gets the A8 hardware FP8 prefill; an A8 leaf does. Decode is A16 for both."""
+    stub = StubNativeFpModule("sm_121a")
+    with native_fp_override(stub), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
+        layer, method = _bind_fp8_leaf(runtime, tmp_path / "ckpt", _make_fp8_channel, bits)
+        method.process_weights_after_loading(layer)
+        for rows in (64, 4):
+            method.apply(layer, torch.zeros((rows, 128), dtype=torch.bfloat16))
+    assert [(m, backend) for _, m, backend in stub.calls] == [(64, prefill), (4, "gemv")]
+
+
+class _StockFp8:
+    def __init__(self, scale_name, scale_shape, kernel):
+        self.scale_name, self.scale_shape, self.kernel = scale_name, scale_shape, kernel
+
+    def create_weights(self, layer, *args, **kwargs):
+        if not self.kernel:
+            raise ValueError("Failed to find a kernel that can implement the ScaledMM linear layer")
+        for name, shape, dtype in (("weight", (128, 128), torch.float8_e4m3fn), (self.scale_name, self.scale_shape, torch.float32)):
+            layer.register_parameter(name, torch.nn.Parameter(torch.empty(shape, dtype=dtype), requires_grad=False))
+
+    def process_weights_after_loading(self, layer):
+        pass
+
+    def apply(self, layer, x, bias=None):
+        return x
+
+
+def _stock_factory(monkeypatch, *method_args):
+    import vllm_pqx.config as config_mod
+
+    factory = lambda kind, args: SimpleNamespace(get_quant_method=lambda layer, prefix: _StockFp8(*method_args),
+                                                 apply_vllm_mapper=lambda mapper: None)
+    monkeypatch.setattr(delegate, "_stock_config", factory)
+    monkeypatch.setattr(config_mod, "_stock_config", factory)
+
+
+def test_stock_block_fp8_keeps_the_activation_contract(runtime, monkeypatch, tmp_path):
+    """Stock block FP8 runs A8: it refuses an A16 leaf at bind time, and it refuses A8 decode rows of an A8 leaf."""
+    _stock_factory(monkeypatch, "weight_scale_inv", (1, 1), True)
+    with native_fp_override(None), hardware_profile_override(profile_for_arch("sm_89", has_native_fp=False)):
+        layer, method = _bind_fp8_leaf(runtime, tmp_path / "a16", _make_fp8_block, 16)
+        with pytest.raises(RuntimeError, match="monotonic activation safety violation"):
+            method.process_weights_after_loading(layer)
+        layer, method = _bind_fp8_leaf(runtime, tmp_path / "a8", _make_fp8_block, 8)
+        method.process_weights_after_loading(layer)
+        method.apply(layer, torch.zeros((64, 128), dtype=torch.bfloat16))
+        with pytest.raises(RuntimeError, match="decode A16 activation invariant"):
+            method.apply(layer, torch.zeros((4, 128), dtype=torch.bfloat16))
+
+
+def test_rocm_w8a8_retry_refuses_a_leaf_with_an_activation_contract(runtime, monkeypatch, tmp_path):
+    """The W8A8 retry has no A16 decode, so a leaf that declares its activation bits keeps the kernel error."""
+    _stock_factory(monkeypatch, "weight_scale", (128, 1), False)
+    monkeypatch.setattr(native_dispatch, "_build_stock_w8a8_fp8_channel_config",
+                        lambda registry: pytest.fail("A8 retry for a leaf with an activation contract"))
+    with native_fp_override(None), hardware_profile_override(profile_for_arch("gfx1201", has_native_fp=False)):
+        layer, method = _bind_fp8_leaf(runtime, tmp_path / "ckpt", _make_fp8_channel, 16)
+        with pytest.raises(ValueError, match="Failed to find a kernel"):
+            method.process_weights_after_loading(layer)
+
+
+def test_mixed_moe_plan_keys_carry_the_checkpoint_identity(runtime, monkeypatch, tmp_path):
+    """Each UTQ1 plan of a mixed MoE layer has the sidecar digest, its prefix and its ranks in the plan key."""
+    from test_utq1_runtime import ReferenceLinear, ReferenceMoe
+
+    ext = SimpleNamespace(UTQ1_ABI_VERSION=1, utq1_target=lambda index: "sm_121a",
+                          Utq1LinearPlan=ReferenceLinear, Utq1MoePlan=ReferenceMoe)
+    monkeypatch.setattr(ops, "get_utq_ext", lambda device: ext)
+    monkeypatch.setattr(ops, "utq1_capture_bounds", lambda: ((1, 2), 8))
+    seen, plan_key = [], ops._utq1_plan_key
+    monkeypatch.setattr(ops, "_utq1_plan_key", lambda kind, **kw: seen.append((kind, kw)) or plan_key(kind, **kw))
+    data, leaves = {}, {}
+    for e, codecs in ((0, "uuu"), (1, "fff"), (2, "uff")):  # one expert for each of the buckets A, B and C
+        for role, codec in zip(("gate_proj", "up_proj", "down_proj"), codecs):
+            name = f"moe.experts.{e}.{role}"
+            if codec == "u":
+                data |= utq_payload(name, 128, 128, rate=4.0, seed=521 + e)
+                leaves[name] = utq_desc(4.0)
+            else:
+                part, leaves[name], _ = _make_fp8_block(name, 128, 128, seed=521 + e)
+                data |= part
+    utq_checkpoint(tmp_path, data, leaves, tokens=("native_fp8_fp4",))
+    with native_fp_override(StubNativeFpModule("sm_121a")), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
+        layer = runtime.experts(num_experts=3, topk=1)
+        layer.moe_config.hidden_dim = layer.moe_config.intermediate_size_per_partition = 128
+        layer.load_weights = lambda ws: iter(())
+        cfg = configured(runtime, tmp_path)
+        method = layer.quant_method = cfg.get_quant_method(layer, "moe.experts")
+        method.create_weights(layer, 3, 128, 128, torch.bfloat16)
+        mapped = cfg.get_checkpoint_weight_mapper().apply(_tensors_from_payload(data).items())
+        list(layer.load_weights([(k.removeprefix("moe.experts."), v) for k, v in mapped]))
+        method.process_weights_after_loading(layer)
+    assert [(kind, kw["prefix"]) for kind, kw in seen] == [("moe", "moe.experts"), ("linear", "moe.experts.2.gate_proj")]
+    assert all(kw["sidecar_sha256"] == cfg.checkpoint.sidecar_sha256 != "" for _, kw in seen)
+    assert all((kw["tp_rank"], kw["tp_size"], kw["ep_rank"], kw["ep_size"]) == (0, 1, 0, 1) for _, kw in seen[:1])
