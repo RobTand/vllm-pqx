@@ -802,7 +802,7 @@ class PqxLinearMethod(LinearMethodBase):
     def _activation_precision_contract_active(self) -> bool:
         """True when per-leaf activation precision is active for this checkpoint or layer."""
         ckpt = getattr(getattr(self, "config", None), "checkpoint", None)
-        if ckpt is not None and "per_leaf_activation_precision" in getattr(ckpt, "must_understand", ()):
+        if ckpt is not None and bool(set(getattr(ckpt, "must_understand", ())) & {"per_leaf_activation_precision", "per_leaf_activation_precision_v2"}):
             return True
         return any(
             getattr(sp, "activation_precision_explicit", hasattr(sp, "activation_bits"))

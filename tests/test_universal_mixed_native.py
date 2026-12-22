@@ -1671,7 +1671,7 @@ def test_mixed_moe_plan_keys_carry_the_checkpoint_identity(runtime, monkeypatch,
                 data |= part
     if low is not None:
         leaves[f"moe.experts.{low}.gate_proj"] |= dict(activation_bits=8, activation_format="int8")
-    utq_checkpoint(tmp_path, data, leaves, tokens=("native_fp8_fp4", *(() if low is None else ("per_leaf_activation_precision",))))
+    utq_checkpoint(tmp_path, data, leaves, tokens=("native_fp8_fp4", *(() if low is None else ("per_leaf_activation_precision_v2",))))
     with native_fp_override(StubNativeFpModule("sm_121a")), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
         layer = runtime.experts(num_experts=3, topk=1)
         layer.moe_config.hidden_dim = layer.moe_config.intermediate_size_per_partition = 128

@@ -15,11 +15,12 @@ from . import ring
 from .delegate import DelegateKey
 from .spec_ext import (
     ALLOWED_HEADER_ALIGNS, ALLOWED_TENSOR_ALIGNS, UTQ1_CODEBOOK, UTQ1_MARKER, UTQ1_WEIGHT, CODEBOOK, CODEBOOKS, COMPAT_PQX,
-    COMPAT_QUANT_METHOD, COMPAT_STRICT, DEFAULT_NATIVE_ROTATION, DEFAULT_TRELLIS_ROTATION,
+    COMPAT_QUANT_METHOD, COMPAT_STRICT, DEFAULT_ACTIVATION_BITS, DEFAULT_NATIVE_ROTATION, DEFAULT_TRELLIS_ROTATION,
     FLOAT_DTYPES, FORMAT_VERSION, HALF_MASK, LEAF_TRELLIS_FORMATS, MUL1_MULTIPLIER,
     NATIVE_FORMATS, PAD_TO, QUANT_FORMAT_UTQ1, QUANT_FORMAT_EXL3, QUANT_FORMAT_MUL1, QUANT_FORMAT_RTQ1,
     QUANT_FORMAT_RTQ2, QUANT_METHOD, QUANT_METHODS, RESERVED_MUST_UNDERSTAND_TOKENS,
-    SIDECAR_NGRAM, STRICT_DTYPES, TILE, TORCH_TO_WIRE_DTYPE, UTQ1_ACTIVATION_FORMATS, WIRE_WIDTH, extract_leaf_suffix, is_pad_key,
+    SIDECAR_NGRAM, STRICT_DTYPES, TILE, TORCH_TO_WIRE_DTYPE, UTQ1_ACTIVATION_FORMATS, UTQ1_ACTIVATION_PRECISION_TOKEN,
+    WIRE_WIDTH, extract_leaf_suffix, is_pad_key,
     native_rotation_tokens, read_header, read_metadata, require, rotation_tokens, split_tensor_key,
     valid_shape, validate_utq1_leaf, validate_extended_tokens, validate_leaf_activation_precision,
     validate_native_leaf, validate_pad_tensors,
@@ -28,7 +29,7 @@ from .spec_ext import (
 
 SUPPORTED_TOKENS = frozenset({"pad_tensors", "per_expert_mixed_k", "native_fp8_fp4",
                               "custom_rotation", "bf16_scales", "rtq1", "extended_half_rates", "utq1",
-                              "split_gate_up_k", "per_leaf_activation_precision"})
+                              "split_gate_up_k", "per_leaf_activation_precision", UTQ1_ACTIVATION_PRECISION_TOKEN})
 SIDECAR_ONLY_KEYS = frozenset({"tensor_storage", "leaf_defaults", "leaf_overrides"})
 _UTQ1_SUMMARY_KEYS = frozenset({
     "quant_method", "format_version", "compat_profile", "bits", "codebook", "must_understand", "version",
@@ -720,7 +721,10 @@ def _leaf(name, meta, q, tensors, sidecars, required, auxiliary, *, defaults=Non
         leaf.activation_bits = act_bits
         leaf.activation_format = act_fmt
         leaf.activation_precision_explicit = True
-        required.update(act_tokens)
+        if leaf.quant_format == QUANT_FORMAT_UTQ1 and act_bits < DEFAULT_ACTIVATION_BITS:
+            required.add(UTQ1_ACTIVATION_PRECISION_TOKEN)
+        else:
+            required.update(act_tokens)
     return leaf
 
 

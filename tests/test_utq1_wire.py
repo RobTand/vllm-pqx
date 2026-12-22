@@ -220,22 +220,23 @@ for path, expected in zip(sys.argv[2::2], sys.argv[3::2]):
 
 
 @pytest.mark.parametrize("declared,bits", [(dict(activation_format="fp8_e4m3"), 8), (dict(activation_format="int8", activation_bits=8), 8),
-                                            (dict(activation_format="nvfp4"), 4), (dict(activation_bits=16), 16)])
+                                            (dict(activation_format="nvfp4"), 4), (dict(activation_format="iu4"), 4), (dict(activation_bits=16), 16)])
 def test_utq1_leaf_loads_with_a_declared_activation_format(tmp_path, declared, bits):
-    tokens = ("per_leaf_activation_precision",) if bits < 16 else ()
+    tokens = ("per_leaf_activation_precision_v2",) if bits < 16 else ()
     checkpoint(tmp_path, payload("proj"), {"proj": {**descriptor(6.5), **declared}}, tokens=tokens)
     leaf = spec.load_and_validate_checkpoint(tmp_path).leaves["proj"]
     assert (leaf.activation_bits, leaf.activation_format) == (bits, declared.get("activation_format"))
-    if tokens:                                                   # a reader without the token refuses the file
-        other = tmp_path / "no_token"
-        other.mkdir()
-        checkpoint(other, payload("proj"), {"proj": {**descriptor(6.5), **declared}})
-        with pytest.raises(ValueError):
-            spec.load_and_validate_checkpoint(other)
+    if tokens:                                                   # missing token or legacy v1 token alone is refused fail-closed
+        for bad_name, bad_tokens in (("no_token", ()), ("legacy_v1_token", ("per_leaf_activation_precision",))):
+            other = tmp_path / bad_name
+            other.mkdir()
+            checkpoint(other, payload("proj"), {"proj": {**descriptor(6.5), **declared}}, tokens=bad_tokens)
+            with pytest.raises(ValueError):
+                spec.load_and_validate_checkpoint(other)
 
 
 @pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "mxfp4", "nvfp4_static", "int4", "nonsense"])
 def test_utq1_leaf_with_a_format_that_has_no_utq1_mode_is_refused_at_load(tmp_path, fmt):
-    checkpoint(tmp_path, payload("proj"), {"proj": {**descriptor(6.5), "activation_format": fmt}}, tokens=("per_leaf_activation_precision",))
+    checkpoint(tmp_path, payload("proj"), {"proj": {**descriptor(6.5), "activation_format": fmt}}, tokens=("per_leaf_activation_precision_v2",))
     with pytest.raises(ValueError, match="activation_format"):
         spec.load_and_validate_checkpoint(tmp_path)

@@ -1,6 +1,9 @@
 """UTQ1 byte and dispatch accounting for checkpoint planners (pure stdlib, zero torch)."""
 
-from .spec_ext import UTQ1_K2, LEGACY_TRELLIS_FORMATS, NATIVE_FORMATS, QUANT_FORMAT_UTQ1, TILE, require
+from .spec_ext import (
+    ACTIVATION_FORMAT_BITS, LEGACY_TRELLIS_FORMATS, NATIVE_FORMATS, QUANT_FORMAT_UTQ1, TILE,
+    UTQ1_ACTIVATION_PRECISION_TOKEN, UTQ1_K2, require,
+)
 
 NATIVE_FP_ABI_VERSION = 1
 DECODE_M_THRESHOLD = 8
@@ -135,8 +138,22 @@ UTQ1_RUNTIME_CONTRACT = {
     "codec": "utq1",
     "tile_size": TILE,
     "k2": UTQ1_K2,
-    "activation_contract": "fp16_unquantized",
+    "activation_contract": "per_leaf_prefill_activation_v2",
     "activation_dtypes": ("fp16", "bf16"),
+    "activation_precision": {
+        "capability_token": UTQ1_ACTIVATION_PRECISION_TOKEN,
+        "default_format": "bf16",
+        "format_bits": dict(ACTIVATION_FORMAT_BITS),
+        "native_targets": {
+            "sm_121a": ("bf16", "fp8_e4m3", "int8", "nvfp4"),
+            "gfx1201": ("bf16", "fp8_e4m3", "int8", "iu4"),
+        },
+        "prefill_min_rows": 257,
+        "max_k": 262144,
+        "short_or_unsupported_promotion": "bf16",
+        "heads_and_routed_experts": "a16_only",
+        "census_api": "vllm_pqx.ops.utq1_activation_census",
+    },
     "wire_payload_scope": "physical_tensor_payload",
     "leaf": {
         "trellis_bytes": "K*N*k2/16",

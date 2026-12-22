@@ -1006,7 +1006,7 @@ def test_utq1_moe_content_key_plan_ids_isolate_two_models_and_fail_closed(runtim
                 data.update(payload(name, *dims, 3, seed=seed_base + 3 * e + r))
                 leaves[name] = descriptor(3)
         leaves[name] |= low
-        checkpoint(root, data, leaves, tokens=("per_leaf_activation_precision",) if low else ())
+        checkpoint(root, data, leaves, tokens=("per_leaf_activation_precision_v2",) if low else ())
         return data
 
     def load_moe(root, data):
@@ -1215,3 +1215,14 @@ def test_utq1_activation_modes_reach_the_plan_and_the_telemetry(runtime, utq_nat
                                               (4, None, "nvfp4"), (4, "nvfp4", "nvfp4"), (4, "iu4", "iu4")])
 def test_utq1_activation_format_names(bits, fmt, native):
     assert ops.utq1_activation_format(SimpleNamespace(activation_bits=bits, activation_format=fmt)) == native
+
+
+def test_runtime_contract_declares_v2_activation_precision():
+    assert UTQ1_RUNTIME_CONTRACT["activation_contract"] == "per_leaf_prefill_activation_v2"
+    ap = UTQ1_RUNTIME_CONTRACT["activation_precision"]
+    assert ap["capability_token"] == "per_leaf_activation_precision_v2"
+    assert ap["prefill_min_rows"] == 257
+    assert ap["max_k"] == 262144
+    assert ap["census_api"] == "vllm_pqx.ops.utq1_activation_census"
+    assert ap["native_targets"]["sm_121a"] == ("bf16", "fp8_e4m3", "int8", "nvfp4")
+    assert ap["native_targets"]["gfx1201"] == ("bf16", "fp8_e4m3", "int8", "iu4")

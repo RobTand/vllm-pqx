@@ -46,10 +46,11 @@ TILE = 16
 F16_MIN_NORMAL = 2.0 ** -14
 F16_MAX = 65504.0
 M_MID = math.sqrt(F16_MAX * F16_MIN_NORMAL)
+UTQ1_ACTIVATION_PRECISION_TOKEN = "per_leaf_activation_precision_v2"
 RESERVED_MUST_UNDERSTAND_TOKENS = frozenset({
     "per_expert_mixed_k", "split_gate_up_k", "extended_half_rates", "period16_mask",
     "arbitrary_period16_mask", "custom_rotation", "native_fp8_fp4", "bf16_scales", "pad_tensors", "rtq1", "rtq2", "utq1",
-    "per_leaf_activation_precision",
+    "per_leaf_activation_precision", UTQ1_ACTIVATION_PRECISION_TOKEN,
 })
 ACTIVATION_PRECISION_BITS = (4, 8, 16)
 DEFAULT_ACTIVATION_BITS = 16
