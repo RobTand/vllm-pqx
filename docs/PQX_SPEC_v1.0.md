@@ -271,6 +271,8 @@ Every compliant PQX reader **MUST** perform a `must_understand` preflight **befo
 | `"native_fp8_fp4"` | Any leaf has `quant_format` `"fp8_e4m3"`. The token keeps its published name; v1.0 has no FP4 or MX format. |
 | `"pad_tensors"` | Any shard contains explicit padding tensors (`__pqx_pad__.*`, legacy `__exl3_pad__.*`) or `shard_alignment.pad_tensors == true`. |
 | `"utq1"` | Any leaf has `quant_format: "utq1"`. See §5.2.1 for rates, storage, and required tokens. |
+| `"per_leaf_activation_precision"` | A leaf that is not `utq1` declares `activation_bits` below 16 (§5.4). The token puts each native leaf under the contract: a native leaf without a declaration then runs A16. |
+| `"per_leaf_activation_precision_v2"` | A `utq1` leaf declares `activation_bits` below 16 (§5.2.1). The token covers `utq1` leaves only. It changes no leaf of another format. |
 | `"rtq2"` | **Reserved Phase-3 slot.** Any leaf has `quant_format == "rtq2"` (or `codebook == "rtq2"`). PQX v1.0 readers without a finalized `rtq2` decoder **MUST** reject. |
 
 #### Runtime support
@@ -288,6 +290,8 @@ Every compliant PQX reader **MUST** perform a `must_understand` preflight **befo
 | `bf16_scales` | Partial, plugin factors in-range scales, no `reconstruct_slice` | Yes, both reconstruction methods support wide ranges | Supported | The plugin factors scales. Wide ranges use `reconstruct_slice` at strict rates or `ExtRatesPlan.reconstruct` at extended half rates. |
 | `native_fp8_fp4` | N/A (delegated) | N/A (delegated) | Supported | `fp8_e4m3`. |
 | `utq1` | No | Yes, ABI 1 | Supported on CUDA (`sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_120`, `sm_121a`) and ROCm (`gfx1201`, `gfx1151`, `gfx1100`) with a matching native build | See §5.2.1. |
+| `per_leaf_activation_precision` | N/A | N/A | Supported | Prefill runs at or above the declared bits. Decode is A16. |
+| `per_leaf_activation_precision_v2` | No | Yes, ABI 1 | Supported | Heads and routed experts are A16 only. |
 | `rtq2` | No | No | Rejected | Reserved for Phase 3. |
 
 Source only: the `pqx_ext` v0.2 column reflects staged kernel source, with no wheel build, ROCm compile, or device run yet. The extension repository tracks builds and verification.
@@ -446,6 +450,15 @@ different gate and up rates in a UTQ1 MoE layer. The `utq1` token
 covers all fourteen rates: 1 to 7 bits in half steps, and 8. A reader
 without the 1 and 1.5 bit rates refuses the `bits_per_weight` of the leaf.
 Legacy tokens still apply to legacy leaves.
+
+A leaf can declare its prefill activation precision with `activation_bits`
+(4, 8 or 16) and `activation_format` (`bf16` or `fp16` for 16, `fp8_e4m3`
+or `int8` for 8, `nvfp4` or `iu4` for 4). A leaf without a declaration is
+A16. A declaration below 16 bits requires
+`per_leaf_activation_precision_v2`. A reader **MUST NOT** run fewer bits
+than the declaration. Decode is A16. A head or a routed expert **MUST NOT**
+declare fewer than 16 bits.
+
 Publish compressed release metadata in `quantization_config.json.zst`.
 Omit calibration and encoder provenance from this metadata.
 
@@ -521,6 +534,8 @@ FP8 scale conventions differ across industry tooling, so PQX v1.0 specifies the 
 | `fp8_e4m3` (block) | `.weight_scale_inv` | `[ceil(out_f/128), ceil(in_f/128)]` `F32` | **MULTIPLY** *(despite `_inv` name!)* | `w = w_fp8 * weight_scale_inv` |
 
 > **Critical invariant:** `.weight_scale_inv` in `fp8_e4m3` block quantization stores `1 / quant_scale` and is a **multiplier** during dequantization. Inverting the convention silently corrupts every output.
+
+**Activation precision.** The format does not quantize activations. A dense `fp8_e4m3` leaf without `activation_bits` can run A8 prefill when its scales are `channel`, and runs A16 when its scales are `block`. Decode is A16. A routed expert is A16 for all rows. `vllm_pqx.runtime_contract` publishes the two dense values as `undeclared_dense_prefill_min_activation_bits`.
 
 ---
 

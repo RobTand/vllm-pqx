@@ -246,7 +246,7 @@ def test_published_json_schema_includes_activation_precision_fields():
     schema_path = Path(__file__).resolve().parents[1] / "docs" / "pqx_config.schema.json"
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     defs = schema["$defs"]
-    assert "per_leaf_activation_precision" in defs["mustUnderstandToken"]["enum"]
+    assert set(defs["mustUnderstandToken"]["enum"]) == RESERVED_MUST_UNDERSTAND_TOKENS
     assert defs["activationBits"]["enum"] == [4, 8, 16]
     assert set(defs["activationFormat"]["enum"]) == set(ACTIVATION_FORMAT_BITS.keys())
     for leaf_def in ("baseLeaf", "utq1Leaf", "leafDefaults", "leafOverride"):

@@ -224,6 +224,8 @@ for path, expected in zip(sys.argv[2::2], sys.argv[3::2]):
 def test_utq1_leaf_loads_with_a_declared_activation_format(tmp_path, declared, bits):
     tokens = ("per_leaf_activation_precision_v2",) if bits < 16 else ()
     checkpoint(tmp_path, payload("proj"), {"proj": {**descriptor(6.5), **declared}}, tokens=tokens)
+    schema = Path(__file__).parents[1] / "docs" / "pqx_config.schema.json"
+    Draft202012Validator(json.loads(schema.read_text())).validate(json.loads((tmp_path / "quantization_config.json").read_text()))
     leaf = spec.load_and_validate_checkpoint(tmp_path).leaves["proj"]
     assert (leaf.activation_bits, leaf.activation_format) == (bits, declared.get("activation_format"))
     if tokens:                                                   # missing token or legacy v1 token alone is refused fail-closed

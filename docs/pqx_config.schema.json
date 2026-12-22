@@ -43,7 +43,8 @@
         "native_fp8_fp4",
         "pad_tensors",
         "rtq2",
-        "per_leaf_activation_precision"
+        "per_leaf_activation_precision",
+        "per_leaf_activation_precision_v2"
       ]
     },
     "activationBits": {
