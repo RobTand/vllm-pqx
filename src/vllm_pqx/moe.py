@@ -219,7 +219,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
                             f"{name} unsupported UTQ1 expert codec")
                 elif (s.is_ring_embedding or not s.has_mul1 or s.rotation != DEFAULT_TRELLIS_ROTATION
                       or s.quant_format not in (QUANT_FORMAT_MUL1, QUANT_FORMAT_EXL3)):
-                    raise ValueError(f"{name} expected a mul1 expert projection")
+                    raise ValueError(f"{name} expected a utq1 expert, or a legacy mul1 expert with the default rotation")
                 shards[role, e] = s, ops.wire_kinds(s, allow_extended_half=self._utq1, utq_moe=self._utq1)
             gu = shards["w1", e][0].bits_per_weight
             if self.gated and gu != shards["w3", e][0].bits_per_weight:

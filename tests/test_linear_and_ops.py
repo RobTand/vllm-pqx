@@ -74,7 +74,7 @@ def test_gemv(ext, mode, monkeypatch):
 def test_missing_wheel(monkeypatch):
     monkeypatch.setitem(sys.modules, "pqx_ext", None)
     monkeypatch.setitem(sys.modules, "exllamav3_ext", None)
-    with pytest.raises(ImportError, match="prebuilt"):
+    with pytest.raises(ImportError, match="Install the pqx_ext build"):
         ops.get_ext()
 
 

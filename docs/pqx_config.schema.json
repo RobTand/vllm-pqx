@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/RobTand/vllm-pqx/main/docs/pqx_config.schema.json",
   "title": "PQX v1.0 Quantization Configuration",
-  "description": "Validates the PQX v1.0 configuration summary and the decoded metadata sidecar with explicit or default leaf descriptors.",
+  "description": "Validates the PQX v1.0 configuration summary and the decoded metadata sidecar with explicit or default leaf descriptors. The pqx-1.0 profile holds utq1 and native fp8_e4m3 leaves. The exllamav3-1.7-strict profile and the mul1, exl3 and rtq1 formats are legacy.",
   "type": "object",
   "if": {
     "$ref": "#/$defs/hasSidecarKeys"
@@ -286,6 +286,7 @@
       }
     },
     "mul1Leaf": {
+      "description": "Legacy trellis format. The exl3 name is an alias.",
       "allOf": [
         { "$ref": "#/$defs/baseLeaf" },
         {
@@ -312,6 +313,7 @@
       "unevaluatedProperties": false
     },
     "rtq1Leaf": {
+      "description": "Legacy trellis format: mul1 at extended rates, masks, rotations and scales.",
       "allOf": [
         { "$ref": "#/$defs/baseLeaf" },
         {
@@ -542,9 +544,8 @@
     },
     "quantFormat": {
       "enum": [
-        "mul1", "exl3", "rtq1", "rtq2", "utq1", "mul1_ring",
-        "fp8_e4m3",
-        "fp16", "bf16"
+        "utq1", "fp8_e4m3", "fp16", "bf16", "mul1_ring",
+        "mul1", "exl3", "rtq1", "rtq2"
       ]
     },
     "leafDefaults": {
@@ -554,7 +555,7 @@
         "quant_format": { "$ref": "#/$defs/quantFormat" },
         "bits_per_weight": { "type": "number", "minimum": 0.5, "maximum": 32, "multipleOf": 0.0625 },
         "mul1_multiplier": { "type": "integer", "const": 2212286765 },
-        "codebook": { "enum": ["mul1", "rtq1", "rtq2", "utq1_cubic"] },
+        "codebook": { "enum": ["utq1_cubic", "mul1", "rtq1", "rtq2"] },
         "ka": { "type": "integer", "minimum": 0, "maximum": 8 },
         "period16_mask": { "type": "integer", "minimum": 0, "maximum": 65534 },
         "tile_words": { "type": "integer", "minimum": 8, "maximum": 128 },
@@ -687,7 +688,7 @@
         },
         "compat_profile": {
           "type": "string",
-          "enum": ["exllamav3-1.7-strict", "pqx-1.0"]
+          "enum": ["pqx-1.0", "exllamav3-1.7-strict"]
         },
         "bits": {
           "type": "number",
@@ -701,7 +702,7 @@
         },
         "codebook": {
           "type": "string",
-          "enum": ["mul1", "rtq1", "rtq2", "utq1_cubic"]
+          "enum": ["utq1_cubic", "mul1", "rtq1", "rtq2"]
         },
         "out_scales": {
           "type": "string",

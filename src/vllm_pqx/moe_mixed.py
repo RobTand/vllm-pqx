@@ -247,7 +247,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                 if s.quant_format in LEAF_TRELLIS_FORMATS:
                     require(
                         s.quant_format == QUANT_FORMAT_UTQ1 or (self._has_utq1 and s.has_mul1),
-                        f"{name} mixed MoE trellis expert requires utq1 or mul1/rtq1 alongside utq1",
+                        f"{name} mixed MoE trellis expert must be utq1; a legacy mul1 or rtq1 expert needs a utq1 expert in its layer",
                     )
                     kinds = ops.wire_kinds(s, allow_extended_half=True, utq_moe=True)
                     trellis_rates_by_role[role].add(s.bits_per_weight)

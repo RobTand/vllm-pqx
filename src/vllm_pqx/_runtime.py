@@ -43,7 +43,7 @@ def get_ext():
     try:
         import exllamav3_ext
     except ImportError as error:
-        raise ImportError("Install pqx_ext or the prebuilt exllamav3_ext wheel for this PyTorch build") from error
+        raise ImportError("Install the pqx_ext build for this PyTorch version") from error
     _deprecated("exllamav3_ext", "pqx_ext")
     return exllamav3_ext
 
