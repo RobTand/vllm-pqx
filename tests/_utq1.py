@@ -10,7 +10,7 @@ import torch
 from _checkpoint import descriptors, write
 
 ASSETS = Path(__file__).parent / "fixtures" / "utq1"
-RATES = (2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 8)
+RATES = (1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 8)
 DTYPES = {"I16": torch.int16, "I32": torch.int32, "F16": torch.float16,
           "BF16": torch.bfloat16, "F32": torch.float32}
 

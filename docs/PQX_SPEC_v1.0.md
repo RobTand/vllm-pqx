@@ -368,7 +368,7 @@ Let logical linear dimensions be `(in_f, out_f)` with `in_pad = ceil(in_f / 128)
 |---|---|---|---|---|
 | `mul1` *(alias `exl3`)* | Strict & `pqx-1.0` | `K ∈ {1..8} ∪ {1.5, 2.5, 3.5}` | `.trellis` *(or `.ext.trellis` inside a `per_expert_mixed_k` cohort)* `I16` `[in_pad/16, out_pad/16, 16*K]`; `.suh` `F16` `[in_pad]` *(legacy `.su` `I16` `[in_pad/16]`)*; `.svh` `F16` `[out_pad]` *(legacy `.sv` `I16` `[out_pad/16]`)*; `.mul1` `I32` `[]` (`0x83DCD12D`); opt `.bias` `F16` `[out_pad]` or `[out_f]` | Unmodified `exllamav3 1.7.4` `mul1` baseline. Stored `[in, out]`, `q256 = 256*K`. Exactly one scale per side (`suh XOR su`, `svh XOR sv`); no `.scale` or `.mcg`. New writers **SHOULD** emit `.suh`/`.svh` (legacy `.su`/`.sv` break some CPU offload paths). |
 | `rtq1` | `pqx-1.0` | `K ∈ {1..8}`, `{1.5..6.5}` half, or `period16_mask` `1/16`-bpw (`16 <= tile_words <= 128`) | **`.ext.trellis`** `I16` `[in_pad/16, out_pad/16, tile_words]`; `.suh` `F16`\|`BF16` `[in_pad]`; `.svh` `F16`\|`BF16` `[out_pad]`; `.mul1` `I32` `[]` (`0x83DCD12D`); opt `.bias` `F16`\|`BF16` `[out_pad]` or `[out_f]` | Extended `mul1` trellis with `4.5/5.5/6.5`, `period16_mask` (§5.2), `R_IN_ONLY` / `"out_only"` / `"none"` rotation (§6), and `BF16` scales. Always uses `.ext.trellis` and declares `"rtq1"` plus each applicable token. |
-| `utq1` | `pqx-1.0` | 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 8 bpw | `.ext.trellis` I16, `.utq1` I32, `.su` and `.sv` F16 or BF16, optional `.bias` | Cubic codebook and 16-aligned dimensions (§5.2.1). |
+| `utq1` | `pqx-1.0` | 1 to 7 bpw in half steps, and 8 bpw (§5.2.1) | `.ext.trellis` I16, `.utq1` I32, `.su` and `.sv` F16 or BF16, optional `.bias` | Cubic codebook and 16-aligned dimensions (§5.2.1). |
 | `rtq2` | `pqx-1.0` *(reserved Phase 3)* | Defined by future `rtq2` spec | **`.ext.trellis`** `I16` `[in_pad/16, out_pad/16, tile_words]`; **`.rtq2`** `I32` `[]` *(not `.mul1`)*; scales/bias per future spec | Reserved slot for a future codebook family distinct from `mul1`. **MUST** declare `"rtq2"` in `must_understand`. No `rtq2` decode math is finalized in v1.0; v1.0 readers **MUST** fail closed. |
 | `mul1_ring` *(embed)* | Strict *(omitted `quant_format`)* & `pqx-1.0` | `K ∈ {1..8}` int | `.trellis` `I16` `[vocab, G * (1 + 16 * K)]` where `G = ceil(H / 256)`; `.signs` `F16` `[G, 256]` | Per 256-dim group `g`: first `I16` is the `F16` group scale; `group = signs[g] * H_256(mul1_decode(states) * scale)`. Not supported by `transformers` `Exl3HfQuantizer`. |
 | `mul1_ring` *(PLE / n-gram)* | Strict *(omitted `quant_format`)* & `pqx-1.0` | `K ∈ {1..8}` int; `0 < dim <= 256`, `dim % 16 == 0` | `.trellis` *(or physically adjacent `.shard_N.trellis`)* `I16` `[rows, 1 + dim * K / 16]`; `.head_bias` `F16` `[H_n, dim]`; `.head_offsets` `I64` `[H_n]`; `.head_vocab_sizes` `I64` `[H_n]`; `.layer_multipliers` `I64` `[L_n]` | Stored in `ngram_embedding.safetensors` (§2.1; selected by `.trellis` suffix — plain `BF16` PLE uses `.weight`). Word 0 of each row is the `F16` row scale. Sidecar `__metadata__` (§5.3). |
@@ -443,7 +443,9 @@ Declare `utq1` and `custom_rotation` in `must_understand`. Add
 `bf16_scales` for BF16 scales. Add `per_expert_mixed_k` for different
 rates in one expert projection cohort, and `split_gate_up_k` for
 different gate and up rates in a UTQ1 MoE layer. The `utq1` token
-covers all twelve rates. Legacy tokens still apply to legacy leaves.
+covers all fourteen rates: 1 to 7 bits in half steps, and 8. A reader
+without the 1 and 1.5 bit rates refuses the `bits_per_weight` of the leaf.
+Legacy tokens still apply to legacy leaves.
 Publish compressed release metadata in `quantization_config.json.zst`.
 Omit calibration and encoder provenance from this metadata.
 

@@ -82,7 +82,7 @@ def test_bf16_wire_and_schema(tmp_path, rate):
     assert not validator.is_valid(bad)
 
 
-@pytest.mark.parametrize("case", ["rate", "bool_rate", "marker", "marker_shape", "legacy_alias", "legacy_marker",
+@pytest.mark.parametrize("case", ["rate", "low_rate", "bool_rate", "marker", "marker_shape", "legacy_alias", "legacy_marker",
                                   "alias_scale", "sign_dtype", "mismatched_scale", "bias_dtype", "bias_shape",
                                   "missing_rotation", "rotation_defaults", "bad_rotation", "padded", "mask",
                                   "unknown_token", "duplicate_token", "missing_token", "stripped", "extra_field",
@@ -92,8 +92,8 @@ def test_bad_utq1_rejected_before_mapping(tmp_path, case):
     leaf = descriptor(6.5)
     data = payload("proj")
     changes = {}
-    if case in ("rate", "bool_rate"):
-        leaf["bits_per_weight"] = 7.5 if case == "rate" else True
+    if case in ("rate", "low_rate", "bool_rate"):
+        leaf["bits_per_weight"] = {"rate": 7.5, "low_rate": 0.5, "bool_rate": True}[case]
     if case == "marker" or case == "excluded_bypass":
         data["proj.utq1"] = ("I32", [], b"ATG2")
     if case == "excluded_bypass":

@@ -721,6 +721,23 @@ def test_runtime_contract_numeric_tables_and_stack_eligibility():
     assert legacy_stack_rescale_buffer_bytes(128, has_legacy_peak=True) == 1028
 
 
+@pytest.mark.parametrize("rate", [1, 1.5])
+def test_sub_2_bit_leaf_binds_natively_with_zero_resident_delta(runtime, utq_native, tmp_path, rate):
+    k, n, k2 = 64, 48, int(2 * rate)
+    data = payload("proj", k=k, n=n, rate=rate)
+    checkpoint(tmp_path, data, {"proj": descriptor(rate)})
+    layer = runtime.linear.ColumnParallelLinear()
+    layer.tp_size, layer.tp_rank = 1, 0
+    method = load_linear(runtime, tmp_path, layer, "proj", data, k=k, widths=[n], ids={"proj": None})
+    raw = tensors(data)
+    x = torch.arange(2 * k, dtype=torch.float16).view(2, k) / 16
+    want = (x.float() @ weight(raw["proj.ext.trellis"], raw["proj.su"], raw["proj.sv"], k2)).half()
+    assert torch.equal(method.apply(layer, x), want)
+    resident = sum(t.untyped_storage().nbytes() for t in ops.resident_tensors(layer))
+    assert resident - utq1_leaf_bytes(k, n, k2) == 0 and resident == k * n * k2 // 16 + 2 * (k + n)
+    assert ops.utq1_route_census(layer) == {"utq1": {"native": 1, "fallback": 0, "plain": 0}}
+
+
 def test_pure_utq1_fuses_bias_eager_and_compiled(runtime, utq_native, vllm_ops, tmp_path):
     k, n = 32, 48
     data = payload("proj", k=k, n=n, rate=4.0)

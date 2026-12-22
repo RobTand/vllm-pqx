@@ -801,7 +801,7 @@ def _utq1_operands(trellises, su, sv, k2):
     for b, u, v, rate in zip(trellises, su, sv, k2):
         require(all(t.device == device and t.is_contiguous() and not t.is_neg() and not t.is_conj()
                     and t.data_ptr() % 16 == 0 for t in (b, u, v)), "UTQ1 invalid native weight storage")
-        require(rate in (*UTQ1_K2, 2, 3) and u.ndim == v.ndim == 1 and u.numel() > 0 and v.numel() > 0
+        require(rate in UTQ1_K2 and u.ndim == v.ndim == 1 and u.numel() > 0 and v.numel() > 0
                 and u.numel() % TILE == v.numel() % TILE == 0
                 and b.shape == (u.numel() // TILE, v.numel() // TILE, 8 * rate)
                 and b.dtype == torch.int16 and u.dtype == v.dtype and u.dtype in (torch.half, torch.bfloat16),
