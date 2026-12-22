@@ -124,7 +124,6 @@ SILICON_PROFILES = {
 }
 
 SLAB_ALIGNMENT = 256
-SHARED_SLAB_BYTES = 128 * 1024 * 1024
 MAX_UTQ1_PLAN_LEAVES = 4
 LEGACY_LINEAR_RESIDENT_MARKER_BYTES = 4
 _LEGACY_CODEC_ALIASES = frozenset((*LEGACY_TRELLIS_FORMATS, "mul1"))
@@ -165,8 +164,8 @@ UTQ1_RUNTIME_CONTRACT = {
                 "bytes_per_global_expert": 8,
             },
         },
-        "slab": {"slot_alignment": SLAB_ALIGNMENT, "base_slack_per_allocation": SLAB_ALIGNMENT,
-                 "shared_limit": SHARED_SLAB_BYTES,
+        "slab": {"slot_alignment": SLAB_ALIGNMENT, "base_slack_per_allocation": 0,
+                 "slabs_per_layer": 1,
                  "order": ("local_expert_id", "gate_up_down", "trellis_su_sv")},
         "empty_rank_bytes": 0,
         "native_experts_admitted": True,
@@ -296,22 +295,6 @@ def aligned_slab_slot(size):
     return -(-size // SLAB_ALIGNMENT) * SLAB_ALIGNMENT
 
 
-def moe_slab_capacity(remaining, need, shared_limit):
-    return max(min(remaining, shared_limit), need)
-
-
 def utq1_moe_slab_bytes(plane_sizes):
-    """Compute full backing storage from ordered, unaligned plane byte lengths."""
-    slots = [aligned_slab_slot(size) for size in plane_sizes]
-    remaining = sum(n for n in slots if n <= SHARED_SLAB_BYTES)
-    total = free = 0
-    for need in slots:
-        if need > SHARED_SLAB_BYTES:
-            total += need + SLAB_ALIGNMENT
-            continue
-        if need > free:
-            free = moe_slab_capacity(remaining, need, SHARED_SLAB_BYTES)
-            total += free + SLAB_ALIGNMENT
-        free -= need
-        remaining -= need
-    return total
+    """Compute exact single-slab backing storage from ordered, unaligned plane byte lengths."""
+    return sum(aligned_slab_slot(size) for size in plane_sizes)

@@ -400,7 +400,7 @@ def test_moe_native_binding_routes_and_resident_inventory(runtime, utq_native, t
                 k, n = (i // tp, h) if r == 2 else (h, i // tp)
                 plane_sizes.extend((k * n * k2 // 16, 2 * k, 2 * n))
         # Check independently from the resident tensors and the native table implementation.
-        expected = sum(((size + 255) // 256) * 256 for size in plane_sizes) + 256
+        expected = sum(((size + 255) // 256) * 256 for size in plane_sizes)
         assert utq1_moe_slab_bytes(plane_sizes) == expected
         expected += 48 * e_local * 3 + 4 * e_local + 16
         assert utq1_moe_table_bytes(e_local, 3, 2) == 48 * e_local * 3 + 4 * e_local + 16

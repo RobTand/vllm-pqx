@@ -12,8 +12,7 @@ from vllm.model_executor.utils import set_weight_attrs
 
 from . import ops
 from ._runtime import env_with_fallback, recommend_moe_backend
-from .runtime_contract import (SHARED_SLAB_BYTES as _MOE_SLAB_BYTES, SLAB_ALIGNMENT as _MOE_SLAB_ALIGN,
-                               aligned_slab_slot, moe_slab_capacity)
+from .runtime_contract import SLAB_ALIGNMENT as _MOE_SLAB_ALIGN, aligned_slab_slot
 from .spec_ext import (UTQ1_WEIGHT, DEFAULT_TRELLIS_ROTATION, PAD_TO, QUANT_FORMAT_UTQ1, QUANT_FORMAT_EXL3,
                        QUANT_FORMAT_MUL1, QUANT_FORMAT_RTQ1, TILE, require)
 from .tp_spans import require_tp
@@ -46,37 +45,35 @@ def _keep(layer, name, tensor):
 
 
 class _MoESlabArena:
-    """Carve 256 B aligned expert planes from a few device slabs instead of one tensor per plane.
+    """Carve 256 B aligned expert planes from one exact device slab per MoE layer.
 
-    A shared slab holds at most _MOE_SLAB_BYTES. A larger plane gets its own slab of its exact size,
-    and the open shared slab stays open for the planes that follow. The last shared slab holds only
-    the planned remainder of the shared planes. The layer keeps each slab as a non-persistent buffer."""
+    Allocates a single contiguous uint8 buffer sized to the exact sum of aligned plane slots
+    (0 B base slack, no 128 MiB chunk cap, 0 B tail fragmentation). On CUDA/HIP PyTorch's caching
+    allocator guarantees >= 512 B base alignment, verified fail-closed against _MOE_SLAB_ALIGN.
+    The layer keeps the slab as a non-persistent buffer."""
 
     def __init__(self, layer, sizes):
         """sizes: the aligned byte size of each plane the loaders will request."""
-        self.layer, self.count, self.slab, self.offset, self.end = layer, 0, None, 0, 0
-        self.remaining = sum(n for n in sizes if n <= _MOE_SLAB_BYTES)
+        self.layer, self.total, self.slab, self.offset = layer, sum(sizes), None, 0
 
-    def _new_slab(self, cap, device):
-        slab = torch.empty(cap + _MOE_SLAB_ALIGN, dtype=torch.uint8, device=device)
-        self.layer.register_buffer(f"_pqx_moe_slab_{self.count}", slab, persistent=False)
-        self.count += 1
-        return slab, -slab.data_ptr() % _MOE_SLAB_ALIGN
+    def _alloc_slab(self, device):
+        slab = torch.empty(self.total, dtype=torch.uint8, device=device)
+        require(device.type != "cuda" or slab.data_ptr() % _MOE_SLAB_ALIGN == 0,
+                "MoE slab base pointer is not 256 B aligned on CUDA")
+        self.layer.register_buffer("_pqx_moe_slab_0", slab, persistent=False)
+        return slab
 
     def __call__(self, shape, dtype, device):
         nbytes = math.prod(shape) * dtype.itemsize
         need = aligned_slab_slot(nbytes)
-        if need > _MOE_SLAB_BYTES:
-            slab, start = self._new_slab(need, device)
+        if self.slab is None:
+            self.slab = self._alloc_slab(device)
         else:
-            if self.slab is None or self.slab.device != device or self.offset + need > self.end:
-                cap = moe_slab_capacity(self.remaining, need, _MOE_SLAB_BYTES)
-                self.slab, self.offset = self._new_slab(cap, device)
-                self.end = self.offset + cap
-            slab, start = self.slab, self.offset
-            self.offset += need
-            self.remaining -= need
-        return slab[start:start + nbytes].view(dtype).view(shape)
+            require(self.slab.device == device, "MoE slab planes must share one device")
+        require(self.offset + need <= self.total, "MoE slab allocation exceeds planned size")
+        start = self.offset
+        self.offset += need
+        return self.slab[start:start + nbytes].view(dtype).view(shape)
 
 
 def _encode_rdna_rate(k):

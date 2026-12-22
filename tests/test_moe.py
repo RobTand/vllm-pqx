@@ -776,7 +776,8 @@ def slab_owners(layer, method):
         start = view.data_ptr()
         end = start + view.numel() * view.element_size()
         hits = [i for i, b in enumerate(slabs) if b.data_ptr() <= start and end <= b.data_ptr() + b.numel()]
-        assert len(hits) == 1 and start % 256 == 0 and view.is_contiguous(), key
+        assert len(hits) == 1 and (start - slabs[hits[0]].data_ptr()) % 256 == 0 and view.is_contiguous(), key
+        assert view.device.type != "cuda" or start % 256 == 0, key
         assert view.untyped_storage().data_ptr() == slabs[hits[0]].untyped_storage().data_ptr()
         assert getattr(layer, "_pqx_moe_{}_{}_{}".format(*key)) is view
         owners.setdefault(hits[0], []).append((start, end, key))
@@ -813,8 +814,8 @@ def test_slab_arena(runtime, kernels, case):
     roles = ("w1", "w2") if legacy else ("w1", "w3", "w2")
     assert method._plane_views.keys() == {(r, p, i) for r in roles for p in PLANES for i in range(2)}
     slabs, owners = slab_owners(layer, method)
-    # One slab sized to the planned bytes, with no tail beyond the alignment pad.
-    assert len(slabs) == 1 and slabs[0].numel() == 256 + sum(aligned(e - s) for s, e, _ in owners[0])
+    # One exact slab sized to the planned bytes, with 0 B base slack and no tail.
+    assert len(slabs) == 1 and slabs[0].numel() == sum(aligned(e - s) for s, e, _ in owners[0])
     check_tables(method)
 
 
@@ -832,33 +833,21 @@ def test_slab_buffer_count(runtime, kernels):
     assert len(dict(layer.named_buffers())) == len(dict(small.named_buffers()))
 
 
-@pytest.mark.parametrize("limit", [4096, 1024])
-def test_slab_chunks(runtime, kernels, monkeypatch, limit):
-    from vllm_pqx import moe
-
-    monkeypatch.setattr(moe, "_MOE_SLAB_BYTES", limit)
-    layer = runtime.experts()
-    method = make_method(layer)
-    load(layer, method)
+def test_single_exact_slab_no_chunk_cap(runtime, kernels):
+    """One exact slab per MoE layer holds all expert planes with 0 B base slack and 0 B tail fragmentation."""
+    layer = runtime.experts(32)
+    rates = UNIFORM * 16
+    method = make_method(layer, rates)
+    load(layer, method, rates)
     slabs, owners = slab_owners(layer, method)
-    assert len(slabs) > 1 and sorted(owners) == list(range(len(slabs)))
+    assert len(slabs) == 1 and list(owners) == [0]
+    spans = owners[0]
+    used = sum(aligned(e - s) for s, e, _ in spans)
+    assert slabs[0].numel() == used
     trellis = torch.arange(3072, dtype=torch.int32).short().view(8, 8, 48)
     scale = torch.arange(129, dtype=torch.half)[1:]
-    shared = []
-    for i, spans in owners.items():
-        cap, used = slabs[i].numel() - 256, sum(aligned(e - s) for s, e, _ in spans)
-        # No slab has unused bytes beyond the alignment pad.
-        assert cap == used
-        if any(key[1] == "trellis" for _, _, key in spans):
-            # A 6144 B plane exceeds the slab size and gets a dedicated slab of its exact size.
-            assert len(spans) == 1 and used == 6144
-        else:
-            shared.append(used)
-        for _, _, key in spans:
-            assert torch.equal(method._plane_views[key], trellis if key[1] == "trellis" else scale)
-    # The twelve 256 B scale planes arrive between the large planes and still fill the fewest shared slabs.
-    assert sum(shared) == 12 * 256 and len(shared) == -(-12 * 256 // limit)
-    assert all(used <= limit for used in shared)
+    for _, _, key in spans:
+        assert torch.equal(method._plane_views[key], trellis if key[1] == "trellis" else scale)
     check_tables(method)
 
 
@@ -943,10 +932,12 @@ def rdna(kernels):
         assert (g_bias, u_bias, d_bias, cb_gu, cb_d) == (None, None, None, 2, 2)
         assert (act_limit, act_limit2) == (kernels.act_limit, 0.0)
         assert (min_expert, max_expert) == (0, experts) and sel.shape == weights.shape == (len(y), sel.shape[1])
+        base_ptr = int(gu_trellis[0].item())
+        ptr_align = 256 if y.device.type == "cuda" else 64
         for tables, count in (((gu_trellis, gu_suh, gu_svh), n_proj * experts), ((d_trellis, d_suh, d_svh), experts)):
             for t in tables:
                 assert t.dtype == torch.long and t.is_contiguous() and len(t) == count
-                assert all(p and p % 256 == 0 for p in t.tolist())
+                assert all(p and p % ptr_align == 0 and (p - base_ptr) % 256 == 0 for p in t.tolist())
         assert len(yh) >= n_proj * slots and len(gu) >= n_proj * slots and min(len(a_had), len(out)) >= slots
         assert yh.shape[1] == out.shape[1] and gu.shape[1] == a_had.shape[1] and y.shape[1] <= yh.shape[1]
         assert out_dst.shape == y.shape and out_dst.data_ptr() % 16 == 0
