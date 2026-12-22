@@ -173,8 +173,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         self.leaves, self.shards = expert_leaves, {}
         self._has_utq1 = any(s.quant_format == QUANT_FORMAT_UTQ1 for s in expert_leaves.values())
         self._has_native = any(s.quant_format in NATIVE_FORMATS for s in expert_leaves.values())
-        self._utq_pool = (config._utq_pool if config else ops.Utq1WorkspacePool()) if self._has_utq1 else None
-        self._native_ws_pool = ops.Utq1WorkspacePool()
+        self._utq_pool = config._utq_pool if config else ops.Utq1WorkspacePool()  # one scratch per (device, stream) for every layer and bucket
         self.global_num_experts = moe.num_experts
         self.local_num_experts = moe.num_local_experts
         self.topk = moe.experts_per_token
@@ -562,8 +561,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         self._role_utq_handles = []
         layer._pqx_utq1_plans = ()
         layer._pqx_native_fp_plans = ()
-        if self._has_utq1:
-            layer._pqx_utq1_workspace = self._utq_pool
+        layer._pqx_utq1_workspace = self._utq_pool
 
         if not self.local_num_experts:
             self._ready = layer._pqx_ready = True
@@ -701,10 +699,10 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                 g2l=g2l_b_t,
             )
             layer._pqx_native_fp_plans = (self._native_fp_plan,)
-            # P0-3: reserve capture-bound workspace on the stream-keyed workspace pool before capture.
+            # P0-3: reserve capture-bound workspace on the shared stream-keyed workspace pool before capture.
             _, max_rows = ops.utq1_capture_bounds()
             cap_bytes = max(int(self._native_fp_plan.workspace_bytes(max_rows, self.topk)), 512)
-            self._native_ws_pool.reserve(device, cap_bytes)
+            self._utq_pool.reserve(device, cap_bytes)
             # Release superseded staging buffers and drop dict references so zero duplicate storage persists.
             for _, local in bucket_b:
                 if self.gated:
@@ -854,7 +852,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         else:
             backend = "auto"
         need = max(int(self._native_fp_plan.workspace_bytes(bsz, self.topk)), 512)
-        work = self._native_ws_pool.workspace(x, need, capturing=capturing)
+        work = self._utq_pool.workspace(x, need, capturing=capturing)
         out = x.new_zeros((bsz, self.hidden_size))
         self._native_fp_plan.run_into(x, topk_ids, topk_weights, out, work, backend=backend)
         return out

@@ -89,6 +89,7 @@ class StubNativeFpMoePlan:
 
     def run_into(self, x, topk_ids, topk_weights, out, work, *, backend="auto"):
         self.calls.append((x.shape[0], backend))
+        self.work = work
         bsz, hidden = x.shape
         acc = torch.zeros((bsz, hidden), dtype=torch.float64, device=x.device)
         for row in range(bsz):
@@ -912,10 +913,10 @@ def test_p0_3_and_p1_8_stream_workspace_pool_and_capture_guards(runtime, tmp_pat
         assert method._native_fp_plan.calls == [], "apply() must refuse Bucket C capture before running Bucket B"
         # Call Bucket B directly under capture: must force backend="decode" and leave eager pool untouched.
         method._native_fp_plan.calls.clear()
-        method._native_ws_pool._eager.clear()
+        method._utq_pool._eager.clear()
         method._apply_native_fp_plan(x, ids, w)
         assert method._native_fp_plan.calls == [(4, "decode")]
-        assert len(method._native_ws_pool._eager) == 0
+        assert len(method._utq_pool._eager) == 0
 
 
 def test_p1_2_and_p1_5_exact_zero_byte_resident_reconciliation(runtime, tmp_path):
@@ -1692,3 +1693,47 @@ def test_mixed_moe_plan_keys_carry_the_checkpoint_identity(runtime, monkeypatch,
     assert [(kind, kw["prefix"]) for kind, kw in seen] == [("moe", "moe.experts"), ("linear", "moe.experts.2.gate_proj")]
     assert all(kw["sidecar_sha256"] == cfg.checkpoint.sidecar_sha256 != "" for _, kw in seen)
     assert all((kw["tp_rank"], kw["tp_size"], kw["ep_rank"], kw["ep_size"]) == (0, 1, 0, 1) for _, kw in seen[:1])
+
+
+# ---------------------------------------------------------------------------
+# PR #20 review: shared scratch, compiled native linears and the undeclared activation precision
+# ---------------------------------------------------------------------------
+
+def _load_one_expert_layers(runtime, cfg, data, topk_by_prefix):
+    """Load a one-expert 128 x 128 MoE layer for each prefix, all from one config: [(layer, method)]."""
+    layers = {prefix: runtime.experts(num_experts=1, topk=topk) for prefix, topk in topk_by_prefix.items()}
+    for prefix, layer in layers.items():
+        layer.moe_config.hidden_dim = layer.moe_config.intermediate_size_per_partition = 128
+        layer.load_weights = lambda ws: iter(())
+        layer.quant_method = cfg.get_quant_method(layer, prefix)
+        layer.quant_method.create_weights(layer, 1, 128, 128, torch.bfloat16)
+    mapped = list(cfg.get_checkpoint_weight_mapper().apply(_tensors_from_payload(data).items()))
+    for prefix, layer in layers.items():
+        list(layer.load_weights([(k.removeprefix(prefix + "."), v) for k, v in mapped if k.startswith(prefix + ".")]))
+    return [(layer, layer.quant_method) for layer in layers.values()]
+
+
+def test_bucket_b_layers_share_one_workspace(runtime, monkeypatch, tmp_path):
+    """Two Bucket B layers of one model run in one buffer of the larger need, not in one buffer for each layer."""
+    data, leaves = {}, {}
+    for i, prefix in enumerate(("a.experts", "b.experts")):
+        for j, role in enumerate(("gate_proj", "up_proj", "down_proj")):
+            part, leaves[f"{prefix}.0.{role}"], _ = _make_fp8_channel(f"{prefix}.0.{role}", 128, 128, seed=600 + 3 * i + j)
+            data |= part
+    write(tmp_path, data, extended=True, edit=lambda s: [s[k].update(v) for k, v in leaves.items()],
+          changes=dict(must_understand=["native_fp8_fp4"]))
+    monkeypatch.setattr(ops, "utq1_capture_bounds", lambda: ((), 64))
+    with native_fp_override(StubNativeFpModule("sm_121a")), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
+        cfg = configured(runtime, tmp_path)
+        bound = _load_one_expert_layers(runtime, cfg, data, {"a.experts": 1, "b.experts": 2})
+        for layer, method in bound:
+            method.process_weights_after_loading(layer)
+        needs, buffers = [], []
+        for layer, method in bound:
+            shape = (64, method.topk)
+            method.apply(layer, torch.zeros((64, 128), dtype=torch.bfloat16), torch.ones(shape), torch.zeros(shape, dtype=torch.int64))
+            needs.append(method._native_fp_plan.workspace_bytes(*shape))
+            buffers.append(method._native_fp_plan.work.data_ptr())
+    pool = bound[0][0]._pqx_utq1_workspace
+    assert pool is bound[1][0]._pqx_utq1_workspace is cfg._utq_pool
+    assert needs == [1024, 2048] and pool.workspace_bytes() == 2048 and len(set(buffers)) == 1
