@@ -1,0 +1,256 @@
+# vllm-pqx release: build, verify, publish to PyPI via OIDC, attach to a GitHub Release.
+#
+# TRIGGER: tag pushes matching `v*` ONLY. There is deliberately no
+# `push: branches:` and no `release:` trigger, so this file is safe to merge
+# before the PyPI project exists — merging it, or any later commit to main, can
+# never attempt an upload.
+#
+# ROUTING: a PEP 440 pre-release tag (v0.1.0rc1, v0.1.0a1, ...) publishes to
+# TestPyPI (`testpypi` environment); a final version publishes to PyPI (`pypi`
+# environment).
+#
+# AUTH: Trusted Publishing (OIDC). No API token, no repository secret.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build + verify tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      environment: ${{ steps.meta.outputs.environment }}
+      repository_url: ${{ steps.meta.outputs.repository_url }}
+      project_url: ${{ steps.meta.outputs.project_url }}
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      CUDA_VISIBLE_DEVICES: ""
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
+      TORCH_NUM_THREADS: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Tag commit must be on main
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "${GITHUB_SHA}^{commit}" "origin/main^{commit}" || {
+            echo "release tag ${GITHUB_REF_NAME} at ${GITHUB_SHA} is not on main" >&2
+            exit 1
+          }
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install build and test tooling
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir --upgrade pip build twine packaging
+          python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install --no-cache-dir pytest pytest-xdist jsonschema numpy safetensors zstandard
+
+      - name: Build sdist and wheel
+        run: |
+          set -euo pipefail
+          python -m build
+          python -m twine check --strict dist/*
+
+      - name: Audit wheel metadata, entry point, licenses, and sdist
+        run: |
+          set -euo pipefail
+          python -I - <<'PY'
+          import glob, tarfile, zipfile
+          from email import policy
+          from email.parser import BytesParser
+          from pathlib import Path
+
+          sdists = sorted(glob.glob("dist/*.tar.gz"))
+          wheels = sorted(glob.glob("dist/*.whl"))
+          assert len(sdists) == 1 and len(wheels) == 1, (sdists, wheels)
+
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              names = tf.getnames()
+          for suffix in ("/LICENSE", "/THIRD_PARTY_NOTICES.md", "/README.md", "/pyproject.toml"):
+              assert any(n.endswith(suffix) for n in names), f"sdist missing {suffix}"
+
+          with zipfile.ZipFile(wheels[0]) as whl:
+              members = whl.namelist()
+              infos = sorted({n.split("/")[0] for n in members if n.split("/")[0].endswith(".dist-info")})
+              assert len(infos) == 1 and infos[0].startswith("vllm_pqx-"), infos
+              info = infos[0]
+              headers = BytesParser(policy=policy.compat32).parsebytes(
+                  whl.read(f"{info}/METADATA"), headersonly=True
+              )
+              lic_expr = [v.strip() for v in (headers.get_all("License-Expression") or [])]
+              assert lic_expr == ["MIT"], lic_expr
+              assert b"pqx = vllm_pqx:register" in whl.read(f"{info}/entry_points.txt").splitlines()
+              for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+                  assert whl.read(f"{info}/licenses/{name}") == Path(name).read_bytes(), name
+          print("wheel and sdist audit: ok")
+          PY
+
+      - name: Run CPU test suite against built wheel
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir --no-deps dist/*.whl
+          pytest -p no:cacheprovider -q -ra --tb=short -n auto --dist worksteal tests
+
+      - name: Tag must match the built version
+        id: meta
+        run: |
+          set -euo pipefail
+          python - "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT" <<'PY'
+          import glob, os, sys
+          from packaging.utils import parse_wheel_filename
+          from packaging.version import Version
+
+          tag = sys.argv[1]
+          if not tag.startswith("v"):
+              sys.exit(f"tag {tag!r} must be of the form vX.Y.Z")
+          wheels = glob.glob("dist/*.whl")
+          if len(wheels) != 1:
+              sys.exit(f"expected exactly one wheel, got {wheels}")
+          _, built, _, _ = parse_wheel_filename(os.path.basename(wheels[0]))
+          want = Version(tag[1:])
+          if want != built:
+              sys.exit(f"tag {tag} means version {want}, but the build produced "
+                       f"{built}. Bump the version in pyproject.toml, commit, "
+                       "then re-tag.")
+          pre = built.is_prerelease
+          print(f"version={built}")
+          print(f"prerelease={str(pre).lower()}")
+          print(f"environment={'testpypi' if pre else 'pypi'}")
+          print("repository_url=" + ("https://test.pypi.org/legacy/" if pre
+                                     else "https://upload.pypi.org/legacy/"))
+          print("project_url=" + ("https://test.pypi.org/p/vllm-pqx" if pre
+                                  else "https://pypi.org/p/vllm-pqx"))
+          print(f"{built} -> {'TestPyPI' if pre else 'PyPI'}", file=sys.stderr)
+          PY
+
+      - name: Write SHA256SUMS
+        run: |
+          set -euo pipefail
+          (cd dist && LC_ALL=C sha256sum -- * > SHA256SUMS)
+          (cd dist && sha256sum --check --strict SHA256SUMS)
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  verify:
+    name: verify wheel install outside repo
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          name: dist
+          path: dist
+
+      - name: Install wheel (--no-deps) and verify from $RUNNER_TEMP
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir --no-deps "${GITHUB_WORKSPACE}"/dist/*.whl
+          python -I - <<'PY'
+          import sys
+          from importlib.metadata import entry_points
+
+          import vllm_pqx
+          from vllm_pqx import runtime_contract as rc
+
+          where = vllm_pqx.__file__
+          assert "site-packages" in where or "dist-packages" in where, where
+          entries = list(entry_points(group="vllm.general_plugins"))
+          assert [(e.name, e.value) for e in entries] == [("pqx", "vllm_pqx:register")], entries
+          assert callable(entries[0].load())
+          assert rc.UTQ1_RUNTIME_CONTRACT["schema"] == "vllm_pqx.utq1_runtime_contract.v1"
+          assert rc.UTQ1_RUNTIME_CONTRACT["abi_version"] == 1
+          blocked = {"torch", "vllm", "pqx_ext", "pqx_moe_ext", "exllamav3", "exllamav3_ext", "optionb_moe_ext"}
+          assert not (blocked & set(sys.modules)), sorted(blocked & set(sys.modules))
+          print("Verified installed wheel:", where)
+          PY
+
+  publish:
+    name: publish to ${{ needs.build.outputs.environment }}
+    needs: [build, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    if: github.repository == 'RobTand/vllm-pqx'
+    environment:
+      name: ${{ needs.build.outputs.environment }}
+      url: ${{ needs.build.outputs.project_url }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          name: dist
+          path: dist
+
+      - name: Remove SHA256SUMS before PyPI upload
+        run: rm -f dist/SHA256SUMS
+
+      - uses: pypa/gh-action-pypi-publish@ba38be9e461d3875417946c167d0b5f3d385a247  # v1.14.1
+        with:
+          repository-url: ${{ needs.build.outputs.repository_url }}
+          print-hash: true
+
+  github-release:
+    name: github release
+    needs: [build, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    if: github.repository == 'RobTand/vllm-pqx'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          name: dist
+          path: dist
+
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          args=(--generate-notes --title "vllm-pqx ${VERSION}")
+          if [ "${PRERELEASE}" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" "${args[@]}" dist/*
