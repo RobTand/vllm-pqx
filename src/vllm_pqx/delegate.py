@@ -2,8 +2,11 @@
 
 from dataclasses import dataclass
 from functools import cache
+import math
 
-from .spec_ext import (DEFAULT_NATIVE_ROTATION, PAD_TO, native_rotation_tokens, require,
+from .runtime_contract import UNDECLARED_FP8_ACTIVATION_BITS
+from .spec_ext import (DEFAULT_ACTIVATION_BITS, DEFAULT_DECODE_M_THRESHOLD, DEFAULT_NATIVE_ROTATION, PAD_TO,
+                       assert_activation_precision_monotonic, native_rotation_tokens, require,
                        validate_native_layout, validate_native_leaf)
 
 
@@ -14,7 +17,6 @@ class DelegateKey:
     group_size: int | None = None
     block_structure: tuple | None = None
     weight_scale_name: str = "weight_scale"
-    has_input_global_scale: bool = False
 
     def __post_init__(self):
         if isinstance(self.block_structure, list):
@@ -24,25 +26,12 @@ class DelegateKey:
 
 
 def _config_args(key):
-    fmt = key.quant_format
-    if fmt == "mxfp8_e5m2":
-        raise NotImplementedError("vLLM CompressedTensorsW8A8Mxfp8 requires float8_e4m3fn for MXFP8")
     if key.weight_scale_name == "weight_scale_inv":
         return "Fp8Config", dict(is_checkpoint_fp8_serialized=True,
                                  weight_block_size=list(key.block_structure))
-    weights = dict(type="float", num_bits=4 if fmt.endswith("fp4") else 8,
-                   dynamic=False, symmetric=True, strategy=key.scale_strategy)
-    inputs = None
-    if fmt == "fp8_e4m3":
-        label = "float-quantized"
-    else:
-        nv = fmt == "nvfp4"
-        label = fmt.split("_")[0] + "-pack-quantized"
-        weights.update(group_size=key.group_size, scale_dtype="float8_e4m3fn" if nv else "uint8")
-        if not nv or key.has_input_global_scale:
-            inputs = dict(weights, dynamic="local" if nv else True)
-    group = dict(targets=["Linear", "ParallelLMHead"], weights=weights, input_activations=inputs)
-    return "CompressedTensorsConfig", dict(format=label, config_groups={"native": group})
+    weights = dict(type="float", num_bits=8, dynamic=False, symmetric=True, strategy=key.scale_strategy)
+    group = dict(targets=["Linear", "ParallelLMHead"], weights=weights, input_activations=None)
+    return "CompressedTensorsConfig", dict(format="float-quantized", config_groups={"native": group})
 
 
 def _stock_config(kind, args):
@@ -52,25 +41,54 @@ def _stock_config(kind, args):
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
         CompressedTensorsConfig,
     )
-    if args["format"] == "mxfp8-pack-quantized":
-        from compressed_tensors.config import CompressionFormat
-        if hasattr(CompressionFormat, "mxfp8_quantized"):
-            args["format"] = CompressionFormat.mxfp8_quantized.value
     return CompressedTensorsConfig.from_config(args)
 
 
+def load_stacked_bf16(param, weight, leaf, dim, ranges, params_dtype):
+    """Load a plain BF16 slot in its normal linear weight orientation."""
+    import torch
+
+    require(weight.dtype == torch.bfloat16 and weight.shape == (leaf.out_pad, leaf.in_pad)
+            and not weight.is_neg() and not weight.is_conj() and dim == 1, f"{leaf.name} invalid BF16 slot storage")
+    if len(ranges) == 1:
+        start, end = ranges[0]
+        weight = weight[start:end]
+    else:
+        weight = torch.cat([weight[start:end] for start, end in ranges], dim=0)
+    return weight.to(device=param.device, dtype=params_dtype, copy=True, memory_format=torch.contiguous_format)
+
+
+def native_executed_activation_bits(key):
+    """The activation bits that stock vLLM executes for a native DelegateKey: block FP8 runs W8A8, channel FP8 runs W8A16."""
+    return 8 if key.weight_scale_name == "weight_scale_inv" else DEFAULT_ACTIVATION_BITS
+
+
+def declared_activation_bits(leaf, tokens):
+    """The activation bits of a native leaf under a per-leaf activation contract, or None when it has no contract.
+
+    The v1 token covers each native leaf. The v2 token covers UTQ1 leaves only, so it changes no undeclared native leaf."""
+    if leaf.activation_precision_explicit or "per_leaf_activation_precision" in tokens:
+        return leaf.activation_bits
+    return None
+
+
 class NativeDelegationRegistry:
-    def __init__(self, must_understand, *, config_factory=None):
+    def __init__(self, must_understand, *, config_factory=None, decode_method_factory=None,
+                 decode_m_threshold=DEFAULT_DECODE_M_THRESHOLD):
         require(not isinstance(must_understand, str), "expected must_understand tokens")
+        require(type(decode_m_threshold) is int and decode_m_threshold > 0,
+                f"decode_m_threshold must be a positive int, got {decode_m_threshold!r}")
         self.tokens = frozenset(must_understand)
         self._factory = config_factory or _stock_config
+        self._decode_method_factory = decode_method_factory
+        self._decode_m_threshold = decode_m_threshold
         self._configs = {}
         self._mappers = []
 
     def get_config(self, key):
         require("native_fp8_fp4" in self.tokens, "undeclared native_fp8_fp4")
         validate_native_layout(key.quant_format, key.scale_strategy, key.group_size,
-                               key.block_structure, key.weight_scale_name, key.has_input_global_scale)
+                               key.block_structure, key.weight_scale_name)
         if key not in self._configs:
             config = self._factory(*_config_args(key))
             for mapper in self._mappers:
@@ -83,51 +101,122 @@ class NativeDelegationRegistry:
         for config in self._configs.values():
             config.apply_vllm_mapper(mapper)
 
-    def get_quant_method(self, key, layer, prefix, *, rotation=None):
+    def get_quant_method(self, key, layer, prefix, *, rotation=None, leaf_activation_bits=None,
+                         decode_method=None, decode_m_threshold=None):
         config = self.get_config(key)
+        executed_bits = native_executed_activation_bits(key)
+        assert_activation_precision_monotonic(leaf_activation_bits or UNDECLARED_FP8_ACTIVATION_BITS[key.scale_strategy],
+                                              executed_bits, name=prefix)
         inner = config.get_quant_method(layer, prefix)
         if inner is None or type(inner).__name__.startswith("Unquantized"):
             raise NotImplementedError(f"{prefix} no native method for {key.quant_format}")
+        if executed_bits < DEFAULT_ACTIVATION_BITS:
+            resolved_decode = decode_method
+            if resolved_decode is None and self._decode_method_factory is not None:
+                resolved_decode = self._decode_method_factory(key, layer, prefix)
+            if resolved_decode is None:
+                raise RuntimeError(f"{prefix}: decode A16 activation invariant violation: stock vLLM runs "
+                                   f"{key.quant_format} ({key.scale_strategy}) at A{executed_bits} for decode rows, "
+                                   f"and there is no A16 decode_method. Install pqx_ext with native_fp")
+            threshold = self._decode_m_threshold if decode_m_threshold is None else decode_m_threshold
+            decode_cls = (
+                _vllm_decode_a16_guarded_type()
+                if self._factory is _stock_config
+                else _DecodeA16GuardedNativeMethod
+            )
+            inner = decode_cls(
+                inner,
+                decode_method=resolved_decode,
+                decode_m_threshold=threshold,
+                prefix=prefix,
+            )
         if rotation is None or rotation == DEFAULT_NATIVE_ROTATION:
             return inner
         wrapper = _vllm_rotation_type() if self._factory is _stock_config else RotatedNativeLinearMethod
         return wrapper(inner, rotation, must_understand=self.tokens)
 
 
-def dequant_native_reference(key, weight, weight_scale, weight_global_scale=None):
-    """Decode logical [out, in] weights in binary64, excluding reserved E8M0 0xFF (NaN)."""
+@cache
+def _vllm_decode_a16_guarded_type():
+    from vllm.model_executor.layers.linear import LinearMethodBase, register_weight_loader_v2_supported_method
+
+    @register_weight_loader_v2_supported_method
+    class DecodeA16GuardedNativeLinear(_DecodeA16GuardedNativeMethod, LinearMethodBase):
+        pass
+
+    return DecodeA16GuardedNativeLinear
+
+
+class _DecodeA16GuardedNativeMethod:
+    """Enforce the A16 decode invariant (M <= decode_m_threshold) on W8A8 native delegates.
+
+    - Prefill rows (M > decode_m_threshold) dispatch to ``inner`` (native W8A8 delegate).
+    - Decode rows (0 < M <= decode_m_threshold) route to the A16-activation ``decode_method``. The
+      registry refuses to bind the delegate without one, so decode never drops below A16.
+    """
+
+    def __init__(
+        self,
+        inner,
+        *,
+        decode_method,
+        decode_m_threshold=DEFAULT_DECODE_M_THRESHOLD,
+        prefix="",
+    ):
+        require(
+            type(decode_m_threshold) is int and decode_m_threshold > 0,
+            f"{prefix} decode_m_threshold must be a positive int, got {decode_m_threshold!r}",
+        )
+        self.inner = inner
+        self.decode_method = decode_method
+        self.decode_m_threshold = decode_m_threshold
+        self.prefix = prefix
+
+    def create_weights(self, layer, *args, **kwargs):
+        res = self.inner.create_weights(layer, *args, **kwargs)
+        # Opt out of vLLM fused pre-quantization so decode rows receive unquantized A16 activations.
+        layer.requires_unquantized_input = True
+        return res
+
+    def process_weights_after_loading(self, layer):
+        res = self.inner.process_weights_after_loading(layer)
+        if hasattr(self.decode_method, "process_weights_after_loading"):
+            self.decode_method.process_weights_after_loading(layer)
+        return res
+
+    def apply(self, layer, x, bias=None):
+        import torch
+
+        if not isinstance(x, torch.Tensor):
+            raise TypeError(
+                f"{self.prefix} _DecodeA16GuardedNativeMethod requires an unquantized Tensor input, "
+                f"got {type(x).__name__}"
+            )
+        m = math.prod(x.shape[:-1]) if x.ndim >= 1 else 0
+        if 0 < m <= self.decode_m_threshold:
+            if callable(self.decode_method):
+                return self.decode_method(layer, x, bias=bias)
+            return self.decode_method.apply(layer, x, bias=bias)
+        return self.inner.apply(layer, x, bias=bias)
+
+    def __getattr__(self, item):
+        return getattr(self.inner, item)
+
+
+def dequant_native_reference(key, weight, weight_scale):
+    """Decode logical [out, in] weights in binary64."""
     import torch
 
-    fmt = key.quant_format
-    packed = fmt in ("nvfp4", "mxfp4")
-    tags = {torch.uint8: "U8", torch.float32: "F32", torch.float8_e4m3fn: "F8_E4M3",
-            torch.float8_e5m2: "F8_E5M2"}
-    parts = {"weight_packed" if packed else "weight": (tags.get(weight.dtype), weight.shape),
+    tags = {torch.float32: "F32", torch.float8_e4m3fn: "F8_E4M3"}
+    parts = {"weight": (tags.get(weight.dtype), weight.shape),
              key.weight_scale_name: (tags.get(weight_scale.dtype), weight_scale.shape)}
-    if weight_global_scale is not None:
-        parts["weight_global_scale"] = (tags.get(weight_global_scale.dtype), weight_global_scale.shape)
-    validate_native_leaf("weight", fmt, parts, key.scale_strategy, key.group_size,
+    validate_native_leaf("weight", key.quant_format, parts, key.scale_strategy, key.group_size,
                          key.block_structure, DEFAULT_NATIVE_ROTATION)
     scale = weight_scale.double()
-    if fmt == "fp8_e4m3":
-        if key.block_structure:
-            n, d = weight.shape
-            scale = scale.repeat_interleave(PAD_TO, 0).repeat_interleave(PAD_TO, 1)[:n, :d]
-        return weight.double() * scale
-    if packed:
-        codes = torch.stack((weight & 15, weight >> 4), -1).flatten(1).long()
-        lut = scale.new_tensor([0, .5, 1, 1.5, 2, 3, 4, 6])
-        values = torch.where(codes < 8, 1, -1) * lut[codes & 7]
-    else:
-        values = weight.double()
-    if fmt == "nvfp4":
-        require(torch.isfinite(weight_global_scale).all() and (weight_global_scale > 0).all(),
-                "invalid weight_global_scale divisor")
-        scale = scale / weight_global_scale.double()
-    else:
-        require((weight_scale != 0xFF).all(), "invalid E8M0 scale byte 0xFF")
-        scale = torch.exp2(scale - 127)
-    return values * scale.repeat_interleave(key.group_size, 1)
+    if key.block_structure:
+        n, d = weight.shape
+        scale = scale.repeat_interleave(PAD_TO, 0).repeat_interleave(PAD_TO, 1)[:n, :d]
+    return weight.double() * scale
 
 
 def fwht_128(x):

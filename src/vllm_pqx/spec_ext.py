@@ -13,9 +13,16 @@ QUANT_METHOD, COMPAT_QUANT_METHOD = "pqx", "exl3"
 QUANT_METHODS = frozenset({QUANT_METHOD, COMPAT_QUANT_METHOD})
 QUANT_FORMAT_EXL3, QUANT_FORMAT_MUL1 = "exl3", "mul1"
 QUANT_FORMAT_RTQ1, QUANT_FORMAT_RTQ2 = "rtq1", "rtq2"
-CODEBOOK = QUANT_FORMAT_MUL1
-CODEBOOKS = frozenset({CODEBOOK, QUANT_FORMAT_RTQ1, QUANT_FORMAT_RTQ2})
-LEAF_TRELLIS_FORMATS = CODEBOOKS | {QUANT_FORMAT_EXL3}
+QUANT_FORMAT_UTQ1 = "utq1"
+UTQ1_CODEBOOK = "utq1_cubic"
+UTQ1_MARKER = 0x31515455
+UTQ1_WEIGHT = "utq1_trellis"
+UTQ1_K2 = (*range(2, 15), 16)
+UTQ1_SUFFIXES = ("ext.trellis", QUANT_FORMAT_UTQ1, "su", "sv")
+CODEBOOK = QUANT_FORMAT_MUL1  # of the legacy trellis formats; UTQ1 has UTQ1_CODEBOOK
+LEGACY_TRELLIS_FORMATS = frozenset({CODEBOOK, QUANT_FORMAT_RTQ1, QUANT_FORMAT_RTQ2, QUANT_FORMAT_EXL3})
+CODEBOOKS = (LEGACY_TRELLIS_FORMATS - {QUANT_FORMAT_EXL3}) | {UTQ1_CODEBOOK}
+LEAF_TRELLIS_FORMATS = LEGACY_TRELLIS_FORMATS | {QUANT_FORMAT_UTQ1}
 FORMAT_VERSION = "1.0"
 COMPAT_STRICT, COMPAT_PQX = "exllamav3-1.7-strict", "pqx-1.0"
 PAD_TENSOR_PREFIX, LEGACY_PAD_TENSOR_PREFIX = "__pqx_pad__.", "__exl3_pad__."
@@ -39,13 +46,28 @@ TILE = 16
 F16_MIN_NORMAL = 2.0 ** -14
 F16_MAX = 65504.0
 M_MID = math.sqrt(F16_MAX * F16_MIN_NORMAL)
+UTQ1_ACTIVATION_PRECISION_TOKEN = "per_leaf_activation_precision_v2"
 RESERVED_MUST_UNDERSTAND_TOKENS = frozenset({
     "per_expert_mixed_k", "split_gate_up_k", "extended_half_rates", "period16_mask",
-    "arbitrary_period16_mask", "custom_rotation", "native_fp8_fp4", "bf16_scales", "pad_tensors", "rtq1", "rtq2",
+    "arbitrary_period16_mask", "custom_rotation", "native_fp8_fp4", "bf16_scales", "pad_tensors", "rtq1", "rtq2", "utq1",
+    "per_leaf_activation_precision", UTQ1_ACTIVATION_PRECISION_TOKEN,
 })
+ACTIVATION_PRECISION_BITS = (4, 8, 16)
+DEFAULT_ACTIVATION_BITS = 16
+DEFAULT_DECODE_M_THRESHOLD = 8
+# Activation formats of a UTQ1 leaf per precision. The trellis bytes are the same in every mode.
+UTQ1_ACTIVATION_FORMATS = {16: (None, "bf16", "fp16"), 8: (None, "fp8_e4m3", "int8"), 4: (None, "nvfp4", "iu4")}
+ACTIVATION_FORMAT_BITS = {
+    "nvfp4": 4,  # runtime activation mode only (1x16, UE4M3 scale); never a weight format
+    "iu4": 4,  # the gfx1201 4-bit activation mode of UTQ1 leaves; never a weight format
+    "fp8_e4m3": 8,
+    "int8": 8,  # activation mode of UTQ1 leaves
+    "bf16": 16,
+    "fp16": 16,
+}
 DEFAULT_TRELLIS_ROTATION = dict(kind="hadamard", block_size=128, sides="in_out", scale_dtype="fp16")
 DEFAULT_NATIVE_ROTATION = dict(kind="none", block_size=0, sides="none", scale_dtype="none")
-NATIVE_FORMATS = ("fp8_e4m3", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "nvfp4")
+NATIVE_FORMATS = ("fp8_e4m3",)
 FLOAT_DTYPES = ("F16", "BF16", "F32")
 SIDES = ("in_out", "in_only", "out_only", "none")
 MAX_SAFETENSORS_HEADER_BYTES = 100_000_000
@@ -418,6 +440,40 @@ def rotation_tokens(name, rotation, default):
 
 
 @dataclass(frozen=True)
+class Utq1LeafPlan:
+    in_features: int
+    out_features: int
+    k2: int
+    tile_words: int
+    scale_dtype: str
+    required_tokens: frozenset[str]
+
+
+def validate_utq1_leaf(name, parts, rate, rotation, *, logical=None, tile_words=None):
+    require(type(rate) in (int, float) and rate * 2 in UTQ1_K2, f"{name} utq1 bits_per_weight")
+    tokens = rotation_tokens(name, rotation, DEFAULT_TRELLIS_ROTATION)
+    require(rotation["kind"] == "none", f"{name} utq1 rotation must be none")
+    expected = set(UTQ1_SUFFIXES)
+    require(parts.keys() in (expected, expected | {"bias"}), f"{name} utq1 tensor suffixes")
+    dtype, dims = parts["ext.trellis"]
+    k2 = int(rate * 2)
+    words = 8 * k2
+    require(dtype == "I16" and len(dims) == 3 and all(type(v) is int and v > 0 for v in dims)
+            and dims[2] == words and (tile_words is None or type(tile_words) is int and tile_words == words),
+            f"{name} utq1 trellis dtype, shape or tile_words")
+    k, n = TILE * dims[0], TILE * dims[1]
+    require(logical is None or valid_shape(logical) and logical == [k, n], f"{name} utq1 logical_shape")
+    require(parts["utq1"] == ("I32", []), f"{name} utq1 marker dtype or shape")
+    scale_dtype = rotation["scale_dtype"]
+    tag = "F16" if scale_dtype == "fp16" else "BF16"
+    require(parts["su"] == (tag, [k]) and parts["sv"] == (tag, [n]), f"{name} utq1 scale dtype or shape")
+    if "bias" in parts:
+        tag, dims = parts["bias"]
+        require(tag in FLOAT_DTYPES and dims == [n], f"{name} utq1 bias dtype or shape")
+    return Utq1LeafPlan(k, n, k2, words, scale_dtype, frozenset(tokens | {"utq1"}))
+
+
+@dataclass(frozen=True)
 class ExtendedLeafPlan:
     bits_per_weight: float
     ka: int
@@ -441,7 +497,7 @@ def validate_period16_mask(name, mask, tokens):
 def validate_trellis_ext_leaf(name, bits_per_weight, ka, period16_mask, rotation,
                               trellis_suffix, tile_words, *, quant_format=QUANT_FORMAT_MUL1,
                               in_mixed_k_cohort=False, available_backends=frozenset()):
-    if not (quant_format in LEAF_TRELLIS_FORMATS and quant_format != QUANT_FORMAT_RTQ2):
+    if not (quant_format in LEGACY_TRELLIS_FORMATS and quant_format != QUANT_FORMAT_RTQ2):
         raise ValueError(f"{name} unsupported quant_format")
     if not (type(ka) is int and 1 <= ka <= 8):
         raise ValueError(f"{name} ka")
@@ -524,16 +580,11 @@ def validate_trellis_layout(leaf, parts, logical):
     return pads, words
 
 
-def validate_native_layout(fmt, strategy, group, block, scale, has_input):
+def validate_native_layout(fmt, strategy, group, block, scale):
     require(fmt in NATIVE_FORMATS, f"unknown quant_format {fmt}")
-    require(type(has_input) is bool and (not has_input or fmt == "nvfp4"), "input_global_scale")
-    expected_scale = "weight_scale_inv" if fmt == "fp8_e4m3" and strategy == "block" else "weight_scale"
+    require(strategy in ("block", "channel") and group is None, f"{fmt} scale_strategy or group_size")
+    expected_scale = "weight_scale_inv" if strategy == "block" else "weight_scale"
     require(scale == expected_scale, f"{fmt} {strategy} requires {expected_scale}")
-    if fmt == "fp8_e4m3":
-        require(strategy in ("block", "channel") and group is None, f"{fmt} scale_strategy or group_size")
-    else:
-        expected = ("tensor_group", 16) if fmt == "nvfp4" else ("group", 32)
-        require(type(group) is int and (strategy, group) == expected, f"{fmt} scale_strategy or group_size")
     if strategy == "block":
         require(isinstance(block, (list, tuple)) and tuple(block) == (PAD_TO, PAD_TO)
                 and all(type(n) is int for n in block), f"{fmt} block_structure")
@@ -558,7 +609,6 @@ class NativeLeafPlan:
     out_features: int
     weight_name: str
     weight_scale_name: str
-    has_input_global_scale: bool
     is_rotated: bool
     required_tokens: frozenset
 
@@ -567,32 +617,17 @@ def validate_native_leaf(name, quant_format, parts, scale_strategy, group_size, 
     """Use the plugin's suffix -> (wire dtype, shape) map."""
     fmt = quant_format
     scale = "weight_scale_inv" if "weight_scale_inv" in parts else "weight_scale"
-    has_input = "input_global_scale" in parts
-    validate_native_layout(fmt, scale_strategy, group_size, block_structure, scale, has_input)
-    packed = fmt in ("nvfp4", "mxfp4")
-    weight = "weight_packed" if packed else "weight"
-    if rotation != DEFAULT_NATIVE_ROTATION:
-        weight = "ext." + weight
+    validate_native_layout(fmt, scale_strategy, group_size, block_structure, scale)
+    weight = "weight" if rotation == DEFAULT_NATIVE_ROTATION else "ext.weight"
     actual = {}
     for key, (tag, shape) in parts.items():
         require(isinstance(shape, (list, tuple)) and all(type(i) is int and i > 0 for i in shape),
                 f"{name}.{key} shape")
         actual[key] = (tag, tuple(shape))
     require(weight in actual and len(actual[weight][1]) == 2, f"{name}.{weight} shape")
-    n, cols = actual[weight][1]
-    d = cols * 2 if packed else cols
-    tag = "U8" if packed else ("F8_E5M2" if fmt == "mxfp8_e5m2" else "F8_E4M3")
-    expected = {weight: (tag, (n, cols))}
-    if fmt == "fp8_e4m3":
-        shape = (n, 1) if scale_strategy == "channel" else (-(-n // PAD_TO), -(-d // PAD_TO))
-        expected[scale] = ("F32", shape)
-    else:
-        require(d % group_size == 0, f"{name} input width must divide into groups of {group_size}")
-        expected[scale] = ("F8_E4M3" if fmt == "nvfp4" else "U8", (n, d // group_size))
-        if fmt == "nvfp4":
-            expected["weight_global_scale"] = ("F32", (1,))
-            if has_input:
-                expected["input_global_scale"] = ("F32", (1,))
+    n, d = actual[weight][1]
+    shape = (n, 1) if scale_strategy == "channel" else (-(-n // PAD_TO), -(-d // PAD_TO))
+    expected = {weight: ("F8_E4M3", (n, d)), scale: ("F32", shape)}
     tokens = native_rotation_tokens(name, rotation, d, n)
     if "custom_rotation" in tokens:
         dtype = "BF16" if rotation["scale_dtype"] == "bf16" else "F16"
@@ -608,7 +643,90 @@ def validate_native_leaf(name, quant_format, parts, scale_strategy, group_size, 
     require(actual.keys() == expected.keys(), f"{name} invalid suffixes {actual.keys() ^ expected.keys()}")
     for key, desc in expected.items():
         require(actual[key] == desc, f"{name}.{key} expected {desc}, got {actual[key]}")
-    return NativeLeafPlan(d, n, weight, scale, has_input, "custom_rotation" in tokens, frozenset(tokens))
+    return NativeLeafPlan(d, n, weight, scale, "custom_rotation" in tokens, frozenset(tokens))
+
+
+def validate_leaf_activation_precision(
+    name,
+    activation_bits=None,
+    activation_format=None,
+):
+    """Validate optional per-leaf activation_bits (4 | 8 | 16) and activation_format.
+
+    Returns ``(resolved_bits, resolved_format, required_tokens)``.
+    Fails closed on bool/non-int bit widths, unknown formats and bit/format mismatch.
+    """
+    if activation_bits is None and activation_format is None:
+        return DEFAULT_ACTIVATION_BITS, None, frozenset()
+    if activation_format is not None:
+        require(isinstance(activation_format, str) and activation_format in ACTIVATION_FORMAT_BITS,
+                f"{name} unknown activation_format {activation_format!r}")
+        fmt_bits = ACTIVATION_FORMAT_BITS[activation_format]
+    else:
+        fmt_bits = None
+    if activation_bits is not None:
+        require(type(activation_bits) is int and activation_bits in ACTIVATION_PRECISION_BITS,
+                f"{name} invalid activation_bits {activation_bits!r}; expected one of {ACTIVATION_PRECISION_BITS}")
+        if fmt_bits is not None:
+            require(activation_bits == fmt_bits,
+                    f"{name} activation_bits={activation_bits} conflicts with activation_format={activation_format!r}")
+        bits = activation_bits
+    else:
+        bits = fmt_bits
+    tokens = frozenset({"per_leaf_activation_precision"}) if bits < DEFAULT_ACTIVATION_BITS else frozenset()
+    return bits, activation_format, tokens
+
+
+def resolve_effective_activation_bits(
+    leaf_activation_bits,
+    *,
+    hw_min_supported_act_bits,
+    is_decode=False,
+):
+    """Fail-closed monotonic runtime safety invariant: NEVER silently demote precision.
+
+    - Decode (M <= decode_m_threshold) ALWAYS executes at A16 (>= leaf_activation_bits).
+    - Prefill executes at ``max(leaf_activation_bits, hw_min_supported_act_bits)``.
+    """
+    require(type(leaf_activation_bits) is int and leaf_activation_bits in ACTIVATION_PRECISION_BITS,
+            f"invalid leaf_activation_bits {leaf_activation_bits!r}")
+    require(type(hw_min_supported_act_bits) is int and hw_min_supported_act_bits in ACTIVATION_PRECISION_BITS,
+            f"invalid hw_min_supported_act_bits {hw_min_supported_act_bits!r}")
+    if is_decode:
+        return DEFAULT_ACTIVATION_BITS
+    return max(leaf_activation_bits, hw_min_supported_act_bits)
+
+
+def resolve_fused_group_activation_bits(
+    leaf_activation_bits_seq,
+    *,
+    hw_min_supported_act_bits,
+    is_decode=False,
+):
+    """Monotonic join across fused siblings (q/k/v or gate/up): max(leaf_bits) then max(..., hw_min)."""
+    bits_list = list(leaf_activation_bits_seq)
+    require(bool(bits_list), "empty fused leaf activation_bits sequence")
+    for b in bits_list:
+        require(type(b) is int and b in ACTIVATION_PRECISION_BITS, f"invalid leaf activation_bits {b!r}")
+    return resolve_effective_activation_bits(
+        max(bits_list),
+        hw_min_supported_act_bits=hw_min_supported_act_bits,
+        is_decode=is_decode,
+    )
+
+
+def assert_activation_precision_monotonic(leaf_activation_bits, executed_activation_bits, *, name=""):
+    """Fail-closed guard refusing any runtime dispatch that demotes below PACT's assigned precision."""
+    require(type(leaf_activation_bits) is int and leaf_activation_bits in ACTIVATION_PRECISION_BITS,
+            f"{name} invalid leaf_activation_bits {leaf_activation_bits!r}")
+    require(type(executed_activation_bits) is int and executed_activation_bits in ACTIVATION_PRECISION_BITS,
+            f"{name} invalid executed_activation_bits {executed_activation_bits!r}")
+    if executed_activation_bits < leaf_activation_bits:
+        prefix = f"{name}: " if name else ""
+        raise RuntimeError(
+            f"{prefix}monotonic activation safety violation: refused to demote "
+            f"leaf activation_bits={leaf_activation_bits} to executed A{executed_activation_bits}"
+        )
 
 
 @dataclass(frozen=True)

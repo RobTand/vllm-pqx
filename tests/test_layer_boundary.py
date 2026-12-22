@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 from graphlib import TopologicalSorter
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -58,7 +59,14 @@ assert not {blocked!r}.intersection(sys.modules)
 
 def test_tracked_text():
     for path in tracked_files():
-        data = (str(path.relative_to(ROOT)) + "\n" + path.read_text()).lower()
+        if path.parent == ROOT / "tests" / "fixtures" / "utq1" and path.suffix == ".zip":
+            with ZipFile(path) as archive:
+                texts = [archive.read(name).decode() for name in archive.namelist()
+                         if name.endswith((".py", ".json"))]
+                texts.extend(archive.namelist())
+        else:
+            texts = [path.read_text()]
+        data = "\n".join((str(path.relative_to(ROOT)), *texts)).lower()
         for part in ("home", "mnt", "tmp", "root", "var"):
             assert f"/{part}/" not in data, path
         assert "icloud" + ".com" not in data, path

@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from typing import Literal, get_args
 
+from .spec_ext import LEGACY_TRELLIS_FORMATS, NATIVE_FORMATS, QUANT_FORMAT_UTQ1, TORCH_TO_WIRE_DTYPE, require
 from .tp_spans import validate_shard_groups
 
 PartitionMode = Literal["column", "kv", "replicated", "row"]
@@ -52,3 +53,28 @@ def lookup_stacked_linear(layer) -> StackedLinearSpec | None:
         if cls.__name__ in _REGISTRY:
             return _REGISTRY[cls.__name__]
     return None
+
+def utq1_stack_leaves(leaves):
+    """Normalize stacked leaves when UTQ1 or native 4/8-bit formats participate in the projection."""
+    if not any(leaf.quant_format == QUANT_FORMAT_UTQ1 or leaf.quant_format in NATIVE_FORMATS for leaf in leaves):
+        return leaves
+    # The partition planner needs each plain BF16 and native slot's exact physical dimensions.
+    from dataclasses import replace
+
+    result = []
+    for leaf in leaves:
+        if leaf.quant_format == QUANT_FORMAT_UTQ1 or leaf.quant_format in LEGACY_TRELLIS_FORMATS:
+            result.append(leaf)
+        elif leaf.quant_format in NATIVE_FORMATS:
+            require(leaf.plan is not None, f"{leaf.name} missing validated native leaf plan")
+            k, n = leaf.plan.in_features, leaf.plan.out_features
+            result.append(replace(leaf, in_pad=k, out_pad=n, logical_shape=(k, n)))
+        else:
+            desc = leaf.stored_tensors.get(f"{leaf.raw_name}.weight", {})
+            dims = desc.get("shape", ())
+            dtype = desc.get("dtype")
+            require(leaf.quant_format in (None, "bf16") and TORCH_TO_WIRE_DTYPE.get(dtype, dtype) == "BF16"
+                    and len(dims) == 2 and min(dims) > 0, f"{leaf.name} mixed stack needs a plain BF16 slot")
+            n, k = dims
+            result.append(replace(leaf, quant_format="bf16", in_pad=k, out_pad=n, logical_shape=(k, n)))
+    return result

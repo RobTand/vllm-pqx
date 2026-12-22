@@ -1,5 +1,6 @@
 """Check local PQX metadata and physical safetensors before name mapping."""
 
+import hashlib
 import json
 import math
 import os
@@ -13,26 +14,34 @@ from types import MappingProxyType
 from . import ring
 from .delegate import DelegateKey
 from .spec_ext import (
-    ALLOWED_HEADER_ALIGNS, ALLOWED_TENSOR_ALIGNS, CODEBOOK, CODEBOOKS, COMPAT_PQX,
-    COMPAT_QUANT_METHOD, COMPAT_STRICT, DEFAULT_NATIVE_ROTATION, DEFAULT_TRELLIS_ROTATION,
+    ALLOWED_HEADER_ALIGNS, ALLOWED_TENSOR_ALIGNS, UTQ1_CODEBOOK, UTQ1_MARKER, UTQ1_WEIGHT, CODEBOOK, CODEBOOKS, COMPAT_PQX,
+    COMPAT_QUANT_METHOD, COMPAT_STRICT, DEFAULT_ACTIVATION_BITS, DEFAULT_NATIVE_ROTATION, DEFAULT_TRELLIS_ROTATION,
     FLOAT_DTYPES, FORMAT_VERSION, HALF_MASK, LEAF_TRELLIS_FORMATS, MUL1_MULTIPLIER,
-    NATIVE_FORMATS, PAD_TO, QUANT_FORMAT_EXL3, QUANT_FORMAT_MUL1, QUANT_FORMAT_RTQ1,
+    NATIVE_FORMATS, PAD_TO, QUANT_FORMAT_UTQ1, QUANT_FORMAT_EXL3, QUANT_FORMAT_MUL1, QUANT_FORMAT_RTQ1,
     QUANT_FORMAT_RTQ2, QUANT_METHOD, QUANT_METHODS, RESERVED_MUST_UNDERSTAND_TOKENS,
-    SIDECAR_NGRAM, STRICT_DTYPES, TILE, TORCH_TO_WIRE_DTYPE, WIRE_WIDTH, extract_leaf_suffix, is_pad_key,
+    SIDECAR_NGRAM, STRICT_DTYPES, TILE, TORCH_TO_WIRE_DTYPE, UTQ1_ACTIVATION_FORMATS, UTQ1_ACTIVATION_PRECISION_TOKEN,
+    WIRE_WIDTH, extract_leaf_suffix, is_pad_key,
     native_rotation_tokens, read_header, read_metadata, require, rotation_tokens, split_tensor_key,
-    valid_shape, validate_extended_tokens, validate_native_leaf, validate_pad_tensors,
+    valid_shape, validate_utq1_leaf, validate_extended_tokens, validate_leaf_activation_precision,
+    validate_native_leaf, validate_pad_tensors,
     validate_period16_mask, validate_trellis_ext_leaf, validate_trellis_layout,
 )
 
 SUPPORTED_TOKENS = frozenset({"pad_tensors", "per_expert_mixed_k", "native_fp8_fp4",
-                              "custom_rotation", "bf16_scales", "rtq1", "extended_half_rates"})
+                              "custom_rotation", "bf16_scales", "rtq1", "extended_half_rates", "utq1",
+                              "split_gate_up_k", "per_leaf_activation_precision", UTQ1_ACTIVATION_PRECISION_TOKEN})
 SIDECAR_ONLY_KEYS = frozenset({"tensor_storage", "leaf_defaults", "leaf_overrides"})
+_UTQ1_SUMMARY_KEYS = frozenset({
+    "quant_method", "format_version", "compat_profile", "bits", "codebook", "must_understand", "version",
+    "head_bits", "out_scales", "mtp_bits", "rotation_defaults", "shard_alignment", "compute_hint",
+    "ngram_sidecars", "excluded_components",
+}) | SIDECAR_ONLY_KEYS
 SIDECAR_CONFIG_NAMES = ("quantization_config.json", "quantization_config.json.zst", "quantization_config.json.gz")
 _EXPERT_LEAF = re.compile(r"((?:.*\.)?experts)\.([0-9]+)\.(.*)")
-_MUL1_BYTES = struct.pack("<I", MUL1_MULTIPLIER)
-_MUL1_DESC = {"dtype": "I32", "shape": [], "n_bytes": 4}
-_MUL1_PREAD_WORKERS = 16
-_MUL1_PREAD_MIN_MARKERS = 256
+_MARKERS = {".mul1": struct.pack("<I", MUL1_MULTIPLIER), ".utq1": struct.pack("<I", UTQ1_MARKER)}
+_MARKER_DESC = {"dtype": "I32", "shape": [], "n_bytes": 4}
+_MARKER_PREAD_WORKERS = 16
+_MARKER_PREAD_MIN_MARKERS = 256
 _SHARD_READ_WORKERS = 8
 # docs/pqx_config.schema.json repeats both patterns. A sidecar path is a relative POSIX path of a .safetensors
 # file with no empty, "." or ".." segment, backslash or ASCII control character. A component is a dotted name
@@ -45,7 +54,7 @@ COMPONENT_PATTERN = r"^[^\s\x00-\x1f\x7f.*?\[\]]+(?:\.[^\s\x00-\x1f\x7f.*?\[\]]+
 _RESERVED_SUFFIXES = frozenset({
     "weight", "bias", "trellis", "suh", "svh", "su", "sv", "mul1", "signs", "weight_packed",
     "weight_scale", "weight_scale_inv", "input_scale", "input_global_scale", "weight_global_scale",
-    "head_bias", "head_offsets", "head_vocab_sizes", "layer_multipliers",
+    "head_bias", "head_offsets", "head_vocab_sizes", "layer_multipliers", QUANT_FORMAT_UTQ1, UTQ1_WEIGHT,
 })
 
 
@@ -119,6 +128,9 @@ class LeafSpec:
     plan: object | None = None
     delegate_key: object | None = None
     needs_ext_trellis_deferred: bool = False
+    activation_bits: int = 16
+    activation_format: str | None = None
+    activation_precision_explicit: bool = False
 
 
 @dataclass
@@ -138,6 +150,7 @@ class CheckpointSpec:
     sidecar_specs: tuple = ()
     sidecar_files: dict[str, str] = field(default_factory=dict)
     excluded_components: tuple[str, ...] = ()
+    sidecar_sha256: str = ""
 
     def __post_init__(self):
         """sidecar_specs holds every n-gram table in declared order. sidecar_spec is the only table, or None with
@@ -211,7 +224,11 @@ def validate_raw_quant_config(cfg_qcfg, *, supported_tokens=SUPPORTED_TOKENS):
     require(not strict or codebook == CODEBOOK, "strict requires mul1 codebook")
     tokens = q.get("must_understand", [])
     require(isinstance(tokens, list), "invalid must_understand")
-    required = {"rtq2"} if codebook == QUANT_FORMAT_RTQ2 else set()
+    required = {"rtq2"} if codebook == QUANT_FORMAT_RTQ2 else (
+        {"utq1", "custom_rotation"} if codebook == UTQ1_CODEBOOK else set())
+    require("split_gate_up_k" not in tokens or "utq1" in tokens, "unsupported split_gate_up_k without utq1")
+    if "utq1" in tokens:
+        require(q.keys() <= _UTQ1_SUMMARY_KEYS, f"invalid UTQ1 metadata fields {q.keys() - _UTQ1_SUMMARY_KEYS}")
     if "leaf_defaults" in q:
         leaf_defaults = _object(q["leaf_defaults"], "leaf_defaults")
         require(not {"stored_tensors", "logical_shape"}.intersection(leaf_defaults),
@@ -273,20 +290,26 @@ def _config(root, cfg, supported_tokens):
         require(not extra, f"config.json summary forbids {sorted(extra)}")
         summary = validate_raw_quant_config(summary, supported_tokens=supported_tokens)
     q = summary
+    sidecar_sha256 = ""
     if found:
         path, = found
         require(path.is_file(), f"invalid sidecar {path.name}")
         if path.suffix != ".json":
             require(summary and summary.get("compat_profile") == COMPAT_PQX,
                     "compressed sidecars require pqx-1.0")
+        sidecar_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
         q = validate_raw_quant_config(read_metadata(path), supported_tokens=supported_tokens)
         if summary is not None:
             check_parity(summary, q)
     require(q is not None, "missing quantization_config")
+    if not sidecar_sha256:
+        sidecar_sha256 = hashlib.sha256(
+            json.dumps(q, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
     if "format_version" in q:
         require(summary is not None and found and ("tensor_storage" in q or "leaf_defaults" in q),
                 "PQX requires config.json and a sidecar with tensor_storage or leaf_defaults")
-    return q
+    return q, sidecar_sha256
 
 
 def _blocks(file, offset, length):
@@ -316,19 +339,19 @@ def _read_at(file, length, offset):
     return data
 
 
-def _check_mul1_markers(file, markers, parallel=True):
+def _check_markers(file, markers, parallel=True):
     if not markers:
         return
     if not hasattr(os, "pread"):
-        for offset, key in markers:
-            if _read_at(file, 4, offset) != _MUL1_BYTES:
+        for offset, key, expected in markers:
+            if _read_at(file, 4, offset) != expected:
                 raise ValueError(f"{key} invalid marker")
         return
     fd = file.fileno()
     count = len(markers)
-    if count < _MUL1_PREAD_MIN_MARKERS or not parallel:
-        for offset, key in markers:
-            if _pread_exact(fd, 4, offset) != _MUL1_BYTES:
+    if count < _MARKER_PREAD_MIN_MARKERS or not parallel:
+        for offset, key, expected in markers:
+            if _pread_exact(fd, 4, offset) != expected:
                 raise ValueError(f"{key} invalid marker")
         return
 
@@ -336,12 +359,12 @@ def _check_mul1_markers(file, markers, parallel=True):
 
     def _scan(start, stop):
         for i in range(start, stop):
-            offset, key = markers[i]
-            if _pread_exact(fd, 4, offset) != _MUL1_BYTES:
+            offset, key, expected = markers[i]
+            if _pread_exact(fd, 4, offset) != expected:
                 return i, key
         return None
 
-    workers = min(_MUL1_PREAD_WORKERS, (count + _MUL1_PREAD_MIN_MARKERS - 1) // _MUL1_PREAD_MIN_MARKERS)
+    workers = min(_MARKER_PREAD_WORKERS, (count + _MARKER_PREAD_MIN_MARKERS - 1) // _MARKER_PREAD_MIN_MARKERS)
     step = (count + workers - 1) // workers
     with ThreadPoolExecutor(max_workers=workers) as pool:
         scans = [pool.submit(_scan, i, min(i + step, count)) for i in range(0, count, step)]
@@ -361,15 +384,15 @@ def _read_shard(path, *, parallel_markers=True):
                 if not (tensor["dtype"] == "U8" and len(tensor["shape"]) == 1):
                     raise ValueError(f"invalid pad {key}")
                 pads.append((cursor, key, tensor["n_bytes"]))
-            if key.endswith(".mul1"):
-                if tensor != _MUL1_DESC:
-                    raise ValueError(key)
-                markers.append((cursor, key))
+            if key.endswith((".mul1", ".utq1")):
+                if tensor != _MARKER_DESC:
+                    raise ValueError(f"{key} invalid marker descriptor")
+                markers.append((cursor, key, _MARKERS[key[key.rfind("."):]]))
             cursor += tensor["n_bytes"]
         for offset, key, n_bytes in pads:
             for block in _blocks(file, offset, n_bytes):
                 require(not block.strip(b"\0"), f"{key} nonzero pad")
-        _check_mul1_markers(file, markers, parallel_markers)
+        _check_markers(file, markers, parallel_markers)
     return tensors, header_end
 
 
@@ -545,6 +568,21 @@ def _trellis(leaf, meta, parts):
     leaf.needs_ext_trellis_deferred = True
 
 
+def _utq1(leaf, meta, parts):
+    name = leaf.name
+    require(meta.keys() <= {"quant_format", "codebook", "bits_per_weight", "rotation", "tile_words",
+                            "logical_shape", "stored_tensors", "compute_hint",
+                            "activation_bits", "activation_format"}, f"{name} invalid utq1 fields")
+    require(meta.get("codebook") == UTQ1_CODEBOOK, f"{name} invalid utq1 codebook")
+    require(all(key not in meta or meta[key] is not None for key in ("logical_shape", "tile_words")),
+            f"{name} null utq1 logical_shape or tile_words")
+    plan = leaf.plan = validate_utq1_leaf(name, parts, leaf.bits_per_weight, leaf.rotation,
+                                          logical=meta.get("logical_shape"), tile_words=meta.get("tile_words"))
+    leaf.logical_shape = leaf.in_pad, leaf.out_pad = (plan.in_features, plan.out_features)
+    leaf.trellis_suffix, leaf.su_suffix, leaf.sv_suffix = "ext.trellis", "su", "sv"
+    return plan.required_tokens
+
+
 def _finish_trellis(leaf, meta, mixed):
     k = leaf.bits_per_weight
     mask = meta.get("period16_mask")
@@ -639,7 +677,7 @@ def _leaf(name, meta, q, tensors, sidecars, required, auxiliary, *, defaults=Non
     if not trellis and "period16_mask" in meta:
         raise ValueError(f"{name} period16_mask requires trellis")
     trellis_rot, native_rot, hint = defaults or _leaf_defaults(q)
-    rot = trellis_rot if trellis else native_rot
+    rot = {} if fmt == QUANT_FORMAT_UTQ1 else trellis_rot if trellis else native_rot
     rot = rot | _object(meta["rotation"], f"{name} rotation") if "rotation" in meta else rot.copy()
     hints = (hint | _object(meta["compute_hint"], f"{name} compute_hint") if "compute_hint" in meta
              else hint.copy())
@@ -660,17 +698,39 @@ def _leaf(name, meta, q, tensors, sidecars, required, auxiliary, *, defaults=Non
     elif fmt in NATIVE_FORMATS:
         layout = (meta.get("scale_strategy"), meta.get("group_size"), meta.get("block_structure"))
         plan = leaf.plan = validate_native_leaf(name, fmt, parts, *layout, rot)
-        leaf.delegate_key = DelegateKey(fmt, *layout, plan.weight_scale_name, plan.has_input_global_scale)
+        leaf.delegate_key = DelegateKey(fmt, *layout, plan.weight_scale_name)
         required.update(plan.required_tokens)
+    elif fmt == QUANT_FORMAT_UTQ1:
+        required.update(_utq1(leaf, meta, parts))
     elif trellis:
         _trellis(leaf, meta, parts)
     else:
         _plain(leaf, parts, meta)
+    if "activation_bits" in meta or "activation_format" in meta:
+        if "activation_bits" in meta:
+            require(meta["activation_bits"] is not None, f"{name} explicit null activation_bits is invalid")
+        if "activation_format" in meta:
+            require(meta["activation_format"] is not None, f"{name} explicit null activation_format is invalid")
+        act_bits, act_fmt, act_tokens = validate_leaf_activation_precision(
+            name,
+            meta.get("activation_bits"),
+            meta.get("activation_format"),
+        )
+        require(leaf.quant_format != QUANT_FORMAT_UTQ1 or act_fmt in UTQ1_ACTIVATION_FORMATS[act_bits],
+                f"{name} utq1 has no activation_format {act_fmt!r}")
+        leaf.activation_bits = act_bits
+        leaf.activation_format = act_fmt
+        leaf.activation_precision_explicit = True
+        if leaf.quant_format == QUANT_FORMAT_UTQ1 and act_bits < DEFAULT_ACTIVATION_BITS:
+            required.add(UTQ1_ACTIVATION_PRECISION_TOKEN)
+        else:
+            required.update(act_tokens)
     return leaf
 
 
 def _cohorts(leaves, required):
-    rates, pairs, cohorts = {}, {}, {}
+    rates, pairs, cohorts, utq_groups = {}, {}, {}, set()
+    roles = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2", "w1": "w1", "w2": "w2", "w3": "w3"}
     for name, leaf in leaves.items():
         if "experts." not in name:
             continue
@@ -678,33 +738,23 @@ def _cohorts(leaves, required):
         if not expert:
             continue
         group, number, proj = expert.groups()
-        if proj not in ("gate_proj", "up_proj", "down_proj", "w1", "w2", "w3"):
-            raise ValueError(f"{name} unknown expert projection")
+        require(proj in roles, f"{name} unknown expert projection")
+        proj = roles[proj]
+        if leaf.quant_format == QUANT_FORMAT_UTQ1:
+            utq_groups.add(group)
         if leaf.quant_format in LEAF_TRELLIS_FORMATS:
             cohorts[name] = (group, proj)
             rates.setdefault((group, proj), set()).add(leaf.bits_per_weight)
-            if proj in ("gate_proj", "up_proj", "w1", "w3"):
+            if proj in ("w1", "w3"):
                 pairs.setdefault((group, int(number)), set()).add(leaf.bits_per_weight)
-    if any(len(values) > 1 for values in pairs.values()):
-        required.add("split_gate_up_k")
+    for (group, _), values in pairs.items():
+        if len(values) > 1:
+            require(group in utq_groups, f"{group} unsupported split_gate_up_k without utq1")
+            required.add("split_gate_up_k")
     mixed = {name for name, cohort in cohorts.items() if len(rates[cohort]) > 1}
     if mixed:
         required.add("per_expert_mixed_k")
     return mixed
-
-
-def _check_mx_scales(leaves, physical, locations):
-    by_file = {}
-    for leaf in leaves.values():
-        if leaf.quant_format in ("mxfp8_e4m3", "mxfp8_e5m2", "mxfp4"):
-            key = leaf.raw_name + ".weight_scale"
-            path, offset = locations[key]
-            by_file.setdefault(path, []).append((offset, key))
-    for path, scales in by_file.items():
-        with path.open("rb", buffering=0) as file:
-            for offset, key in sorted(scales):
-                for block in _blocks(file, offset, physical[key]["n_bytes"]):
-                    require(b"\xff" not in block, f"{key} invalid E8M0 byte 0xFF")
 
 
 def _tied(cfg, hf_config, leaves):
@@ -728,7 +778,7 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
                                  auxiliary_groups=None) -> CheckpointSpec:
     root = Path(model_dir)
     cfg = read_metadata(root / "config.json")
-    q = _config(root, cfg, supported_tokens)
+    q, sidecar_sha256 = _config(root, cfg, supported_tokens)
     current = "format_version" in q
     shards, tables, pads, locations = _physical(root, q)
     excluded = tuple(q.get("excluded_components", ()))
@@ -738,7 +788,8 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
     physical = shards | {key: t for _, _, new in tables.values() for key, t in new.items()}
     grouped = {}
     for key, tensor in physical.items():
-        name, _ = split_tensor_key(key)
+        name, suffix = split_tensor_key(key)
+        require(suffix != UTQ1_WEIGHT, f"{key} reserved internal tensor suffix")
         grouped.setdefault(name, {})[key] = tensor
     require(grouped, "no non-pad physical leaves")
     storage = _storage(q, grouped, shards)
@@ -752,6 +803,11 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
     defaults = _leaf_defaults(q)
     leaves = {n: _leaf(n, t, q, grouped[n], sidecars, required, auxiliary.get(n), defaults=defaults)
               for n, t in storage.items()}
+    formats = {leaf.quant_format for leaf in leaves.values()} & LEAF_TRELLIS_FORMATS
+    summary_book = q.get("codebook", CODEBOOK)
+    if QUANT_FORMAT_UTQ1 in formats or summary_book == UTQ1_CODEBOOK:
+        expected = UTQ1_CODEBOOK if formats == {QUANT_FORMAT_UTQ1} else CODEBOOK
+        require(summary_book == expected, f"utq1 checkpoint requires summary codebook {expected}")
     profile = q.get("compat_profile", COMPAT_STRICT)
     mixed = _cohorts(leaves, required)
     tokens = q.get("must_understand", [])
@@ -768,9 +824,9 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
         require(not any(key.startswith(s.raw_name + ".ext.")
                         for s in leaves.values() for key in s.stored_tensors), "strict forbids .ext.*")
     tied = _tied(cfg, hf_config, leaves)
-    _check_mx_scales(leaves, physical, locations)
     return CheckpointSpec(profile, q.get("format_version"), current, tokens, q.get("bits"), leaves,
                           pads, frozenset(physical), bool(tables), q, tied,
                           sidecar_specs=tuple(table for _, table, _ in tables.values()),
                           sidecar_files={prefix: rel for prefix, (rel, _, _) in tables.items()},
-                          excluded_components=excluded)
+                          excluded_components=excluded,
+                          sidecar_sha256=sidecar_sha256)

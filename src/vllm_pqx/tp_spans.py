@@ -6,10 +6,10 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from .spec_ext import (
-    DEFAULT_NATIVE_ROTATION, DEFAULT_TRELLIS_ROTATION, LEAF_TRELLIS_FORMATS,
-    MAX_SAFETENSORS_HEADER_BYTES, NATIVE_FORMATS, PAD_TO, QUANT_FORMAT_RTQ2, TILE,
+    UTQ1_SUFFIXES, DEFAULT_NATIVE_ROTATION, DEFAULT_TRELLIS_ROTATION, LEAF_TRELLIS_FORMATS,
+    MAX_SAFETENSORS_HEADER_BYTES, NATIVE_FORMATS, PAD_TO, QUANT_FORMAT_UTQ1, QUANT_FORMAT_RTQ2, TILE,
     WIRE_WIDTH, _read_header, _tensor_bounds, require, rotation_tokens, split_tensor_key,
-    validate_native_leaf, validate_trellis_layout,
+    validate_utq1_leaf, validate_native_leaf, validate_trellis_layout,
 )
 
 
@@ -137,6 +137,21 @@ def _select(axis, dim, offset, width, rank, size, segments):
     return () if slices == ((0, dim),) else slices
 
 
+def utq1_ranges(segments):
+    require(all(first % TILE == 0 and width % TILE == 0 for first, width in segments),
+            f"utq1_unaligned_shard: {segments} needs align={TILE}")
+    return tuple((first, first + width) for first, width in coalesce_segments(segments))
+
+
+def _utq1(leaf, parts, row):
+    logical = None if leaf.logical_shape is None else list(leaf.logical_shape)
+    plan = validate_utq1_leaf(leaf.name, parts, leaf.bits_per_weight, leaf.rotation, logical=logical)
+    require(leaf.plan is None or leaf.plan == plan, f"{leaf.name} utq1 plan mismatch")
+    return (plan.in_features if row else plan.out_features), TILE, {
+        "ext.trellis": (0 if row else 1, TILE), "su" if row else "sv": (0, 1),
+    }
+
+
 def _trellis(leaf, parts, row, rotation):
     rotation_tokens(leaf.name, rotation, DEFAULT_TRELLIS_ROTATION)
     logical = leaf.logical_shape
@@ -152,25 +167,18 @@ def _trellis(leaf, parts, row, rotation):
 
 
 def _native(leaf, parts, row, rotation):
-    fmt = leaf.quant_format
     block = "weight_scale_inv" in parts
-    if fmt == "fp8_e4m3":
-        strategy, group = ("block" if block else "channel"), None
-    else:
-        strategy, group = ("tensor_group", 16) if fmt == "nvfp4" else ("group", 32)
-    plan = validate_native_leaf(leaf.name, fmt, parts, strategy, group,
+    plan = validate_native_leaf(leaf.name, leaf.quant_format, parts, "block" if block else "channel", None,
                                 (PAD_TO, PAD_TO) if block else None, rotation)
-    for attr in ("weight_name", "weight_scale_name", "in_features", "out_features", "has_input_global_scale"):
+    for attr in ("weight_name", "weight_scale_name", "in_features", "out_features"):
         value = getattr(plan, attr)
         require(getattr(leaf.plan, attr, value) == value, f"{leaf.name} {attr} mismatch")
     require(bool(leaf.has_bias) == ("bias" in parts), f"{leaf.name} bias mismatch")
-    pack = 2 if fmt in ("mxfp4", "nvfp4") else 1
     axis = 1 if row else 0
-    layout = {plan.weight_name: (axis, pack if row else 1), "suh" if row else "svh": (0, 1)}
-    unit = PAD_TO if block else (group if row else 1)
-    if unit:
-        layout[plan.weight_scale_name] = axis, unit
-    return (plan.in_features if row else plan.out_features), unit or 1, layout
+    layout = {plan.weight_name: (axis, 1), "suh" if row else "svh": (0, 1)}
+    if block or not row:  # a channel scale has no input axis
+        layout[plan.weight_scale_name] = axis, PAD_TO if block else 1
+    return (plan.in_features if row else plan.out_features), PAD_TO if block else 1, layout
 
 
 def _ranges(shape, itemsize, axis, unit, segments):
@@ -188,7 +196,7 @@ def plan_leaf_spans(leaf, header, header_len, *, axis="replicated", offset=None,
             0 < header_len <= MAX_SAFETENSORS_HEADER_BYTES, "invalid header or header length")
     require(axis in ("row", "col", "replicated"), f"invalid axis {axis}")
     prefix, fmt = leaf.raw_name or leaf.name, leaf.quant_format
-    native = fmt in NATIVE_FORMATS
+    native, utq1 = fmt in NATIVE_FORMATS, fmt == QUANT_FORMAT_UTQ1
     require(not leaf.is_ring_embedding, f"{prefix} unsupported ring embedding")
     require(native or (isinstance(fmt, str) and fmt in LEAF_TRELLIS_FORMATS and fmt != QUANT_FORMAT_RTQ2),
             f"{prefix} unsupported quant_format {fmt}")
@@ -197,7 +205,7 @@ def plan_leaf_spans(leaf, header, header_len, *, axis="replicated", offset=None,
         if native:
             keys = [key for key in header if key.startswith(prefix + ".") and split_tensor_key(key)[0] == prefix]
         else:
-            suffixes = [leaf.trellis_suffix, leaf.su_suffix, leaf.sv_suffix, "mul1"]
+            suffixes = list(UTQ1_SUFFIXES) if utq1 else [leaf.trellis_suffix, leaf.su_suffix, leaf.sv_suffix, "mul1"]
             if leaf.has_bias:
                 suffixes.append("bias")
             keys = [prefix + "." + suffix for suffix in suffixes]
@@ -214,15 +222,21 @@ def plan_leaf_spans(leaf, header, header_len, *, axis="replicated", offset=None,
     require(isinstance(leaf.rotation, dict), f"{prefix} invalid rotation")
     plain = native and leaf.rotation.get("kind", "none") == "none"
     rotation = (DEFAULT_NATIVE_ROTATION if plain else DEFAULT_TRELLIS_ROTATION) | leaf.rotation
-    dim, align, layout = _native(leaf, parts, row, rotation) if native else _trellis(leaf, parts, row, rotation)
+    if utq1:
+        dim, align, layout = _utq1(leaf, parts, row)
+    else:
+        dim, align, layout = _native(leaf, parts, row, rotation) if native else _trellis(leaf, parts, row, rotation)
     if not row:
         layout["bias"] = (0, 1)
     if rotation["kind"] != "none" and rotation["sides"] in ("in_out", "in_only" if row else "out_only"):
         align = max(align, rotation["block_size"])
+    if utq1 and segments is not None:
+        coalesce_segments(segments)
+        utq1_ranges(segments)
     slices = _select(axis, dim, offset, width, tp_rank, tp_size, segments)
     padded_slices = []
     for off, length in slices:
-        tail = not native and off + length == dim
+        tail = not (native or utq1) and off + length == dim
         require(off % align == 0 and (length % align == 0 or tail),
                 f"{prefix} needs align={align} axis={axis} offset={off} width={length} dim={dim}")
         padded_slices.append((off, pad_128(dim) - off if tail else length))

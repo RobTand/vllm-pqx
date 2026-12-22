@@ -5,6 +5,7 @@ import dataclasses
 import inspect
 import os
 import re
+import weakref
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 
@@ -14,14 +15,15 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 
 from . import ops, ring
-from .delegate import NativeDelegationRegistry
+from .delegate import NativeDelegationRegistry, _stock_config, declared_activation_bits
 from .linear import PqxLinearMethod
+from .native_dispatch import detect_hardware_profile, plan_native_dispatch
 from .spec import (component_names, in_component, load_and_validate_checkpoint, register_auxiliary_group,
                    validate_raw_quant_config)
-from .spec_ext import (COMPAT_QUANT_METHOD, LEAF_TRELLIS_FORMATS, NATIVE_FORMATS,
-                       PAD_TENSOR_PREFIXES, QUANT_METHOD, TORCH_TO_WIRE_DTYPE,
+from .spec_ext import (UTQ1_WEIGHT, COMPAT_QUANT_METHOD, DEFAULT_ACTIVATION_BITS, LEAF_TRELLIS_FORMATS, NATIVE_FORMATS,
+                       PAD_TENSOR_PREFIXES, QUANT_FORMAT_UTQ1, QUANT_METHOD, TORCH_TO_WIRE_DTYPE,
                        extract_leaf_suffix, is_pad_key, require, split_tensor_key)
-from .stacked_linear import lookup_stacked_linear
+from .stacked_linear import utq1_stack_leaves, lookup_stacked_linear
 
 
 def _nonempty(value):
@@ -138,8 +140,12 @@ def _components(layer, prefix, mapping, leaves):
     parent, dot, name = prefix.rpartition(".")
     spec = lookup_stacked_linear(layer)
     if spec is not None:
-        return [parent + dot + part for part in spec.components], dict(
-            partition_modes=spec.partition_modes, shard_id_map=spec.shard_id_map, shard_groups=spec.shard_groups)
+        names = [parent + dot + part for part in spec.components]
+        if prefix in leaves and names != [prefix] and any(n in leaves for n in names):
+            require(not any(leaves[n].quant_format == QUANT_FORMAT_UTQ1 for n in (prefix, *names) if n in leaves),
+                    f"{prefix} ambiguous fused and split {spec.kind} leaves")
+        return names, dict(partition_modes=spec.partition_modes, shard_id_map=spec.shard_id_map,
+                           shard_groups=spec.shard_groups)
     if isinstance(layer, linear.QKVParallelLinear):
         kind, parts = "QKV", ("q_proj", "k_proj", "v_proj")
     elif isinstance(layer, linear.MergedColumnParallelLinear):
@@ -151,8 +157,6 @@ def _components(layer, prefix, mapping, leaves):
     if prefix in leaves and names != [prefix]:
         if any(n in leaves for n in names):
             raise ValueError(f"{prefix} ambiguous fused and split {kind} leaves")
-        if leaves[prefix].quant_format in NATIVE_FORMATS:
-            raise NotImplementedError(f"{prefix} unsupported fused native projection")
         names = [prefix]
     return names, {}
 
@@ -188,13 +192,17 @@ class PqxConfig(QuantizationConfig):
         self._bound_sidecars = set()
         self.checkpoint = None
         self._ext_key_map = {}
+        self._remapped_utq1 = {}
+        self._remapped_utq1_values = {}
         self._vllm_mappers = []
         self._claimed_leaves = set()
         self._claimed_modules = set()
         self._warm_keys = set()
+        self._utq_pool = ops.Utq1WorkspacePool()
         self._warm_moe_keys = set()
         self._warm_rdna_devices = set()
         self._expert_index = None
+        self._hardware_profile = None
         self._checked = self._tied = False
 
     @staticmethod
@@ -286,7 +294,8 @@ class PqxConfig(QuantizationConfig):
             else:
                 continue
             prefix = leaf.raw_name + "."
-            self._ext_key_map[prefix + suffix] = prefix + suffix.removeprefix("ext.")
+            destination = UTQ1_WEIGHT if leaf.quant_format == QUANT_FORMAT_UTQ1 else suffix.removeprefix("ext.")
+            self._ext_key_map[prefix + suffix] = prefix + destination
         self.checkpoint, self.raw_qcfg = ck, ck.raw_qcfg
         self._tied = ck.tie_word_embeddings
         # A stripped checkpoint has no leaf below an excluded component; a full one keeps them out of consumption.
@@ -328,18 +337,79 @@ class PqxConfig(QuantizationConfig):
         # Return a base WeightsMapper: vLLM AutoWeightsLoader combines mappers with `|=`,
         # whose __or__ copies only dataclass fields and drops subclass overrides.
         def _remap_ext_weights(weights):
-            self.verify_complete_consumption()
+            if any(key.endswith("." + UTQ1_WEIGHT) for key in exact.values()):
+                self._exact_rules(exact, include_substr=True)
+            else:
+                self.verify_complete_consumption()
+            invocation = object()
             for key, tensor in weights:
                 if is_pad_key(key) or key in self._excluded_keys:
                     continue
                 if key in exact:
-                    yield exact[key], tensor
-                elif ".ext." in key:
+                    dest = exact[key]
+                    if dest.endswith("." + UTQ1_WEIGHT):
+                        self._record_remapped_utq1(key, dest, tensor, invocation)
+                    yield dest, tensor
+                elif key.endswith("." + UTQ1_WEIGHT) and self._accept_remapped_utq1(key, tensor, invocation):
+                    yield key, tensor
+                elif ".ext." in key or key.endswith("." + UTQ1_WEIGHT):
                     raise ValueError(f"unvalidated extension key {key}")
                 else:
                     yield key, tensor
 
         return WeightsMapper(weights_transforms=[_remap_ext_weights], orig_to_new_prefix=drop_pads)
+
+    def _record_remapped_utq1(self, raw_key, dest, tensor, invocation):
+        """Record a validated ext.trellis -> utq1_trellis tensor so nested AutoWeightsLoader passes
+        (e.g. Qwen3ForCausalLM -> Qwen3Model) remain idempotent without admitting forged keys or leaking tensors."""
+        leaf = self._raw_leaves.get(split_tensor_key(raw_key)[0])
+        allowed = (dest,) if leaf is None or leaf.name == leaf.raw_name else (dest, f"{leaf.name}.{UTQ1_WEIGHT}")
+        tid = id(tensor)
+        entry = self._remapped_utq1.get(tid)
+        if entry is not None and entry[0]() is tensor:
+            entry[1][dest] = [invocation, allowed]
+            return
+        store = self._remapped_utq1
+
+        def _drop(ref, *, _tid=tid, _store=store):
+            cur = _store.get(_tid)
+            if cur is not None and cur[0] is ref:
+                _store.pop(_tid, None)
+
+        try:
+            ref = weakref.ref(tensor, _drop)
+        except TypeError:
+            self._remapped_utq1_values[dest] = [invocation, allowed, tensor]
+            return
+        store[tid] = (ref, {dest: [invocation, allowed]})
+
+    def _accept_remapped_utq1(self, key, tensor, invocation):
+        suffix = "." + UTQ1_WEIGHT
+
+        def matches(allowed):
+            if any(full == key or full.endswith("." + key) for full in allowed):
+                return True
+            if getattr(tensor, "shard_id", None) is not None:
+                prefix = key.removesuffix(suffix)
+                return any(
+                    (mod == prefix or mod.endswith("." + prefix))
+                    and any(full.removesuffix(suffix).rpartition(".")[0] == mod.rpartition(".")[0] for full in allowed)
+                    for mod in self._claimed_modules
+                )
+            return False
+
+        entry = self._remapped_utq1.get(id(tensor))
+        if entry is not None and entry[0]() is tensor:
+            for state in entry[1].values():
+                if state[0] is not invocation and matches(state[1]):
+                    state[0] = invocation
+                    return True
+            return False
+        for state in self._remapped_utq1_values.values():
+            if state[2] is tensor and state[0] is not invocation and matches(state[1]):
+                state[0] = invocation
+                return True
+        return False
 
     def _exact_rules(self, exact, *, include_substr=False):
         """Check consumption and return the post-pre-stage exact renames/drops and all checkpoint names."""
@@ -380,7 +450,7 @@ class PqxConfig(QuantizationConfig):
         for key in sorted(ck.physical_non_pad_keys - self._excluded_keys - active_exact.keys()):
             mid_key = pre(key)
             if mid_key is not None:
-                if mid_key in rules:
+                if mid_key in rules or mid_key.endswith("." + UTQ1_WEIGHT):
                     raise ValueError(f"ambiguous weight mapping for {mid_key}")
                 live_names.add(mid_key)
         for new in rules.values():
@@ -416,7 +486,12 @@ class PqxConfig(QuantizationConfig):
             self._excluded_written.add(raw_key)
 
     def _record_shard(self, leaf, kind, destination, shard_id=None):
-        suffix = leaf.trellis_suffix if kind == "trellis" else kind
+        if kind in ("trellis", UTQ1_WEIGHT):
+            suffix = leaf.trellis_suffix
+        elif leaf.quant_format in NATIVE_FORMATS and leaf.plan is not None and leaf.plan.is_rotated and kind == "weight":
+            suffix = leaf.plan.weight_name
+        else:
+            suffix = kind
         raw = f"{leaf.raw_name}.{suffix}"
         if raw in leaf.stored_tensors:
             self.record_write(raw, destination, shard_id)
@@ -595,19 +670,32 @@ class PqxConfig(QuantizationConfig):
         if head and self._tied and (trellis or native):
             raise ValueError("quantized lm_head requires tie_word_embeddings=false")
         if native:
-            if len(components) != 1:
-                raise NotImplementedError(f"{prefix} mixed or packed native projections")
-            s = native[0]
-            d, n = s.plan.in_features, s.plan.out_features
-            actual = (getattr(layer, "input_size", getattr(layer, "embedding_dim", d)),
-                      getattr(layer, "output_size", getattr(layer, "org_vocab_size", n)))
-            if actual != (d, n):
-                raise ValueError(f"{prefix} native shape {(d, n)} does not match {actual}")
-            method = self.native.get_quant_method(s.delegate_key, layer, prefix, rotation=s.rotation)
+            if len(components) == 1 and stacked is None:
+                s = native[0]
+                d, n = s.plan.in_features, s.plan.out_features
+                out_dim = (getattr(layer, "org_vocab_size", getattr(layer, "output_size", n))
+                           if head else getattr(layer, "output_size", getattr(layer, "org_vocab_size", n)))
+                actual = (getattr(layer, "input_size", getattr(layer, "embedding_dim", d)), out_dim)
+                if actual != (d, n):
+                    raise ValueError(f"{prefix} native shape {(d, n)} does not match {actual}")
+                if self.native._factory is not _stock_config:
+                    method = self.native.get_quant_method(
+                        s.delegate_key, layer, prefix, rotation=s.rotation,
+                        leaf_activation_bits=DEFAULT_ACTIVATION_BITS if head else declared_activation_bits(s, self.native.tokens),
+                    )
+                else:
+                    profile = self._hardware_profile or detect_hardware_profile()
+                    plan_native_dispatch(s.delegate_key, profile, stock_supported=True)
+                    method = PqxLinearMethod(utq1_stack_leaves(components), is_lm_head=head, prefix=prefix,
+                                             config=self)
+            else:
+                method = PqxLinearMethod(utq1_stack_leaves(components), is_lm_head=head, prefix=prefix,
+                                         config=self, **(stacked or {}))
         elif trellis:
-            if len(trellis) != len(names):
+            if len(trellis) != len(names) and not any(s.quant_format == QUANT_FORMAT_UTQ1 for s in trellis):
                 raise ValueError(f"{prefix} mixed trellis and unquantized components")
-            method = PqxLinearMethod(trellis, is_lm_head=head, prefix=prefix, config=self, **(stacked or {}))
+            method = PqxLinearMethod(utq1_stack_leaves(components), is_lm_head=head, prefix=prefix,
+                                     config=self, **(stacked or {}))
         else:
             method = None if head else linear.UnquantizedLinearMethod()
         self._claimed_leaves.update(names)
@@ -627,12 +715,13 @@ class PqxConfig(QuantizationConfig):
             raise ValueError(f"{prefix} missing checkpoint expert leaves")
         if any(s.is_ring_embedding for s in group.values()):
             raise NotImplementedError(f"{prefix} ring embedding cannot serve an expert")
-        if any(s.quant_format in NATIVE_FORMATS for s in group.values()):
-            raise NotImplementedError(f"{prefix} native experts are unsupported")
+        has_native = any(s.quant_format in NATIVE_FORMATS for s in group.values())
         quantized = {s.quant_format in LEAF_TRELLIS_FORMATS for s in group.values()}
-        if len(quantized) > 1:
-            raise ValueError(f"{prefix} mixed trellis and unquantized experts")
-        if True in quantized:
+        if has_native or len(quantized) > 1:
+            from .moe_mixed import PqxMixedMoEMethod
+            method = PqxMixedMoEMethod(layer.moe_config, group, prefix=prefix, config=self)
+            method.bind(layer)
+        elif True in quantized:
             from .moe import PqxMoEMethod
             method = PqxMoEMethod(layer.moe_config, group, prefix=prefix, config=self)
             method.bind(layer)
