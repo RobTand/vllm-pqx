@@ -18,6 +18,7 @@ from .runtime_contract import (
     HW_FP8_M_THRESHOLD,
     NATIVE_FP_ABI_VERSION,
     SILICON_PROFILES,
+    UNDECLARED_FP8_ACTIVATION_BITS,
 )
 from .spec_ext import (
     DEFAULT_NATIVE_ROTATION,
@@ -80,15 +81,16 @@ def hardware_profile_override(profile: HardwareProfile | None):
 def _validate_native_fp_module(mod) -> Any | None:
     if mod is None:
         return None
-    if getattr(mod, "NATIVE_FP_ABI_VERSION", None) != NATIVE_FP_ABI_VERSION:
-        return None
-    if not callable(getattr(mod, "native_fp_linear", None)):
-        return None
+    abi = getattr(mod, "NATIVE_FP_ABI_VERSION", None)
+    if abi != NATIVE_FP_ABI_VERSION or not callable(getattr(mod, "native_fp_linear", None)):
+        raise RuntimeError(f"native_fp has ABI {abi!r}, but this vllm-pqx needs ABI v{NATIVE_FP_ABI_VERSION}")
     return mod
 
 
 def get_native_fp(device: torch.device | int | None = None):
-    """Return the optional pqx_ext.native_fp (or pqx_metal.native_fp) module if installed and ABI v1."""
+    """Return the optional pqx_ext.native_fp (or pqx_metal.native_fp) module, or None when it is not installed.
+
+    An installed module that does not load or has another ABI raises: it must not select the stock route silently."""
     if _NATIVE_FP_OVERRIDE is _SENTINEL:
         return None
     if _NATIVE_FP_OVERRIDE is not None:
@@ -98,12 +100,12 @@ def get_native_fp(device: torch.device | int | None = None):
         try:
             import pqx_metal.native_fp as metal_mod
             return _validate_native_fp_module(metal_mod)
-        except Exception:
+        except ModuleNotFoundError:
             return None
     try:
         import pqx_ext.native_fp as mod
         return _validate_native_fp_module(mod)
-    except Exception:
+    except ModuleNotFoundError:
         return None
 
 
@@ -226,7 +228,8 @@ def plan_native_dispatch(
 ) -> NativeDispatchPlan:
     """Resolve hardware-maximal decode/prefill dispatch, failing closed if unsupported.
 
-    ``activation_bits`` is the declared activation precision of the leaf: a hardware route below it is not eligible.
+    ``activation_bits`` is the declared activation precision of the leaf, or None for the undeclared floor of its
+    scale strategy: a hardware route below it is not eligible.
 
     Never silently falls back to an unquantized FP64 reference path.
     """
@@ -241,7 +244,7 @@ def plan_native_dispatch(
     if profile.has_native_fp:
         # WS-16 native_fp hw_fp8_gemm_into supports fp8_e4m3_channel only;
         # block-128 FP8 routes prefill to dequant_blas (W8A16).
-        floor = activation_bits or 0
+        floor = activation_bits or UNDECLARED_FP8_ACTIVATION_BITS[key.scale_strategy]
         if key.scale_strategy == "channel" and hw_ok and floor <= 8:
             prefill = "hw_fp8"
             hw_m = profile.hw_fp8_m_threshold
@@ -609,8 +612,11 @@ def build_native_slice_runner(
     prefix: str = "",
     tensors: dict[str, torch.Tensor] | None = None,
     buffer_prefix: str = "_pqx",
+    activation_bits: int | None = None,
 ) -> NativeSliceRunner:
-    """Bind one loaded native slice to pqx_ext.native_fp or stock vLLM delegation, failing closed otherwise."""
+    """Bind one loaded native slice to pqx_ext.native_fp or stock vLLM delegation, failing closed otherwise.
+
+    ``activation_bits`` replaces the declaration of the leaf. A routed expert passes 16."""
     key = spec.delegate_key
     mod = get_native_fp(device)
     eff_profile = profile if (mod is not None) == profile.has_native_fp else HardwareProfile(
@@ -622,7 +628,8 @@ def build_native_slice_runner(
         decode_m_threshold=profile.decode_m_threshold,
         hw_fp8_m_threshold=profile.hw_fp8_m_threshold,
     )
-    activation_bits = declared_activation_bits(spec, native_registry.tokens if native_registry is not None else ())
+    if activation_bits is None:
+        activation_bits = declared_activation_bits(spec, native_registry.tokens if native_registry is not None else ())
     plan = plan_native_dispatch(key, eff_profile, stock_supported=native_registry is not None,
                                 activation_bits=activation_bits)
 

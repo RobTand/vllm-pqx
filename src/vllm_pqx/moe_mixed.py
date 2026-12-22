@@ -34,6 +34,7 @@ from .native_dispatch import (
 )
 from .runtime_contract import aligned_slab_slot
 from .spec_ext import (
+    DEFAULT_ACTIVATION_BITS,
     LEAF_TRELLIS_FORMATS,
     NATIVE_FORMATS,
     PAD_TO,
@@ -737,7 +738,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                             leaf, layer, f"moe_{role}_{local}", device, in_dim, out_dim, self._params_dtype,
                             profile=profile, native_registry=native_registry,
                             prefix=f"{self.prefix}.{e}.{role}",
-                            tensors=role_tensors,
+                            tensors=role_tensors, activation_bits=DEFAULT_ACTIVATION_BITS,
                         )
                         if runner.plan.decode_backend == "stock_vllm":
                             # Only remove staging buffers for keys actually transferred to stock_layer;

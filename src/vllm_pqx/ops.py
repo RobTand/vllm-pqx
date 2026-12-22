@@ -852,9 +852,9 @@ def utq1_activation_format(leaf):
 
 
 def require_a16_experts(prefix, leaves):
-    """Routed UTQ1 experts run A16 on every route. A declaration of fewer bits is refused before any expert is bound."""
+    """Routed experts of each format run A16 on every route. A declaration of fewer bits is refused before any expert is bound."""
     for leaf in leaves:
-        require(leaf.quant_format != QUANT_FORMAT_UTQ1 or utq1_activation_format(leaf) == "bf16",
+        require(leaf.activation_bits == DEFAULT_ACTIVATION_BITS,
                 f"{prefix} routed experts run A16 activations, but {leaf.name} declares {leaf.activation_format or leaf.activation_bits}")
 
 

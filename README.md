@@ -45,7 +45,9 @@ See [third-party notices](THIRD_PARTY_NOTICES.md).
   stacked BF16 decode epilogue keeps its scratch the same way and allocates
   none in capture, so warm up on the capture stream first.
   See the [source status](docs/PQX_SPEC_v1.0.md#runtime-support).
-- The plugin serves native FP8 E4M3 linears. Rotated layers
+- The plugin serves native FP8 E4M3 linears, eager and with `torch.compile`.
+  Stock vLLM runs block-scale FP8 with A8 activations for all rows, so a
+  block-scale leaf needs `pqx_ext` with `native_fp`. Rotated layers
   apply the transforms on the specified sides. Token embeddings support `mul1_ring`.
   The reader validates n-gram sidecars. Serving requires an explicit binding.
   A `pqx-1.0` configuration can list several tables in `ngram_sidecars`.

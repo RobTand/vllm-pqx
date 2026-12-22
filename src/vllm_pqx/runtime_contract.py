@@ -8,6 +8,9 @@ from .spec_ext import (
 NATIVE_FP_ABI_VERSION = 1
 DECODE_M_THRESHOLD = 8
 HW_FP8_M_THRESHOLD = 32
+# The lowest prefill activation bits of a dense native FP8 leaf that declares none, by scale strategy. These are the
+# activations that the planner prices: W8A8 for channel scales and W8A16 for block scales. Decode is always A16.
+UNDECLARED_FP8_ACTIVATION_BITS = {"channel": 8, "block": 16}
 
 # Canonical silicon capability table (published via UTQ1_RUNTIME_CONTRACT["silicon_profiles"]).
 # Runtime dispatch detects hardware dynamically via driver/device properties (zero hardcoded hostnames).
@@ -142,6 +145,7 @@ UTQ1_RUNTIME_CONTRACT = {
     "activation_dtypes": ("fp16", "bf16"),
     "activation_precision": {
         "capability_token": UTQ1_ACTIVATION_PRECISION_TOKEN,
+        "capability_token_scope": "utq1_leaves",
         "default_format": "bf16",
         "format_bits": dict(ACTIVATION_FORMAT_BITS),
         "native_targets": {
@@ -230,6 +234,8 @@ UTQ1_RUNTIME_CONTRACT = {
         "hw_fp8_m_threshold": HW_FP8_M_THRESHOLD,
         "formats": NATIVE_FORMATS,
         "hw_fp8_formats": ("fp8_e4m3_channel",),
+        "undeclared_dense_prefill_min_activation_bits": UNDECLARED_FP8_ACTIVATION_BITS,
+        "dense_compile_op": "pqx_native_fp_linear_fwd",
         "bucket_b_table_bytes_per_expert": 128,
         "bucket_b_g2l_bytes_per_global_expert": 4,
         "bucket_b_decode_capture_safe": True,

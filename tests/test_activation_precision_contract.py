@@ -234,8 +234,8 @@ def test_native_delegation_enforces_monotonic_floor():
     with pytest.raises(RuntimeError, match="monotonic activation safety violation"):
         reg.get_quant_method(key_fp8_w8a8, object(), "l0.down", leaf_activation_bits=16)
 
-    # Allows monotonic upgrades (A4 leaf on W8A8, A8 leaf on W8A16).
-    assert reg.get_quant_method(key_fp8_w8a8, object(), "l0.q", leaf_activation_bits=4) is not None
+    # Allows monotonic upgrades (A4 leaf on W8A8 with an A16 decode method, A8 leaf on W8A16).
+    assert reg.get_quant_method(key_fp8_w8a8, object(), "l0.q", leaf_activation_bits=4, decode_method=_FakeInner()) is not None
     assert reg.get_quant_method(key_fp8_w8a16, object(), "l0.q", leaf_activation_bits=8) is not None
 
 
@@ -358,7 +358,7 @@ def test_exl3_int8_gemv_decode_guard(runtime, monkeypatch):
 
 
 def test_native_delegation_decode_a16_guard_and_routing():
-    """P0 regression: NativeDelegationRegistry guards M <= decode_m_threshold on W8A8 delegates."""
+    """P0 regression: NativeDelegationRegistry binds a W8A8 delegate only with an A16 method for M <= decode_m_threshold."""
     from types import SimpleNamespace
     import torch
     from vllm_pqx.delegate import (
@@ -367,7 +367,7 @@ def test_native_delegation_decode_a16_guard_and_routing():
         RotatedNativeLinearMethod,
         _DecodeA16GuardedNativeMethod,
     )
-    from vllm_pqx.spec_ext import DEFAULT_DECODE_M_THRESHOLD, DEFAULT_TRELLIS_ROTATION
+    from vllm_pqx.spec_ext import DEFAULT_TRELLIS_ROTATION
 
     class _TrackingNativeMethod:
         def __init__(self, tag):
@@ -397,40 +397,15 @@ def test_native_delegation_decode_a16_guard_and_routing():
         def apply_vllm_mapper(self, mapper):
             pass
 
-    quant_keys = [
-        (DelegateKey("fp8_e4m3", "block", None, (128, 128), "weight_scale_inv"), 8),
-    ]
+    key_a8 = DelegateKey("fp8_e4m3", "block", None, (128, 128), "weight_scale_inv")
 
-    # 1) Unguarded W8A8 delegate (decode_method=None) MUST fail closed for 0 < M <= 8,
-    #    while permitting prefill M > 8 and opting out of fused pre-quantization!
-    for key, leaf_bits in quant_keys:
-        box = []
-        reg = NativeDelegationRegistry(
-            {"native_fp8_fp4", "per_leaf_activation_precision"},
-            config_factory=lambda kind, args, _b=box: _FakeConfig(_b),
-        )
-        layer = SimpleNamespace()
-        method = reg.get_quant_method(key, layer, "l0.proj", leaf_activation_bits=leaf_bits)
-        method.create_weights(layer, 128, [128], 128, 128, torch.float16)
-        assert layer.requires_unquantized_input is True
-        method.process_weights_after_loading(layer)
-        assert box[-1].processed is True
-
-        # Decode shapes (M=1, M=8, 3D 2x4=8, 1D unbatched M=1) MUST fail closed!
-        for dec_shape in ((1, 128), (DEFAULT_DECODE_M_THRESHOLD, 128), (2, 4, 128), (128,)):
-            with pytest.raises(RuntimeError, match="decode A16 activation invariant violation"):
-                method.apply(layer, torch.zeros(dec_shape, dtype=torch.float16))
-        assert box[-1].calls == []
-
-        # Non-Tensor pre-quantized input fails closed with TypeError!
-        with pytest.raises(TypeError, match="unquantized Tensor"):
-            method.apply(layer, (torch.zeros((16, 128)), torch.ones(16)))
-
-        # Prefill shapes (M=9, M=32, 3D 3x4=12) dispatch to quantized inner delegate!
-        for pre_shape in ((DEFAULT_DECODE_M_THRESHOLD + 1, 128), (32, 128), (3, 4, 128)):
-            out = method.apply(layer, torch.zeros(pre_shape, dtype=torch.float16))
-            assert float(out.mean().item()) == 1.0
-        assert len(box[-1].calls) == 3
+    # 1) A W8A8 delegate with no A16 decode method is refused at bind. A row check in apply() is not sufficient,
+    #    because a compiled graph keeps only the side of the branch that its first trace took.
+    reg = NativeDelegationRegistry({"native_fp8_fp4", "per_leaf_activation_precision"},
+                                   config_factory=lambda kind, args: _FakeConfig([]))
+    for leaf_bits in (4, 8):
+        with pytest.raises(RuntimeError, match="decode A16 activation invariant violation"):
+            reg.get_quant_method(key_a8, SimpleNamespace(), "l0.proj", leaf_activation_bits=leaf_bits)
 
     # 2) Row-dependent routing with explicit A16 decode_method_factory (and custom threshold=4):
     #    M <= threshold routes to A16 decode_method; M > threshold routes to quantized inner!
@@ -448,10 +423,12 @@ def test_native_delegation_decode_a16_guard_and_routing():
         decode_method_factory=_decode_factory,
         decode_m_threshold=4,
     )
-    key_a8 = DelegateKey("fp8_e4m3", "block", None, (128, 128), "weight_scale_inv")
     layer2 = SimpleNamespace()
     m2 = reg_routed.get_quant_method(key_a8, layer2, "l0.q", leaf_activation_bits=4)
     m2.create_weights(layer2, 128, [128], 128, 128, torch.float16)
+    assert layer2.requires_unquantized_input is True
+    with pytest.raises(TypeError, match="unquantized Tensor"):
+        m2.apply(layer2, (torch.zeros((16, 128)), torch.ones(16)))
     m2.process_weights_after_loading(layer2)
     assert box2[0].processed is True and decode_box[0].processed is True
 
@@ -498,8 +475,8 @@ def test_native_delegation_decode_a16_guard_and_routing():
     m_rot.apply(mod, torch.ones((16, 128), dtype=torch.float16))
     assert dec_callable_calls == [(2, 128)] and box3[0].calls == [("quant_prefill", (16, 128))]
 
-    # 4) Already-A16 native keys (fp8 channel W8A16) are NOT wrapped in decode guard,
-    #    and legacy pre-WS-18 checkpoints without per_leaf_activation_precision stay backward-compatible!
+    # 4) Already-A16 native keys (fp8 channel W8A16) are NOT wrapped in decode guard. An undeclared block leaf is
+    #    priced at A16, so the A8 stock kernel is refused for it with no activation token too.
     box4 = []
     reg_a16 = NativeDelegationRegistry(
         {"native_fp8_fp4", "per_leaf_activation_precision"},
@@ -513,7 +490,5 @@ def test_native_delegation_decode_a16_guard_and_routing():
         {"native_fp8_fp4"},
         config_factory=lambda kind, args: _FakeConfig(box5),
     )
-    m_legacy = reg_legacy.get_quant_method(
-        key_a8, SimpleNamespace(), "l0.legacy"
-    )
-    assert not isinstance(m_legacy, _DecodeA16GuardedNativeMethod)
+    with pytest.raises(RuntimeError, match="monotonic activation safety violation"):
+        reg_legacy.get_quant_method(key_a8, SimpleNamespace(), "l0.legacy")

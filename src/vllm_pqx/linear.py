@@ -800,9 +800,9 @@ class PqxLinearMethod(LinearMethodBase):
         return y if y.dtype == dtype else y.to(dtype)
 
     def _activation_precision_contract_active(self) -> bool:
-        """True when per-leaf activation precision is active for this checkpoint or layer."""
+        """True when per-leaf activation precision is active for this checkpoint or layer. The v2 token covers UTQ1 leaves only."""
         ckpt = getattr(getattr(self, "config", None), "checkpoint", None)
-        if ckpt is not None and bool(set(getattr(ckpt, "must_understand", ())) & {"per_leaf_activation_precision", "per_leaf_activation_precision_v2"}):
+        if ckpt is not None and "per_leaf_activation_precision" in getattr(ckpt, "must_understand", ()):
             return True
         return any(
             getattr(sp, "activation_precision_explicit", hasattr(sp, "activation_bits"))

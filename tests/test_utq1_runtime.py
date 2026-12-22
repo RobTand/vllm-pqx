@@ -1221,6 +1221,8 @@ def test_runtime_contract_declares_v2_activation_precision():
     assert UTQ1_RUNTIME_CONTRACT["activation_contract"] == "per_leaf_prefill_activation_v2"
     ap = UTQ1_RUNTIME_CONTRACT["activation_precision"]
     assert ap["capability_token"] == "per_leaf_activation_precision_v2"
+    assert ap["capability_token_scope"] == "utq1_leaves"
+    assert UTQ1_RUNTIME_CONTRACT["native_dispatch"]["undeclared_dense_prefill_min_activation_bits"] == {"channel": 8, "block": 16}
     assert ap["prefill_min_rows"] == 257
     assert ap["max_k"] == 262144
     assert ap["census_api"] == "vllm_pqx.ops.utq1_activation_census"

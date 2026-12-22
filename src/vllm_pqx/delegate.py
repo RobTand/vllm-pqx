@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from functools import cache
 import math
 
+from .runtime_contract import UNDECLARED_FP8_ACTIVATION_BITS
 from .spec_ext import (DEFAULT_ACTIVATION_BITS, DEFAULT_DECODE_M_THRESHOLD, DEFAULT_NATIVE_ROTATION, PAD_TO,
                        assert_activation_precision_monotonic, native_rotation_tokens, require,
                        validate_native_layout, validate_native_leaf)
@@ -63,8 +64,10 @@ def native_executed_activation_bits(key):
 
 
 def declared_activation_bits(leaf, tokens):
-    """The activation bits of a leaf under a per-leaf activation contract, or None when it has no contract."""
-    if leaf.activation_precision_explicit or bool(set(tokens) & {"per_leaf_activation_precision", "per_leaf_activation_precision_v2"}):
+    """The activation bits of a native leaf under a per-leaf activation contract, or None when it has no contract.
+
+    The v1 token covers each native leaf. The v2 token covers UTQ1 leaves only, so it changes no undeclared native leaf."""
+    if leaf.activation_precision_explicit or "per_leaf_activation_precision" in tokens:
         return leaf.activation_bits
     return None
 
@@ -100,26 +103,21 @@ class NativeDelegationRegistry:
 
     def get_quant_method(self, key, layer, prefix, *, rotation=None, leaf_activation_bits=None,
                          decode_method=None, decode_m_threshold=None):
-        contract_active = (
-            leaf_activation_bits is not None
-            or bool(self.tokens & {"per_leaf_activation_precision", "per_leaf_activation_precision_v2"})
-            or decode_method is not None
-            or self._decode_method_factory is not None
-        )
-        executed_bits = native_executed_activation_bits(key)
-        if contract_active:
-            resolved_leaf_bits = (
-                DEFAULT_ACTIVATION_BITS if leaf_activation_bits is None else leaf_activation_bits
-            )
-            assert_activation_precision_monotonic(resolved_leaf_bits, executed_bits, name=prefix)
         config = self.get_config(key)
+        executed_bits = native_executed_activation_bits(key)
+        assert_activation_precision_monotonic(leaf_activation_bits or UNDECLARED_FP8_ACTIVATION_BITS[key.scale_strategy],
+                                              executed_bits, name=prefix)
         inner = config.get_quant_method(layer, prefix)
         if inner is None or type(inner).__name__.startswith("Unquantized"):
             raise NotImplementedError(f"{prefix} no native method for {key.quant_format}")
-        if contract_active and executed_bits < DEFAULT_ACTIVATION_BITS:
+        if executed_bits < DEFAULT_ACTIVATION_BITS:
             resolved_decode = decode_method
             if resolved_decode is None and self._decode_method_factory is not None:
                 resolved_decode = self._decode_method_factory(key, layer, prefix)
+            if resolved_decode is None:
+                raise RuntimeError(f"{prefix}: decode A16 activation invariant violation: stock vLLM runs "
+                                   f"{key.quant_format} ({key.scale_strategy}) at A{executed_bits} for decode rows, "
+                                   f"and there is no A16 decode_method. Install pqx_ext with native_fp")
             threshold = self._decode_m_threshold if decode_m_threshold is None else decode_m_threshold
             decode_cls = (
                 _vllm_decode_a16_guarded_type()
@@ -131,7 +129,6 @@ class NativeDelegationRegistry:
                 decode_method=resolved_decode,
                 decode_m_threshold=threshold,
                 prefix=prefix,
-                executed_act_bits=executed_bits,
             )
         if rotation is None or rotation == DEFAULT_NATIVE_ROTATION:
             return inner
@@ -154,18 +151,17 @@ class _DecodeA16GuardedNativeMethod:
     """Enforce the A16 decode invariant (M <= decode_m_threshold) on W8A8 native delegates.
 
     - Prefill rows (M > decode_m_threshold) dispatch to ``inner`` (native W8A8 delegate).
-    - Decode rows (0 < M <= decode_m_threshold) route to an A16-activation ``decode_method`` when
-      supplied, or fail closed with ``RuntimeError`` so decode never silently drops below A16.
+    - Decode rows (0 < M <= decode_m_threshold) route to the A16-activation ``decode_method``. The
+      registry refuses to bind the delegate without one, so decode never drops below A16.
     """
 
     def __init__(
         self,
         inner,
         *,
-        decode_method=None,
+        decode_method,
         decode_m_threshold=DEFAULT_DECODE_M_THRESHOLD,
         prefix="",
-        executed_act_bits=DEFAULT_ACTIVATION_BITS,
     ):
         require(
             type(decode_m_threshold) is int and decode_m_threshold > 0,
@@ -175,7 +171,6 @@ class _DecodeA16GuardedNativeMethod:
         self.decode_method = decode_method
         self.decode_m_threshold = decode_m_threshold
         self.prefix = prefix
-        self.executed_act_bits = executed_act_bits
 
     def create_weights(self, layer, *args, **kwargs):
         res = self.inner.create_weights(layer, *args, **kwargs)
@@ -185,7 +180,7 @@ class _DecodeA16GuardedNativeMethod:
 
     def process_weights_after_loading(self, layer):
         res = self.inner.process_weights_after_loading(layer)
-        if self.decode_method is not None and hasattr(self.decode_method, "process_weights_after_loading"):
+        if hasattr(self.decode_method, "process_weights_after_loading"):
             self.decode_method.process_weights_after_loading(layer)
         return res
 
@@ -199,13 +194,6 @@ class _DecodeA16GuardedNativeMethod:
             )
         m = math.prod(x.shape[:-1]) if x.ndim >= 1 else 0
         if 0 < m <= self.decode_m_threshold:
-            if self.decode_method is None:
-                prefix = f"{self.prefix}: " if self.prefix else ""
-                raise RuntimeError(
-                    f"{prefix}decode A16 activation invariant violation: refused to run "
-                    f"A{self.executed_act_bits} native delegate on decode rows "
-                    f"(M={m} <= decode_m_threshold={self.decode_m_threshold}) without an A16 decode_method"
-                )
             if callable(self.decode_method):
                 return self.decode_method(layer, x, bias=bias)
             return self.decode_method.apply(layer, x, bias=bias)

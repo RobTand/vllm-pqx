@@ -1568,14 +1568,15 @@ def test_slice_a_p1_8_bucket_c_refused_at_bind_time_under_cudagraph_config(runti
 # Consolidation seams: WS-18 activation contract and WS-20 plan identity on the WS-17 dispatch path
 # ---------------------------------------------------------------------------
 
-_ACT_TOKENS = {16: ["native_fp8_fp4"], 8: ["native_fp8_fp4", "per_leaf_activation_precision"]}
+_ACT_TOKENS = {None: [], 16: [], 8: ["per_leaf_activation_precision"]}
 
 
-def _bind_fp8_leaf(runtime, path, make, bits):
+def _bind_fp8_leaf(runtime, path, make, bits, tokens=()):
     data, meta, ref = make("gate_proj", 128, 128, seed=511)
-    meta = meta | dict(activation_bits=bits, activation_format={16: "bf16", 8: "fp8_e4m3"}[bits])
+    if bits is not None:
+        meta = meta | dict(activation_bits=bits, activation_format={16: "bf16", 8: "fp8_e4m3"}[bits])
     path.mkdir()
-    write(path, data, extended=True, edit=lambda s: s["gate_proj"].update(meta), changes=dict(must_understand=_ACT_TOKENS[bits]))
+    write(path, data, extended=True, edit=lambda s: s["gate_proj"].update(meta), changes=dict(must_understand=["native_fp8_fp4", *_ACT_TOKENS[bits], *tokens]))
     cfg = configured(runtime, path)
     layer = runtime.linear.ColumnParallelLinear()
     layer.input_size, layer.output_size = 128, 128
@@ -1587,12 +1588,16 @@ def _bind_fp8_leaf(runtime, path, make, bits):
     return layer, method
 
 
-@pytest.mark.parametrize("bits,prefill", [(16, "dequant_blas"), (8, "auto")])
-def test_declared_activation_bits_bound_the_native_fp_prefill_route(runtime, tmp_path, bits, prefill):
-    """An A16 leaf never gets the A8 hardware FP8 prefill; an A8 leaf does. Decode is A16 for both."""
+@pytest.mark.parametrize("bits,tokens,prefill", [
+    (16, (), "dequant_blas"), (8, (), "auto"), (None, (), "auto"),
+    (None, ("per_leaf_activation_precision_v2",), "auto"),        # the UTQ1 token does not change a native leaf
+    (None, ("per_leaf_activation_precision",), "dequant_blas"),   # the v1 token covers each native leaf
+])
+def test_activation_bits_bound_the_native_fp_prefill_route(runtime, tmp_path, bits, tokens, prefill):
+    """An A16 leaf never gets the A8 hardware FP8 prefill; an A8 or undeclared channel leaf does. Decode is always A16."""
     stub = StubNativeFpModule("sm_121a")
     with native_fp_override(stub), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
-        layer, method = _bind_fp8_leaf(runtime, tmp_path / "ckpt", _make_fp8_channel, bits)
+        layer, method = _bind_fp8_leaf(runtime, tmp_path / "ckpt", _make_fp8_channel, bits, tokens)
         method.process_weights_after_loading(layer)
         for rows in (64, 4):
             method.apply(layer, torch.zeros((rows, 128), dtype=torch.bfloat16))
@@ -1626,17 +1631,22 @@ def _stock_factory(monkeypatch, *method_args):
 
 
 def test_stock_block_fp8_keeps_the_activation_contract(runtime, monkeypatch, tmp_path):
-    """Stock block FP8 runs A8: it refuses an A16 leaf at bind time, and it refuses A8 decode rows of an A8 leaf."""
+    """Stock block FP8 runs A8 for all rows: an A16 leaf, an undeclared leaf and an A8 leaf (A16 decode) are refused at bind."""
     _stock_factory(monkeypatch, "weight_scale_inv", (1, 1), True)
     with native_fp_override(None), hardware_profile_override(profile_for_arch("sm_89", has_native_fp=False)):
-        layer, method = _bind_fp8_leaf(runtime, tmp_path / "a16", _make_fp8_block, 16)
-        with pytest.raises(RuntimeError, match="monotonic activation safety violation"):
-            method.process_weights_after_loading(layer)
-        layer, method = _bind_fp8_leaf(runtime, tmp_path / "a8", _make_fp8_block, 8)
-        method.process_weights_after_loading(layer)
-        method.apply(layer, torch.zeros((64, 128), dtype=torch.bfloat16))
-        with pytest.raises(RuntimeError, match="decode A16 activation invariant"):
-            method.apply(layer, torch.zeros((4, 128), dtype=torch.bfloat16))
+        for name, bits, error in (("a16", 16, "monotonic activation safety violation"), ("undeclared", None, "monotonic activation safety violation"),
+                                  ("a8", 8, "decode A16 activation invariant violation")):
+            layer, method = _bind_fp8_leaf(runtime, tmp_path / name, _make_fp8_block, bits)
+            with pytest.raises(RuntimeError, match=error):
+                method.process_weights_after_loading(layer)
+            assert not layer._pqx_ready
+
+
+@pytest.mark.parametrize("module", [SimpleNamespace(NATIVE_FP_ABI_VERSION=2, native_fp_linear=print), SimpleNamespace(NATIVE_FP_ABI_VERSION=1)])
+def test_installed_native_fp_with_another_abi_is_refused(module):
+    """Only a missing module selects the stock route. An installed module that this reader cannot call stops the load."""
+    with native_fp_override(module), pytest.raises(RuntimeError, match="native_fp has ABI"):
+        native_dispatch.get_native_fp()
 
 
 def test_rocm_w8a8_retry_refuses_a_leaf_with_an_activation_contract(runtime, monkeypatch, tmp_path):
@@ -1769,3 +1779,38 @@ def test_native_slice_compiles_to_one_graph_that_selects_the_backend_at_run_time
             torch.testing.assert_close(got[:, 128:], (x.double() @ ref.T).bfloat16(), atol=2e-2, rtol=2e-2)
     assert len(graphs) == 1 and called(graphs[0]).count("pqx_native_fp_linear_fwd") == 1
     assert [call[1:] for call in stub.calls] == [(64, "auto")] * 2 + [(4, "gemv")] * 2 + [(16, "dequant_blas")] * 2
+
+
+@pytest.mark.parametrize("bits", [None, 8])
+def test_bucket_c_fp8_roles_run_a16_at_each_row_count(runtime, monkeypatch, tmp_path, bits):
+    """A routed channel-FP8 role next to a UTQ1 role never gets the A8 hardware prefill, and a low-bit declaration is refused."""
+    from test_utq1_runtime import ReferenceLinear
+
+    monkeypatch.setattr(ops, "get_utq_ext", lambda device: SimpleNamespace(UTQ1_ABI_VERSION=1, Utq1LinearPlan=ReferenceLinear))
+    monkeypatch.setattr(ops, "utq1_capture_bounds", lambda: ((), 64))
+    name = "moe.experts.0."
+    up, up_meta, up_ref = _make_fp8_channel(name + "up_proj", 128, 128, seed=621)
+    down, down_meta, down_ref = _make_fp8_channel(name + "down_proj", 128, 128, seed=622)
+    data = utq_payload(name + "gate_proj", 128, 128, rate=4.0, seed=620) | up | down
+    if bits:
+        up_meta = up_meta | dict(activation_bits=bits)
+    leaves = {name + "gate_proj": utq_desc(4.0), name + "up_proj": up_meta, name + "down_proj": down_meta}
+    utq_checkpoint(tmp_path, data, leaves, tokens=("native_fp8_fp4", *_ACT_TOKENS[bits]))
+    stub = StubNativeFpModule("sm_121a")
+    with native_fp_override(stub), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
+        (layer, method), = _load_one_expert_layers(runtime, configured(runtime, tmp_path), data, {"moe.experts": 1})
+        if bits:
+            with pytest.raises(ValueError, match="routed experts run A16"):
+                method.process_weights_after_loading(layer)
+            return
+        method.process_weights_after_loading(layer)
+        assert len(method._general_experts) == 1
+        raw = _tensors_from_payload(data)
+        gate = utq_weight(raw[name + "gate_proj.ext.trellis"], raw[name + "gate_proj.su"], raw[name + "gate_proj.sv"], 8).T.double()
+        for rows, backend in ((31, "dequant_blas"), (64, "dequant_blas"), (4, "gemv")):
+            stub.calls.clear()
+            x = (torch.randn((rows, 128), generator=torch.Generator().manual_seed(623)) * 0.15).bfloat16()
+            ids, w = torch.zeros((rows, 1), dtype=torch.int64), torch.ones((rows, 1))
+            got = method.apply(layer, x, w, ids)
+            assert stub.calls == [("fp8_e4m3_channel", rows, backend)] * 2
+            torch.testing.assert_close(got, _reference_moe_forward(x, ids, w, {0: (gate, up_ref, down_ref)}), atol=3e-2, rtol=3e-2)
