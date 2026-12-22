@@ -708,7 +708,7 @@ class Utq1WorkspacePool:
     def reserve(self, device, capacity):
         self.bytes_by_device[device] = max(self.bytes_by_device.get(device, 0), capacity)
 
-    def workspace(self, x, need, *, capturing=None):
+    def workspace(self, x, need=0, *, capturing=None):
         if _capturing(x) if capturing is None else capturing:
             # PyTorch leases this address from the active graph pool. It also orders reuse within
             # the graph. A graph cannot borrow an address from another stream's eager workspace.
@@ -716,11 +716,14 @@ class Utq1WorkspacePool:
             return torch.empty(need, device=x.device, dtype=torch.uint8)
         key = x.device, stream_id(x.device)
         with self._lock:
+            reserved = self.bytes_by_device.get(x.device, 0)
+            target = max(need, reserved)
+            if target == 0:
+                return torch.empty(0, device=x.device, dtype=torch.uint8)
             buf = self._eager.get(key)
-            if buf is None or buf.numel() < need:
-                buf = self._eager[key] = torch.empty(max(need, self.bytes_by_device[x.device]),
-                                                    device=x.device, dtype=torch.uint8)
-            return buf[:need]
+            if buf is None or buf.numel() < target:
+                buf = self._eager[key] = torch.empty(target, device=x.device, dtype=torch.uint8)
+            return buf
 
     def record(self, codec, route):
         if getattr(self._suppress, "depth", 0) > 0:
@@ -766,6 +769,9 @@ class _Utq1Handle:
         capacity = self.need(rows)
         if selected is not None:
             capacity = max(capacity, self.need(rows, selected))
+        self._capacity = capacity
+        self._eager_rows = rows
+        self._eager_cap = capacity
         pool.reserve(device, capacity)
         self.plan_id = plan_id
         _UTQ1_PLANS.register(self.plan_id, self)
@@ -787,11 +793,27 @@ class _Utq1Handle:
         if capturing:
             require(m <= self.rows and (selected == -1 or self.selected is not None and selected <= self.selected),
                     "UTQ1 request exceeds the declared capture bounds")
-        need = self.need(m, selected)
-        if need == 0:
-            return self._empty_work
-        work = self.pool.workspace(x, need, capturing=capturing)
-        require(work.numel() == 0 or work.data_ptr() % SLAB_ALIGNMENT == 0, "UTQ1 workspace alignment")
+            need = self.need(m, selected)
+            if need == 0:
+                return self._empty_work
+            work = self.pool.workspace(x, need, capturing=True)
+        else:
+            in_bounds = m <= self._eager_rows and (
+                selected == -1 or (self.selected is not None and selected <= self.selected))
+            if in_bounds:
+                if self._eager_cap == 0 and self.pool.bytes_by_device.get(self.device, 0) == 0:
+                    return self._empty_work
+                work = self.pool.workspace(x, self._eager_cap, capturing=False)
+            else:
+                need = self.need(m, selected)
+                if selected == -1:
+                    self._eager_cap = max(self._eager_cap, need)
+                    self._eager_rows = m
+                if need == 0 and self.pool.bytes_by_device.get(self.device, 0) == 0:
+                    return self._empty_work
+                work = self.pool.workspace(x, need, capturing=False)
+        require(work.numel() == 0 or self.device.type != "cuda" or work.data_ptr() % SLAB_ALIGNMENT == 0,
+                "UTQ1 workspace alignment")
         return work
 
 

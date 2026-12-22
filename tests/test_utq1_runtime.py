@@ -494,15 +494,18 @@ def test_utq_workspace_isolated_by_stream_and_graph(monkeypatch):
     monkeypatch.setattr(ops, "_capturing", lambda tensor: state.capture)
     pool.reserve(x.device, 128)
     one = pool.workspace(x, 64)
+    assert one.numel() == 128  # Full reserved eager buffer is returned (not truncated to 64).
     one.fill_(13)
     state.stream = 2
     two = pool.workspace(x, 64)
+    assert two.numel() == 128
     two.fill_(29)
     assert one.untyped_storage().data_ptr() != two.untyped_storage().data_ptr()
     state.stream = 1
     assert torch.equal(pool.workspace(x, 64), torch.full_like(one, 13))
     state.capture = True
     graph = pool.workspace(x, 64)
+    assert graph.numel() == 64  # Graph capture still leases exact need.
     graph.fill_(41)
     assert torch.equal(one, torch.full_like(one, 13)) and torch.equal(two, torch.full_like(two, 29))
     assert pool.workspace_bytes() == 256
@@ -789,7 +792,7 @@ def test_utq_handle_caches_workspace_bytes_and_single_capture_check(runtime, utq
     method = load_linear(runtime, tmp_path, layer, "proj", data, k=32, widths=[48], ids={"proj": None})
     handle = method._utq_handle
     plan = handle.plan
-    # Warmup already populated (1, -1) and (rows_warm, -1); repeated calls at M=2 query workspace_bytes once.
+    # Eager calls at M <= self.rows bypass _need_cache / workspace_bytes completely (0 extra queries).
     base_queries = plan.workspace_queries
     capture_checks = 0
     real_capturing = ops._capturing
@@ -800,11 +803,16 @@ def test_utq_handle_caches_workspace_bytes_and_single_capture_check(runtime, utq
         return real_capturing(t)
 
     monkeypatch.setattr(ops, "_capturing", count_capturing)
-    x = torch.ones((2, 32), dtype=torch.float16)
-    for _ in range(5):
-        method.apply(layer, x)
-    assert plan.workspace_queries == base_queries + 1
+    for m in (2, 3, 4, 5, 6):
+        method.apply(layer, torch.ones((m, 32), dtype=torch.float16))
+    assert plan.workspace_queries == base_queries
     assert capture_checks == 5
+    # High-water eager growth beyond 256 distinct row counts never hits a 256-entry cache cliff.
+    method.apply(layer, torch.ones((300, 32), dtype=torch.float16))
+    assert plan.workspace_queries == base_queries + 1
+    for m in range(1, 301):
+        method.apply(layer, torch.ones((m, 32), dtype=torch.float16))
+    assert plan.workspace_queries == base_queries + 1
 
 
 def test_nested_auto_weights_loader_utq1_mapper_idempotent_and_fail_closed(runtime, tmp_path):
