@@ -21,9 +21,9 @@ Use Python >=3.10, PyTorch, and vLLM with general plugin support.
   ```bash
   pip install vllm-pqx
   ```
-- **AMD ROCm (RDNA 3 / 3.5 / 4, `rocm71`, Linux x86_64):**
+- **AMD ROCm (RDNA 3 / 3.5 / 4, `rocm714`, Linux x86_64):**
   ```bash
-  pip install vllm-pqx --extra-index-url https://prismaquant.com/whl/rocm71
+  pip install vllm-pqx --extra-index-url https://prismaquant.com/whl/rocm714
   ```
 - **From a local checkout** (with a matching `pqx-ext` already installed):
   ```bash
