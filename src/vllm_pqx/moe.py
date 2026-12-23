@@ -231,7 +231,8 @@ class PqxMoEMethod(FusedMoEMethodBase):
                     if suffix in _PQX_EXPERT_SUFFIXES:
                         e = int(expert_str)
                         entry = self.shards.get((role, e))
-                        if entry and entry[0].name != f"{self.prefix}.{e}.{proj}":
+                        tail = f"{e}.{proj}"
+                        if entry and entry[0].name != tail and not entry[0].name.endswith(f".{tail}"):
                             raise ValueError(f"{self.prefix} unexpected expert role name {expert_name!r}")
                         return e, role, suffix
                     break

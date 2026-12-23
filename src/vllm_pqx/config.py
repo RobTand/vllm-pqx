@@ -304,6 +304,12 @@ class PqxConfig(QuantizationConfig):
             self.checkpoint.apply_rename_mapper(mapper)
             self._excluded_leaves = {leaves[n].name: reason for n, reason in self._excluded_leaves.items()}
             self._claimed_leaves = {leaves[n].name for n in self._claimed_leaves}
+            if self._claimed_modules:
+                mapped_mods = mapper.apply_dict({f"{m}.weight": m for m in self._claimed_modules})
+                require(len(mapped_mods) == len(self._claimed_modules)
+                        and all(k.endswith(".weight") and len(k) > len(".weight") for k in mapped_mods),
+                        "mapper dropped, merged or corrupted claimed module")
+                self._claimed_modules = {k.removesuffix(".weight") for k in mapped_mods}
             for owner in self._bound_sidecars:
                 mapped = leaves[owner].name
                 for key in self._sidecar_bindings[owner].tensor_keys:
@@ -495,17 +501,22 @@ class PqxConfig(QuantizationConfig):
                 "Validate the local checkpoint before registering or checking destinations")
         return self.checkpoint
 
-    def exclude_leaves(self, names, *, reason):
+    def exclude_leaves(self, names, *, reason, drop_sidecars=False):
         ck = self._require_checkpoint()
         require(_nonempty(reason), "empty exclusion reason")
         names = _names(names)
         for name in names:
             require(name in ck.leaves and name not in self._claimed_leaves and
-                    self._excluded_leaves.get(name, reason) == reason and name not in self._sidecar_bindings,
+                    self._excluded_leaves.get(name, reason) == reason and
+                    (drop_sidecars or name not in self._sidecar_bindings) and
+                    name not in self._bound_sidecars,
                     f"unknown, claimed or conflicting exclusion {name}")
             keys = ck.leaves[name].stored_tensors.keys()
             require(not (keys & self._stacked_raw.keys() or keys & self._buffer_keys or keys & self.written_keys.keys()),
                     f"{name} already has a destination")
+        if drop_sidecars:
+            for name in names:
+                self._sidecar_bindings.pop(name, None)
         self._excluded_leaves.update(dict.fromkeys(names, reason))
         self._excluded_keys.update(k for n in names for k in ck.leaves[n].stored_tensors)
         self._checked = False
@@ -720,14 +731,15 @@ class PqxConfig(QuantizationConfig):
         else:
             from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
             method = UnquantizedFusedMoEMethod(layer.moe_config)
-            self._claimed_modules.add(f"{prefix}.routed_experts")
         self._claimed_leaves.update(group)
         self._claimed_modules.add(prefix)
+        self._claimed_modules.add(f"{prefix}.routed_experts")
         return method
 
     def _expert_group(self, prefix):
         """Return the expert leaves of prefix in checkpoint order: each leaf below prefix if its last
-        component is experts, else each leaf whose next component after prefix is a number.
+        component is experts (or a single packed unquantized experts leaf at prefix), else each leaf whose
+        next component after prefix is a number.
 
         A sorted list of the existing leaf names keeps index memory O(len(leaves)) with no copied
         prefix strings, and bisect narrows each lookup to names starting with prefix + '.'. A renamed
@@ -739,9 +751,19 @@ class PqxConfig(QuantizationConfig):
         base = prefix + "."
         lo = bisect.bisect_left(names, base)
         hi = bisect.bisect_left(names, prefix + "/")  # ord("/") == ord(".") + 1: exact startswith(base) range.
+        is_experts = prefix.rsplit(".", 1)[-1] == "experts"
+        packed = leaves.get(prefix) if is_experts else None
         if lo == hi:
+            if packed is not None:
+                suffixes = {extract_leaf_suffix(packed.raw_name, k) for k in packed.stored_tensors}
+                if (packed.quant_format in (None, "fp16", "bf16")
+                        and not packed.is_ring_embedding and not packed.is_ple_sidecar
+                        and suffixes == {"gate_up_proj", "down_proj"}):
+                    return {prefix: packed}
             return {}
-        if prefix.rsplit(".", 1)[-1] == "experts":
+        if packed is not None:
+            raise ValueError(f"{prefix} ambiguous packed and per-expert leaves")
+        if is_experts:
             matched = names[lo:hi]
         else:
             start = len(base)

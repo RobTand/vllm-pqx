@@ -521,6 +521,17 @@ def _plain(leaf, parts, meta):
         dtype, shape = parts[suffix]
         require(dtype in FLOAT_DTYPES and len(shape) == 1, f"{name}.{suffix}")
         return
+    if (name == "experts" or name.endswith(".experts")) and parts.keys() == {"gate_up_proj", "down_proj"}:
+        gu_dtype, gu_shape = parts["gate_up_proj"]
+        dn_dtype, dn_shape = parts["down_proj"]
+        require(gu_dtype in FLOAT_DTYPES and dn_dtype == gu_dtype, f"{name} packed experts dtype")
+        require(len(gu_shape) == 3 and len(dn_shape) == 3 and all(d > 0 for d in (*gu_shape, *dn_shape)),
+                f"{name} packed experts shape")
+        require(gu_shape[0] == dn_shape[0]
+                and ((gu_shape[1] == 2 * dn_shape[2] and gu_shape[2] == dn_shape[1])
+                     or (gu_shape[1] == dn_shape[2] and gu_shape[2] == 2 * dn_shape[1])),
+                f"{name} packed experts geometry mismatch")
+        return
     require("weight" in parts and parts.keys() <= {"weight", "bias", "e_score_correction_bias"},
             f"{name} unexpected tensors {parts.keys()}")
     dtype, shape = parts["weight"]

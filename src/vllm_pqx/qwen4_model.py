@@ -57,6 +57,7 @@ _QWEN4_ARCHITECTURES = (
     "Qwen4MoeForConditionalGeneration",
     "Qwen4ExpForConditionalGeneration",
     "Qwen4ExpForCausalLM",
+    "Qwen4ExpMTP",
 )
 _CONSTRUCTION = RLock()
 
@@ -251,6 +252,21 @@ def _qwen4_modules(backend):
             raise RuntimeError(f"Qwen4Exp on {platform}: cannot import {path} ({exc}); the active vLLM runtime "
                                f"lacks qwen4_exp model support for {platform}") from exc
     return tuple(modules)
+
+
+def _qwen4_mtp_module(backend):
+    """MTP module of one backend. A missing backend fails closed; ROCm never falls back to nvidia."""
+    platform = _PLATFORMS[backend]
+    if backend == "amd":
+        path, load = "vllm.models.qwen4_exp.amd.mtp", lambda: importlib.import_module("vllm.models.qwen4_exp.amd.mtp")
+    else:
+        path, load = ("vllm.models.qwen4_exp.nvidia.mtp",
+                      lambda: importlib.import_module("vllm.models.qwen4_exp.nvidia.mtp"))
+    try:
+        return load()
+    except ImportError as exc:
+        raise RuntimeError(f"Qwen4ExpMTP on {platform}: cannot import {path} ({exc}); the active vLLM runtime "
+                           f"lacks qwen4_exp MTP support for {platform}") from exc
 
 
 def _amd_ple_ops():
@@ -553,24 +569,63 @@ def install_pqx_ple_embedding(quant_config, layout, *, tp_size=None, ep_size=1, 
                 model.ParallelLMHead = lm_head_orig
 
 
+def _get_submodule_or_none(model, path):
+    if model is None or not path:
+        return None
+    try:
+        return model.get_submodule(path)
+    except AttributeError:
+        return None
+
+
 def _raw_destination(cfg, key, leaf, *, model=None):
-    dest = leaf.name + key[len(leaf.raw_name):]
+    suffix = key[len(leaf.raw_name):]
+    dest = leaf.name + suffix
     if key in cfg._stacked_raw:
         return cfg._stacked_raw[key], (DOWN, INJECT).index(leaf.raw_name.rsplit(".", 1)[1])
+    # Packed unquantized MoE experts (e.g. experts.gate_up_proj, experts.down_proj).
+    if (leaf.name == "experts" or leaf.name.endswith(".experts")) and suffix in (".gate_up_proj", ".down_proj"):
+        param = "w13_weight" if suffix == ".gate_up_proj" else "w2_weight"
+        if model is None or _get_submodule_or_none(model, f"{leaf.name}.routed_experts") is not None:
+            return f"{leaf.name}.routed_experts.{param}", None
+        return f"{leaf.name}.{param}", None
+    if suffix != ".weight":
+        return dest, None
+    # Unpacked per-expert unquantized MoE weights (e.g. experts.0.gate_proj.weight).
+    if "experts." in leaf.name and (exp_match := spec._EXPERT_LEAF.fullmatch(leaf.name)):
+        exp_prefix, _, proj = exp_match.groups()
+        if proj in ("gate_proj", "up_proj", "down_proj", "w1", "w2", "w3"):
+            param = "w2_weight" if proj in ("down_proj", "w2") else "w13_weight"
+            if model is None or _get_submodule_or_none(model, f"{exp_prefix}.routed_experts") is not None:
+                return f"{exp_prefix}.routed_experts.{param}", None
+            return f"{exp_prefix}.{param}", None
+    parent, _, part = leaf.name.rpartition(".")
     for group, stacked, parts in (("linear_attn", "in_proj_ba", ("in_proj_b", "in_proj_a")),
                                   ("ple", "kv_proj", ("key_proj", "value_proj"))):
-        parent, _, part = leaf.name.rpartition(".")
         if (parent == group or parent.endswith("." + group)) and part in parts:
             if group == "ple":
-                if model is None:
-                    return dest, None
-                try:
-                    parent_mod = model.get_submodule(parent)
-                except AttributeError:
-                    parent_mod = None
+                parent_mod = _get_submodule_or_none(model, parent)
                 if parent_mod is None or getattr(parent_mod, stacked, None) is None:
                     return dest, None
             return f"{parent}.{stacked}.weight", parts.index(part)
+    # Unquantized stacked attention/MLP projections (e.g. BF16 MTP self_attn and shared_expert).
+    if model is not None:
+        if (parent == "self_attn" or parent.endswith(".self_attn")) and part in ("q_proj", "k_proj", "v_proj"):
+            attn = _get_submodule_or_none(model, parent)
+            if attn is not None and getattr(attn, "qkv_proj", None) is not None:
+                if getattr(attn, "fuse_indexer_projection", False):
+                    return f"{parent}.qkv_proj.weight", ("q_proj", "k_proj", "v_proj").index(part)
+                return f"{parent}.qkv_proj.weight", {"q_proj": "q", "k_proj": "k", "v_proj": "v"}[part]
+        if part == "index_qk_proj" and parent.endswith(".indexer"):
+            attn_path = parent.removesuffix(".indexer")
+            attn = _get_submodule_or_none(model, attn_path)
+            if attn is not None and getattr(attn, "fuse_indexer_projection", False):
+                return f"{attn_path}.qkv_proj.weight", 3
+        if (part in ("gate_proj", "up_proj")
+                and (parent in ("shared_expert", "mlp") or parent.endswith((".shared_expert", ".mlp")))):
+            parent_mod = _get_submodule_or_none(model, parent)
+            if parent_mod is not None and getattr(parent_mod, "gate_up_proj", None) is not None:
+                return f"{parent}.gate_up_proj.weight", ("gate_proj", "up_proj").index(part)
     return dest, None
 
 
@@ -629,6 +684,29 @@ def _host_ram_embedding(embed, *, copy=True, target_device=None, device_provider
     embed.forward = forward
 
 
+def _is_qwen4_mtp_speculative(spec_cfg) -> bool:
+    if spec_cfg is None:
+        return False
+    method = getattr(spec_cfg, "method", None)
+    if method in ("mtp", "qwen4_exp_mtp"):
+        return True
+    draft_mc = getattr(spec_cfg, "draft_model_config", None)
+    draft_hf = getattr(draft_mc, "hf_config", None)
+    if getattr(draft_hf, "model_type", None) == "qwen4_exp_mtp":
+        return True
+    archs = getattr(draft_hf, "architectures", None) or ()
+    return "Qwen4ExpMTP" in archs
+
+
+def _same_checkpoint_dir(target_model, draft_model) -> bool:
+    if not draft_model:
+        return True
+    try:
+        return Path(target_model).resolve() == Path(draft_model).resolve()
+    except OSError:
+        return str(target_model) == str(draft_model)
+
+
 def _estimate_kv_bytes(vllm_config, topology, *, pre_load_free: int | None = None) -> int | None:
     """Return explicit kv_cache_memory_bytes, or estimate Qwen4 KV + unrequested utilization reserve when
     cache_config supplies gpu_memory_utilization. Returns None if cache_config is absent."""
@@ -648,6 +726,10 @@ def _estimate_kv_bytes(vllm_config, topology, *, pre_load_free: int | None = Non
         types = _get(text_cfg, "layer_types")
         if isinstance(types, (list, tuple)) and types:
             full = types.count("full_attention")
+            if _is_qwen4_mtp_speculative(getattr(vllm_config, "speculative_config", None)):
+                mtp_layers = _get(text_cfg, "mtp_num_hidden_layers", 1)
+                if type(mtp_layers) is int and mtp_layers > 0:
+                    full += mtp_layers
             linear = types.count("linear_attention")
             kv_heads = _get(text_cfg, "num_key_value_heads")
             head_dim = _get(text_cfg, "head_dim")
@@ -687,8 +769,7 @@ def _estimate_kv_bytes(vllm_config, topology, *, pre_load_free: int | None = Non
     return min_kv + unreserved
 
 
-def _prepare_native_qwen4_config(cfg, root, mc):
-    """Ensure a strict-native pqx-1.0 Qwen4 checkpoint is validated with GDN groups, exclusions and HC stacks."""
+def _ensure_qwen4_checkpoint_loaded(cfg, root, mc):
     text_cfg = getattr(mc, "hf_text_config", None)
     if cfg.checkpoint is None:
         for group in build_gdn_auxiliary_groups(text_cfg):
@@ -702,13 +783,33 @@ def _prepare_native_qwen4_config(cfg, root, mc):
         if cfg._sidecar_override is None:
             cfg.set_sidecar_binding(resolve_ple_sidecar_binding)
         cfg.maybe_update_config(str(root), hf_config=getattr(mc, "hf_config", None))
+    return text_cfg
+
+
+def _prepare_native_qwen4_config(cfg, root, mc, *, speculative_config=None) -> int:
+    """Ensure a strict-native pqx-1.0 Qwen4 checkpoint is validated with GDN groups, exclusions and HC stacks.
+    Returns exact active mtp.* byte size when MTP speculative decoding is enabled on this checkpoint, else 0."""
+    text_cfg = _ensure_qwen4_checkpoint_loaded(cfg, root, mc)
     require(all(g.owner in cfg._raw_leaves for g in build_gdn_auxiliary_groups(text_cfg)),
             "missing GDN auxiliary owner in checkpoint")
-    # MTP speculative decoding is excluded; drop any unexcluded mtp leaves before verification.
-    mtp_active = [name for name in cfg.checkpoint.leaves
-                  if in_component(name, "mtp") and name not in cfg._excluded_leaves]
-    if mtp_active:
-        cfg.exclude_leaves(sorted(mtp_active), reason="mtp_excluded")
+    mtp_active = sorted(name for name in cfg.checkpoint.leaves
+                        if in_component(name, "mtp") and name not in cfg._excluded_leaves)
+    mtp_bytes = 0
+    if _is_qwen4_mtp_speculative(speculative_config):
+        draft_mc = getattr(speculative_config, "draft_model_config", None)
+        if _same_checkpoint_dir(root, getattr(draft_mc, "model", None)):
+            require(bool(mtp_active),
+                    "MTP speculative decoding requested, but checkpoint has no active mtp.* weights")
+            mtp_bytes = sum(desc["n_bytes"]
+                            for name in mtp_active
+                            for desc in cfg.checkpoint.leaves[name].stored_tensors.values())
+            # Target model drops mtp.* tensors; PqxQwen4ExpMTP owns and verifies every mtp.* leaf.
+            cfg.exclude_leaves(mtp_active, reason="mtp_loaded_by_draft")
+        elif mtp_active:
+            cfg.exclude_leaves(mtp_active, reason="mtp_excluded")
+    elif mtp_active:
+        # MTP speculative decoding is disabled; drop mtp.* leaves for 0 B overhead.
+        cfg.exclude_leaves(mtp_active, reason="mtp_excluded")
     mm = getattr(mc, "multimodal_config", None)
     visual_active = [name for name in cfg.checkpoint.leaves
                      if (in_component(name, "visual") or in_component(name, "model.visual"))
@@ -721,6 +822,72 @@ def _prepare_native_qwen4_config(cfg, root, mc):
             require(bool(visual_active), "checkpoint has no vision weights; pass --language-model-only")
     if getattr(cfg, "_vllm_mappers", None) or cfg._raw_leaves[EMBED].name != EMBED:
         register_hc_stacked_raw(cfg)
+    return mtp_bytes
+
+
+def _prepare_draft_qwen4_config(draft_cfg, draft_mc, *, mtp_start_layer_idx, num_mtp_layers, mtp_prefix="mtp"):
+    """Scope a draft PqxConfig to active mtp.* leaves and remap mtp.layers.{i} -> {mtp_prefix}.layers.{start+i}."""
+    _ensure_qwen4_checkpoint_loaded(draft_cfg, Path(draft_mc.model), draft_mc)
+    mtp_active = sorted(
+        name for name in draft_cfg.checkpoint.leaves
+        if in_component(name, "mtp") and name not in draft_cfg._excluded_leaves
+    )
+    require(bool(mtp_active),
+            "MTP speculative decoding requested, but checkpoint has no active mtp.* weights")
+    non_mtp = sorted(
+        name for name in draft_cfg.checkpoint.leaves
+        if not in_component(name, "mtp") and name not in draft_cfg._excluded_leaves
+    )
+    if non_mtp:
+        draft_cfg.exclude_leaves(non_mtp, reason="non_mtp_excluded", drop_sidecars=True)
+    from vllm.model_executor.models.utils import WeightsMapper
+
+    pre_map = {
+        f"mtp.layers.{i}.": f"{mtp_prefix}.layers.{mtp_start_layer_idx + i}."
+        for i in reversed(range(num_mtp_layers))
+    }
+    if mtp_prefix != "mtp":
+        pre_map["mtp."] = f"{mtp_prefix}."
+    if pre_map:
+        draft_cfg.apply_vllm_mapper(WeightsMapper(orig_to_new_prefix=pre_map))
+
+
+@contextmanager
+def _install_pqx_draft_config(backend, *, mtp_prefix, capture):
+    from .config import PqxConfig
+
+    mtp_mod = _qwen4_mtp_module(backend)
+    thread = get_ident()
+    with _CONSTRUCTION:
+        orig = mtp_mod._make_draft_vllm_config
+
+        def wrapped(vllm_config, mtp_start_layer_idx, num_mtp_layers):
+            draft_vllm_config = orig(vllm_config, mtp_start_layer_idx, num_mtp_layers)
+            if get_ident() == thread:
+                draft_cfg = draft_vllm_config.quant_config
+                if isinstance(draft_cfg, PqxConfig):
+                    pc = vllm_config.parallel_config
+                    require(getattr(vllm_config, "lora_config", None) is None, "Qwen4 MTP excludes LoRA")
+                    require(pc.pipeline_parallel_size == 1 and not pc.enable_expert_parallel
+                            and not pc.use_sequence_parallel_moe,
+                            "Qwen4 MTP requires PP=1 EP=1 and no SP")
+                    _prepare_draft_qwen4_config(
+                        draft_cfg,
+                        draft_vllm_config.model_config,
+                        mtp_start_layer_idx=mtp_start_layer_idx,
+                        num_mtp_layers=num_mtp_layers,
+                        mtp_prefix=mtp_prefix,
+                    )
+                    capture["cfg"] = draft_cfg
+                    capture["start"] = mtp_start_layer_idx
+                    capture["num_layers"] = num_mtp_layers
+            return draft_vllm_config
+
+        mtp_mod._make_draft_vllm_config = wrapped
+        try:
+            yield
+        finally:
+            mtp_mod._make_draft_vllm_config = orig
 
 
 class _PqxQwen4Model:
@@ -732,8 +899,10 @@ class _PqxQwen4Model:
             super().__init__(vllm_config=vllm_config, prefix=prefix)
             return
         pc, mc = vllm_config.parallel_config, vllm_config.model_config
-        require(getattr(vllm_config, "lora_config", None) is None
-                and getattr(vllm_config, "speculative_config", None) is None, "resident PLE excludes LoRA and MTP")
+        spec_cfg = getattr(vllm_config, "speculative_config", None)
+        require(getattr(vllm_config, "lora_config", None) is None, "resident PLE excludes LoRA")
+        require(spec_cfg is None or _is_qwen4_mtp_speculative(spec_cfg),
+                "resident PLE supports only Qwen4 MTP speculative decoding")
         require(pc.pipeline_parallel_size == 1 and not pc.enable_expert_parallel
                 and not pc.use_sequence_parallel_moe, "resident PLE requires PP=1 EP=1 and no SP")
         # Parse and freeze policy at startup so env drift cannot bypass graph checks or mutate storage mid-load.
@@ -751,7 +920,7 @@ class _PqxQwen4Model:
             require(embed_mode != "host_ram",
                     f"{EMBED_MODE_ENV}=host_ram cannot run under CUDA graphs; set enforce_eager")
         root = Path(mc.model)
-        _prepare_native_qwen4_config(cfg, root, mc)
+        mtp_bytes = _prepare_native_qwen4_config(cfg, root, mc, speculative_config=spec_cfg)
         path = root / SIDECAR_NGRAM
         layout = read_and_validate_ple_companions(path, mc.hf_text_config)
         token_leaf = cfg._raw_leaves[EMBED]
@@ -770,13 +939,13 @@ class _PqxQwen4Model:
                                        host_ram_embed=(embed_mode == "host_ram"), backend=self._pqx_backend):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._pqx_source = (cfg, path, vllm_config, bool(mc.enforce_eager),
-                            allow, ple_mode, embed_mode, pre_embed_decision, ple_source, pre_load_free)
+                            allow, ple_mode, embed_mode, pre_embed_decision, ple_source, pre_load_free, mtp_bytes)
 
     def load_weights(self, weights):
         if not hasattr(self, "_pqx_source"):
             return super().load_weights(weights)
         (cfg, path, vllm_config, eager, allow, ple_mode, embed_mode,
-         pre_embed_decision, ple_source, pre_load_free) = self._pqx_source
+         pre_embed_decision, ple_source, pre_load_free, mtp_bytes) = self._pqx_source
         override_ple = getattr(self, "_pqx_ple_mode", None)
         if override_ple is not None:
             ple_mode = parse_ple_mode(override_ple)
@@ -794,6 +963,8 @@ class _PqxQwen4Model:
 
         def active():
             for key, tensor in weights:
+                if key in cfg.checkpoint.pad_tensors:
+                    continue
                 name, _ = split_tensor_key(key)
                 leaf = cfg._raw_leaves.get(name)
                 require(leaf is not None and key in leaf.stored_tensors and not leaf.is_ple_sidecar,
@@ -812,8 +983,8 @@ class _PqxQwen4Model:
         embed_decision = None
         if embed_mode == "host_ram":
             if injected_topo is not None:
-                embed_decision = select_embed_placement(injected_topo, embed_bytes=embed_bytes, mode=embed_mode,
-                                                        is_ring_embedding=ring_embed)
+                embed_decision = select_embed_placement(injected_topo, embed_bytes=embed_bytes, body_bytes=mtp_bytes,
+                                                        mode=embed_mode, is_ring_embedding=ring_embed)
             else:
                 embed_decision = replace(pre_embed_decision, weight_bytes=embed_bytes)
             _host_ram_embedding(embed, copy=False, target_device=table.weight.device)
@@ -828,27 +999,28 @@ class _PqxQwen4Model:
             kv_bytes = _estimate_kv_bytes(vllm_config, topology, pre_load_free=effective_pre_free)
         ple_bytes = table.spec.rows * table.layout.row_bytes
         if embed_decision is None:
-            decision = select_ple_placement(topology, ple_bytes=ple_bytes, kv_bytes=kv_bytes,
+            decision = select_ple_placement(topology, ple_bytes=ple_bytes, body_bytes=mtp_bytes, kv_bytes=kv_bytes,
                                             row_bytes=table.layout.row_bytes, mode=ple_mode,
                                             ple_source=ple_source)
             # When PLE already streams on discrete VRAM, reserve extra activation/workspace margin so 16 GB cards
             # offload embed_tokens cleanly before KV cache profiling.
             embed_margin = 2 << 30 if (topology.is_uma is False and decision.mode == "streaming") else 1 << 30
             embed_decision = select_embed_placement(topology, embed_bytes=embed_bytes, kv_bytes=kv_bytes,
-                                                    body_bytes=ple_bytes if decision.mode == "resident" else 0,
+                                                    body_bytes=mtp_bytes + (ple_bytes if decision.mode == "resident"
+                                                                            else 0),
                                                     safety_margin_bytes=embed_margin, mode=embed_mode,
                                                     is_ring_embedding=ring_embed, already_resident=True)
             if embed_decision.mode == "host_ram":
                 ple_topology = replace(topology,
                                        device_free_bytes=topology.device_free_bytes + embed_bytes,
                                        host_free_bytes=max(0, topology.host_free_bytes - embed_bytes))
-                decision = select_ple_placement(ple_topology, ple_bytes=ple_bytes, kv_bytes=kv_bytes,
-                                                row_bytes=table.layout.row_bytes, mode=ple_mode,
+                decision = select_ple_placement(ple_topology, ple_bytes=ple_bytes, body_bytes=mtp_bytes,
+                                                kv_bytes=kv_bytes, row_bytes=table.layout.row_bytes, mode=ple_mode,
                                                 ple_source=ple_source)
         else:
             ple_topology = (replace(topology, host_free_bytes=max(0, topology.host_free_bytes - embed_bytes))
                             if injected_topo is not None else topology)
-            decision = select_ple_placement(ple_topology, ple_bytes=ple_bytes, kv_bytes=kv_bytes,
+            decision = select_ple_placement(ple_topology, ple_bytes=ple_bytes, body_bytes=mtp_bytes, kv_bytes=kv_bytes,
                                             row_bytes=table.layout.row_bytes, mode=ple_mode,
                                             ple_source=ple_source)
         require(eager or (allow and decision.mode == embed_decision.mode == "resident"),
@@ -912,8 +1084,69 @@ class _PqxQwen4Model:
             self._pqx_ple_parent.ngram_embedding.close()
 
 
+class _PqxQwen4MTP:
+    _pqx_backend = None  # "amd" or "nvidia", set by _build_qwen4_mtp_class_for_backend.
+
+    def __init__(self, *, vllm_config, prefix=""):
+        mtp_prefix = f"{prefix}.mtp" if prefix else "mtp"
+        capture = {}
+        with _install_pqx_draft_config(self._pqx_backend, mtp_prefix=mtp_prefix, capture=capture):
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
+        draft_cfg = capture.get("cfg")
+        if draft_cfg is None:
+            return
+        from vllm.model_executor.models.utils import WeightsMapper
+
+        self.quant_config = draft_cfg
+        start, num_layers = capture["start"], capture["num_layers"]
+        post_map = {
+            **{
+                f"{mtp_prefix}.layers.{start + i}.": f"model.layers.{i}."
+                for i in range(num_layers)
+            },
+            f"{mtp_prefix}.": "model.",
+        }
+        draft_cfg.apply_vllm_mapper(WeightsMapper(orig_to_new_prefix=post_map))
+        register_hc_stacked_raw(draft_cfg)
+        self._pqx_draft_cfg = draft_cfg
+
+    def load_weights(self, weights):
+        cfg = getattr(self, "_pqx_draft_cfg", None)
+        if cfg is None:
+            return super().load_weights(weights)
+        register_hc_stacked_raw(cfg)
+        cfg.verify_complete_consumption()
+        raw_keys = []
+
+        def active():
+            for key, tensor in weights:
+                if key in cfg.checkpoint.pad_tensors:
+                    continue
+                name, _ = split_tensor_key(key)
+                leaf = cfg._raw_leaves.get(name)
+                require(leaf is not None and key in leaf.stored_tensors and not leaf.is_ple_sidecar,
+                        f"unexpected indexed key {key}")
+                if leaf.name in cfg._excluded_leaves:
+                    continue
+                if leaf.quant_format in (None, "fp16", "bf16") and not leaf.is_ring_embedding:
+                    raw_keys.append(key)
+                yield key, tensor
+
+        # Map validated extension keys (e.g. .ext.trellis -> .utq1_trellis) while keys are still in raw
+        # checkpoint namespace (mtp.*), before super().load_weights rewrites mtp.* -> model.*.
+        mapped_weights = cfg.get_checkpoint_weight_mapper().apply(active())
+        loaded = super().load_weights(mapped_weights)
+        record_raw_weights(cfg, raw_keys, loaded, model=self)
+        cfg.verify_complete_consumption(self, require_writes=True)
+        return loaded
+
+
 def build_qwen4_model_classes():
     return _build_qwen4_model_classes_for_backend(_qwen4_backend())
+
+
+def build_qwen4_mtp_class():
+    return _build_qwen4_mtp_class_for_backend(_qwen4_backend())
 
 
 @cache
@@ -934,10 +1167,28 @@ def _build_qwen4_model_classes_for_backend(backend):
     return PqxQwen4ExpForConditionalGeneration, PqxQwen4ExpForCausalLM
 
 
-build_qwen4_model_classes.cache_clear = _build_qwen4_model_classes_for_backend.cache_clear
+@cache
+def _build_qwen4_mtp_class_for_backend(backend):
+    mtp = _qwen4_mtp_module(backend)
+
+    class PqxQwen4ExpMTP(_PqxQwen4MTP, mtp.Qwen4ExpMTP):
+        _pqx_backend = backend
+
+    return PqxQwen4ExpMTP
+
+
+def _clear_qwen4_caches():
+    _build_qwen4_model_classes_for_backend.cache_clear()
+    _build_qwen4_mtp_class_for_backend.cache_clear()
+
+
+build_qwen4_model_classes.cache_clear = _clear_qwen4_caches
+build_qwen4_mtp_class.cache_clear = _build_qwen4_mtp_class_for_backend.cache_clear
 
 
 def __getattr__(name):
     if name in ("PqxQwen4ExpForConditionalGeneration", "PqxQwen4ExpForCausalLM"):
         return next(cls for cls in build_qwen4_model_classes() if cls.__name__ == name)
+    if name == "PqxQwen4ExpMTP":
+        return build_qwen4_mtp_class()
     raise AttributeError(name)

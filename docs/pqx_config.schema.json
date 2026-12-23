@@ -347,7 +347,7 @@
             "logical_shape": { "$ref": "#/$defs/logicalShape" },
             "stored_tensors": {
               "propertyNames": {
-                "pattern": "\\.(weight|bias|expert_bias|e_score_correction_bias|trellis|shard_[0-9]+\\.trellis|signs|head_bias|head_offsets|head_vocab_sizes|layer_multipliers)$"
+                "pattern": "\\.(weight|bias|expert_bias|e_score_correction_bias|gate_up_proj|down_proj|trellis|shard_[0-9]+\\.trellis|signs|head_bias|head_offsets|head_vocab_sizes|layer_multipliers)$"
               },
               "additionalProperties": { "$ref": "#/$defs/strictStoredTensor" }
             }
