@@ -661,3 +661,30 @@ def test_bias_and_empty_batch(runtime, utq_ext):
     assert utq_ext.plans[-1].fused_biases[-1] is False
     # Empty batch returns exact shape and dtype.
     assert method.apply(layer, x[:0], bias).shape == (0, 128)
+
+
+def test_utq1_plan_registry_gc_reentrancy_no_deadlock():
+    import gc
+    from vllm_pqx.ops import _Utq1PlanRegistry
+
+    class _Handle:
+        pass
+
+    reg = _Utq1PlanRegistry()
+    live = _Handle()
+    reg.register("live-key", live)
+
+    # Create reference cycles holding registered handles so cyclic GC fires _cleanup callbacks.
+    for i in range(64):
+        h = _Handle()
+        h.self_ref = h
+        reg.register(f"dead-{i}", h)
+        del h
+
+    # Simulate GC firing on the same thread while _lock is already held (the exact re-entrancy path).
+    with reg._lock:
+        gc.collect()
+        assert reg.get("live-key") is live
+        assert len(reg) == 1
+    assert "live-key" in reg
+    assert "dead-0" not in reg

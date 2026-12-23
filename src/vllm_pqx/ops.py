@@ -138,7 +138,9 @@ class _Utq1PlanRegistry:
     """
 
     def __init__(self):
-        self._lock = threading.Lock()
+        # RLock prevents single-thread self-deadlock if cyclic GC invokes a weakref _cleanup
+        # callback on the same thread while register/get/__len__ already holds _lock.
+        self._lock = threading.RLock()
         self._entries: dict[str, list[weakref.ref]] = {}
 
     def register(self, plan_id: str, handle) -> None:
@@ -178,7 +180,8 @@ class _Utq1PlanRegistry:
 
     def __len__(self) -> int:
         with self._lock:
-            return sum(1 for refs in self._entries.values() if any(r() is not None for r in refs))
+            snapshot = tuple(self._entries.values())
+            return sum(1 for refs in snapshot if any(r() is not None for r in refs))
 
 
 _UTQ1_PLANS = _Utq1PlanRegistry()
