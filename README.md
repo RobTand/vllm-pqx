@@ -85,6 +85,14 @@ On plugin registration (`vllm_pqx:register`), `vllm-pqx` automatically wires:
   `block_inject_weight`).
 - Built-in PLE sidecar binding (`ngram_embedding.safetensors`) with companion
   validation and async double-buffered gather/decode.
+- Built-in `Qwen4ExpMTP` speculative decoding (`PqxQwen4ExpMTP`) supporting both
+  UTQ1-quantized and BF16 MTP draft weights with CUDA/HIP graphs. Checkpoints that
+  bundle `mtp.*` weights incur `0 B` VRAM overhead when speculative decoding is not
+  requested; enable it with:
+  ```bash
+  vllm serve MODEL_DIRECTORY \
+    --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'
+  ```
 - ROCm `qwen4_moe` / `qwen4_moe_text` config aliasing on stock `vllm-rocm` builds
   that only register `qwen4_exp`.
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vllm-pqx"
-version = "0.1.0"
+version = "0.2.0"
 description = "Out-of-tree vLLM plugin for PQX v1.0 trellis and mixed-precision quantization"
 readme = "README.md"
 license = "MIT"
