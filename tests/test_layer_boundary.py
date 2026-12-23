@@ -10,7 +10,19 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
-FORBIDDEN = {"exllamav3"}
+FORBIDDEN_MODULES = {
+    "exllama" + "v3",
+    "exllama" + "v3_ext",
+    "option" + "b_moe_ext",
+    "pqx_moe_ext",
+}
+FORBIDDEN_TEXT = (
+    "turbo" + "derp",
+    "adel " + "johar",
+    "rocm_wmma_" + "gemm",
+    "exllama" + "v3",
+    "third_party_" + "notices",
+)
 
 
 def tracked_files():
@@ -37,20 +49,21 @@ def test_imports():
             else:
                 continue
             for name in names:
-                assert name.split(".")[0] not in FORBIDDEN, (path, name)
+                assert name.split(".")[0] not in FORBIDDEN_MODULES, (path, name)
     tuple(dag.static_order())
 
 
 def test_cold_import():
-    blocked = FORBIDDEN | {"torch", "vllm", "pqx_ext", "pqx_moe_ext", "exllamav3_ext", "optionb_moe_ext",
-                           "jsonschema", "zstandard", "numpy", "safetensors"}
+    blocked = FORBIDDEN_MODULES | {
+        "torch", "vllm", "pqx_ext", "jsonschema", "zstandard", "numpy", "safetensors",
+    }
     code = f"""
 import sys
 class Block:
     def find_spec(self, name, *args):
         assert name.split('.')[0] not in {blocked!r}, name
 sys.meta_path.insert(0, Block())
-from vllm_pqx import stacked_linear, _runtime, spec_ext, tp_spans, spec, hints, delegate, ring
+from vllm_pqx import stacked_linear, _runtime, spec_ext, tp_spans, spec, runtime_contract, delegate, ring
 assert not {blocked!r}.intersection(sys.modules)
 """
     subprocess.run([sys.executable, "-B", "-S", "-c", code], check=True,
@@ -58,6 +71,10 @@ assert not {blocked!r}.intersection(sys.modules)
 
 
 def test_tracked_text():
+    license_text = (ROOT / "LICENSE").read_text()
+    assert license_text.count("Permission is hereby granted, free of charge") == 1
+    assert "Copyright (c) 2026 PrismaQuant Contributors" in license_text
+    assert not (ROOT / ("THIRD_PARTY_" + "NOTICES.md")).exists()
     for path in tracked_files():
         if path.parent == ROOT / "tests" / "fixtures" / "utq1" and path.suffix == ".zip":
             with ZipFile(path) as archive:
@@ -67,6 +84,8 @@ def test_tracked_text():
         else:
             texts = [path.read_text()]
         data = "\n".join((str(path.relative_to(ROOT)), *texts)).lower()
+        for token in FORBIDDEN_TEXT:
+            assert token not in data, (path, token)
         for part in ("home", "mnt", "tmp", "root", "var"):
             assert f"/{part}/" not in data, path
         assert "icloud" + ".com" not in data, path

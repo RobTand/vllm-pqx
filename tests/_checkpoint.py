@@ -1,6 +1,6 @@
 import json
-import struct
 import re
+import struct
 
 NAME = "model.layers.0.self_attn.q_proj"
 PAD = "__pqx_pad__.000000"
@@ -9,12 +9,15 @@ INDEX = "model.safetensors.index.json"
 QCFG = "quantization_config.json"
 
 
-def dense(name=NAME, k=3, *, ext=False):
+def dense(name=NAME, k=3, *, d=128, n=128, scale="fp16"):
     words = int(16 * k)
-    return {name + (".ext.trellis" if ext else ".trellis"): ("I16", [8, 8, words], bytes(128 * words)),
-            name + ".suh": ("F16", [128], bytes(256)),
-            name + ".svh": ("F16", [128], bytes(256)),
-            name + ".mul1": ("I32", [], bytes.fromhex("2dd1dc83"))}
+    tag = "BF16" if scale == "bf16" else "F16"
+    return {
+        name + ".ext.trellis": ("I16", [d // 16, n // 16, words], bytes(d * n // 256 * words * 2)),
+        name + ".su": (tag, [d], bytes(d * 2)),
+        name + ".sv": (tag, [n], bytes(n * 2)),
+        name + ".utq1": ("I32", [], b"UTQ1"),
+    }
 
 
 def shard(path, tensors, edit=None):
@@ -30,13 +33,27 @@ def shard(path, tensors, edit=None):
     return len(data)
 
 
-def write(root, tensors=None, *, extended=False, legacy=False, index=False,
+def write(root, tensors=None, *, extended=True, index=False, tokens=(),
           changes=None, config=None, edit=None, extra=None):
     tensors = dense() if tensors is None else tensors
-    summary = dict(quant_method="pqx" if extended else "exl3", bits=3.25, codebook="mul1")
-    if not legacy:
-        summary.update(format_version="1.0", must_understand=[],
-                       compat_profile="pqx-1.0" if extended else "exllamav3-1.7-strict")
+    has_utq1 = any(key.endswith(".utq1") for key in tensors)
+    has_bf16_utq1 = any(
+        key.endswith(".su") and tensors[key][0] == "BF16" and (key[:-3] + ".utq1") in tensors
+        for key in tensors
+    )
+    required = list(tokens)
+    if has_utq1:
+        required.extend(("utq1", "custom_rotation"))
+    if has_bf16_utq1:
+        required.append("bf16_scales")
+    summary = dict(
+        quant_method="pqx",
+        format_version="1.0",
+        compat_profile="pqx-1.0",
+        bits=3.25,
+        codebook="utq1_cubic" if has_utq1 else "none",
+        must_understand=sorted(set(required)),
+    )
     summary.update(changes or {})
     (root / "config.json").write_text(json.dumps(dict(quantization_config=summary, **(config or {}))))
     storage = descriptors(tensors)
@@ -53,13 +70,19 @@ def write(root, tensors=None, *, extended=False, legacy=False, index=False,
 def descriptors(tensors):
     storage = {}
     for key, (dtype, shape, data) in tensors.items():
-        if key.startswith(("__pqx_pad__.", "__exl3_pad__.")):
+        if key.startswith("__pqx_pad__."):
             continue
         name, _, suffix = re.sub(r"\.(ext|shard_[0-9]+)\.", ".", key).rpartition(".")
         leaf = storage.setdefault(name, {"stored_tensors": {}})
         leaf["stored_tensors"][key] = dict(dtype=dtype, shape=shape, n_bytes=len(data))
-        if suffix.startswith("trellis") and len(shape) == 3:
-            leaf.update(quant_format="exl3", bits_per_weight=shape[2] / 16, mul1_multiplier=2212286765)
+        if suffix == "trellis" and len(shape) == 3 and (name + ".utq1") in tensors:
+            scale_dtype = "bf16" if tensors.get(name + ".su", ("F16",))[0] == "BF16" else "fp16"
+            leaf.update(
+                quant_format="utq1",
+                codebook="utq1_cubic",
+                bits_per_weight=shape[2] / 16,
+                rotation=dict(kind="none", block_size=0, sides="none", scale_dtype=scale_dtype),
+            )
     return storage
 
 
@@ -75,7 +98,7 @@ def configured(runtime, root):
     return config
 
 
-def ple_table(prefix="ple", *, fmt="exl3_ngram_trellis", split=True, update=None):
+def ple_table(prefix="ple", *, fmt="pqx_ngram_trellis", split=True, update=None):
     """Return the tensors and the header metadata of one PLE table."""
     data = {f"{prefix}.head_bias": ("F16", [1, 32], bytes(64)),
             f"{prefix}.head_offsets": ("I64", [1], bytes(8)),
@@ -92,18 +115,16 @@ def ple_table(prefix="ple", *, fmt="exl3_ngram_trellis", split=True, update=None
     return data, meta
 
 
-def ple(root, *, strict=False, fmt="exl3_ngram_trellis", split=True,
-        misplaced=False, update=None, edit=None):
+def ple(root, *, fmt="pqx_ngram_trellis", split=True, misplaced=False, update=None, edit=None):
     data, meta = ple_table(fmt=fmt, split=split, update=update)
 
     def include(storage):
         storage.update(descriptors(data))
-        if not strict:
-            storage["ple"]["quant_format"] = "mul1_ring"
+        storage["ple"]["quant_format"] = "mul1_ring"
         if edit:
             edit(storage)
 
-    write(root, dense() | (data if misplaced else {}), index=True, extended=not strict, edit=include)
+    write(root, dense() | (data if misplaced else {}), index=True, edit=include)
     if not misplaced:
         shard(root / "ngram_embedding.safetensors", data, lambda h: h.update(__metadata__=meta))
     return data

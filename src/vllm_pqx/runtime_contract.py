@@ -1,7 +1,7 @@
 """UTQ1 byte and dispatch accounting for checkpoint planners (pure stdlib, zero torch)."""
 
 from .spec_ext import (
-    ACTIVATION_FORMAT_BITS, LEGACY_TRELLIS_FORMATS, NATIVE_FORMATS, QUANT_FORMAT_UTQ1, TILE,
+    ACTIVATION_FORMAT_BITS, NATIVE_FORMATS, QUANT_FORMAT_UTQ1, TILE,
     UTQ1_ACTIVATION_PRECISION_TOKEN, UTQ1_K2, require,
 )
 
@@ -132,8 +132,6 @@ SILICON_PROFILES = {
 
 SLAB_ALIGNMENT = 256
 MAX_UTQ1_PLAN_LEAVES = 4
-LEGACY_LINEAR_RESIDENT_MARKER_BYTES = 4
-_LEGACY_CODEC_ALIASES = frozenset((*LEGACY_TRELLIS_FORMATS, "mul1"))
 _PLAIN_CODEC_ALIASES = frozenset(("bf16",))
 
 UTQ1_RUNTIME_CONTRACT = {
@@ -197,19 +195,6 @@ UTQ1_RUNTIME_CONTRACT = {
         "max_utq_leaves_per_plan": MAX_UTQ1_PLAN_LEAVES,
         "allowed_plain_sibling_dtypes": ("BF16",),
         "packed_native_admitted": True,
-        "legacy_plus_plain_without_utq_admitted": False,
-        "legacy_leaf_resident_marker_bytes": LEGACY_LINEAR_RESIDENT_MARKER_BYTES,
-        "legacy_sibling_buffers": {
-            "condition": "any_legacy_leaf_in_fused_reconstruct_or_ext_rates",
-            "buffers": {
-                "_pqx_suh_abs": {"dtype": "FP32", "shape": ("K_pad",), "bytes_per_k_pad": 4},
-                "_pqx_suh_max": {"dtype": "FP32", "shape": (), "fixed_bytes": 4},
-                "_pqx_suh_norm": {"dtype": "FP32", "shape": ("K_pad",), "bytes_per_k_pad": 4},
-            },
-            "total_bytes_formula": "8*K_pad + 4",
-            "bytes_per_k_pad": 8,
-            "fixed_scalar_bytes": 4,
-        },
     },
     "resident_census": {
         "api": "vllm_pqx.ops.resident_tensors",
@@ -223,8 +208,8 @@ UTQ1_RUNTIME_CONTRACT = {
         "fields": ("native", "fallback", "plain"),
         "counter_api": "vllm_pqx.ops.utq1_dispatch_counts",
         "route_taxonomy": {
-            "native": ("utq1", "fused", "ext_rates", "ext_rates_reconstruct", "ext_rates_wide", "moe_native"),
-            "fallback": ("fp32_fallback", "reconstruct"),
+            "native": ("utq1", "fp8_e4m3", "moe_native"),
+            "fallback": (),
             "plain": ("bf16",),
         },
         "ring_embedding_scope": "excluded_from_route_census",
@@ -268,44 +253,31 @@ def native_fp_moe_table_bytes(e_bucket_b, global_e):
     return 128 * e_bucket_b + 4 * global_e if e_bucket_b else 0
 
 
-def legacy_stack_rescale_buffer_bytes(k_pad, *, has_legacy_peak):
-    """Resident bytes added by PqxLinearMethod rescale buffers (_pqx_suh_abs/_max/_norm)."""
-    require(type(k_pad) is int and k_pad > 0 and type(has_legacy_peak) is bool,
-            "invalid legacy rescale buffer inventory")
-    return 8 * k_pad + 4 if has_legacy_peak else 0
-
-
 _NATIVE_CODEC_ALIASES = frozenset((*NATIVE_FORMATS, "fp8_e4m3_channel", "fp8_e4m3_block"))
 
 
 def stacked_launch_structure(codecs):
     """Return runtime eligibility and launch breakdown for an ordered stacked-linear codec tuple.
 
-    Mirrors PqxConfig._linear (config.py) and utq1_stack_leaves (stacked_linear.py).
+    Mirrors PqxConfig.get_quant_method (config.py) and utq1_stack_leaves (stacked_linear.py).
     """
     items = tuple(codecs)
     require(bool(items) and all(isinstance(c, str) for c in items), "stacked codecs must be non-empty strings")
     native = [c for c in items if c in _NATIVE_CODEC_ALIASES]
     utq = [c for c in items if c == QUANT_FORMAT_UTQ1]
-    legacy = [c for c in items if c in _LEGACY_CODEC_ALIASES]
     plain = [c for c in items if c in _PLAIN_CODEC_ALIASES]
     unknown = [c for c in items if c not in _NATIVE_CODEC_ALIASES and c != QUANT_FORMAT_UTQ1
-               and c not in _LEGACY_CODEC_ALIASES and c not in _PLAIN_CODEC_ALIASES]
+               and c not in _PLAIN_CODEC_ALIASES]
     if unknown:
         return {"admitted": False, "reason": f"unknown_codecs:{','.join(sorted(set(unknown)))}",
-                "utq_plans": 0, "legacy_leaves": 0, "plain_slots": 0, "native_leaves": 0}
+                "utq_plans": 0, "plain_slots": 0, "native_leaves": 0}
     if len(utq) > MAX_UTQ1_PLAN_LEAVES:
         return {"admitted": False, "reason": "utq_leaves_exceed_plan_max",
-                "utq_plans": 0, "legacy_leaves": len(legacy), "plain_slots": len(plain),
-                "native_leaves": len(native)}
-    if legacy and plain and not utq and not native:
-        return {"admitted": False, "reason": "legacy_plus_plain_without_utq_not_admitted",
-                "utq_plans": 0, "legacy_leaves": len(legacy), "plain_slots": len(plain), "native_leaves": 0}
+                "utq_plans": 0, "plain_slots": len(plain), "native_leaves": len(native)}
     return {
         "admitted": True,
         "reason": None,
         "utq_plans": 1 if utq else 0,
-        "legacy_leaves": len(legacy),
         "plain_slots": len(plain),
         "native_leaves": len(native),
     }

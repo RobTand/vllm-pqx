@@ -14,7 +14,7 @@ from vllm_pqx import ops
 @pytest.fixture(autouse=True)
 def isolate_runtime_settings(monkeypatch):
     for key in tuple(os.environ):
-        if key.startswith(("PQX_", "EXL3_", "VLLM_PQX_EPILOGUE", "VLLM_PQX_MOE_FUSED")) and key != "PQX_TEST_TRACKED_FILES":
+        if key.startswith(("PQX_", "VLLM_PQX_")) and key != "PQX_TEST_TRACKED_FILES":
             monkeypatch.delenv(key)
 
 
@@ -157,13 +157,12 @@ def runtime(monkeypatch):
     module(base + "fused_moe.fused_moe_method_base", FusedMoEMethodBase=FusedMoEMethodBase)
     module(base + "fused_moe.unquantized_fused_moe_method", UnquantizedFusedMoEMethod=lambda c: ("plain", c))
     monkeypatch.setattr(vllm_pqx, "_REGISTERED", False)
-    monkeypatch.setattr(vllm_pqx, "_ALIAS_REGISTERED", False, raising=False)
     monkeypatch.setattr(ops, "_REGISTERED", False)
     from vllm_pqx.config import PqxConfig
     from vllm_pqx.linear import PqxLinearMethod
     yield SimpleNamespace(config=PqxConfig, method=PqxLinearMethod, linear=linear, head=Head,
                           embedding=Embedding, experts=Experts, aux=FakeQKVAuxLinear,
                           registered=registered, custom=custom, mapper=Mapper, module=module)
-    for name in ("config", "linear", "moe"):
+    for name in ("config", "linear", "moe", "moe_mixed"):
         sys.modules.pop("vllm_pqx." + name, None)
         vars(vllm_pqx).pop(name, None)

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/RobTand/vllm-pqx/main/docs/pqx_config.schema.json",
   "title": "PQX v1.0 Quantization Configuration",
-  "description": "Validates the PQX v1.0 configuration summary and the decoded metadata sidecar with explicit or default leaf descriptors. The pqx-1.0 profile holds utq1 and native fp8_e4m3 leaves. The exllamav3-1.7-strict profile and the mul1, exl3 and rtq1 formats are legacy.",
+  "description": "Validates the PQX v1.0 configuration summary and the decoded metadata sidecar with explicit or default leaf descriptors for utq1, native fp8_e4m3, mul1_ring, and unquantized fp16/bf16 leaves.",
   "type": "object",
   "if": {
     "$ref": "#/$defs/hasSidecarKeys"
@@ -21,28 +21,16 @@
         { "required": ["leaf_overrides"] }
       ]
     },
-    "canonicalPeriod16Mask": {
-      "enum": [0, 32768, 32896, 33824, 34952, 37448, 42148, 43604,
-               43690, 54698, 56026, 60854, 61166, 64478, 65278, 65534]
-    },
-    "canonicalMaskIfPresent": {
-      "properties": { "period16_mask": { "$ref": "#/$defs/canonicalPeriod16Mask" } }
-    },
     "mustUnderstandToken": {
       "type": "string",
       "enum": [
         "per_expert_mixed_k",
         "split_gate_up_k",
-        "rtq1",
-        "extended_half_rates",
         "utq1",
-        "period16_mask",
-        "arbitrary_period16_mask",
         "custom_rotation",
         "bf16_scales",
         "native_fp8_fp4",
         "pad_tensors",
-        "rtq2",
         "per_leaf_activation_precision",
         "per_leaf_activation_precision_v2"
       ]
@@ -149,33 +137,10 @@
         }
       ]
     },
-    "defaultTrellisRotation": {
-      "type": "object",
-      "required": ["kind", "block_size", "sides", "scale_dtype"],
-      "properties": {
-        "kind": { "const": "hadamard" },
-        "block_size": { "const": 128 },
-        "sides": { "const": "in_out" },
-        "scale_dtype": { "const": "fp16" }
-      },
-      "additionalProperties": false
-    },
-    "defaultNativeRotation": {
-      "type": "object",
-      "required": ["kind", "block_size", "sides", "scale_dtype"],
-      "properties": {
-        "kind": { "const": "none" },
-        "block_size": { "const": 0 },
-        "sides": { "const": "none" },
-        "scale_dtype": { "const": "none" }
-      },
-      "additionalProperties": false
-    },
     "rotationDefaults": {
       "type": "object",
       "properties": {
         "trellis": { "$ref": "#/$defs/rotation" },
-        "exl3": { "$ref": "#/$defs/rotation" },
         "native": { "$ref": "#/$defs/rotation" }
       },
       "additionalProperties": false
@@ -248,7 +213,7 @@
     },
     "calibrationInfo": {
       "type": "object",
-      "description": "Optional informational-only calibration summary. Must not contain host paths, solver receipts, or internal IDs.",
+      "description": "Optional informational-only calibration summary (forbidden on UTQ1 checkpoints). Must not contain host paths, solver receipts, or internal IDs.",
       "properties": {
         "num_samples": { "type": "integer", "minimum": 1 },
         "seq_len": { "type": "integer", "minimum": 1 },
@@ -265,10 +230,6 @@
       "minItems": 2,
       "maxItems": 2
     },
-    "strictRate": {
-      "type": "number",
-      "enum": [1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8]
-    },
     "baseLeaf": {
       "type": "object",
       "properties": {
@@ -276,7 +237,7 @@
           "type": "object",
           "minProperties": 1,
           "propertyNames": {
-            "not": { "pattern": "^__(pqx|exl3)_pad__\\." }
+            "not": { "pattern": "^__pqx_pad__\\." }
           },
           "additionalProperties": { "$ref": "#/$defs/storedTensor" }
         },
@@ -284,118 +245,6 @@
         "activation_bits": { "$ref": "#/$defs/activationBits" },
         "activation_format": { "$ref": "#/$defs/activationFormat" }
       }
-    },
-    "mul1Leaf": {
-      "description": "Legacy trellis format. The exl3 name is an alias.",
-      "allOf": [
-        { "$ref": "#/$defs/baseLeaf" },
-        {
-          "required": ["quant_format", "bits_per_weight", "mul1_multiplier"],
-          "properties": {
-            "quant_format": { "enum": ["mul1", "exl3"] },
-            "bits_per_weight": { "$ref": "#/$defs/strictRate" },
-            "mul1_multiplier": { "type": "integer", "const": 2212286765 },
-            "codebook": { "const": "mul1" },
-            "logical_shape": { "$ref": "#/$defs/logicalShape" },
-            "ka": { "type": "integer", "minimum": 1, "maximum": 8 },
-            "period16_mask": { "type": "integer", "enum": [0, 43690] },
-            "tile_words": { "type": "integer", "enum": [16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128] },
-            "rotation": { "$ref": "#/$defs/defaultTrellisRotation" },
-            "stored_tensors": {
-              "propertyNames": {
-                "pattern": "\\.(trellis|ext\\.trellis|suh|svh|su|sv|mul1|bias)$"
-              },
-              "additionalProperties": { "$ref": "#/$defs/strictStoredTensor" }
-            }
-          }
-        }
-      ],
-      "unevaluatedProperties": false
-    },
-    "rtq1Leaf": {
-      "description": "Legacy trellis format: mul1 at extended rates, masks, rotations and scales.",
-      "allOf": [
-        { "$ref": "#/$defs/baseLeaf" },
-        {
-          "required": ["quant_format", "bits_per_weight", "mul1_multiplier"],
-          "properties": {
-            "quant_format": { "const": "rtq1" },
-            "bits_per_weight": {
-              "type": "number",
-              "minimum": 1,
-              "maximum": 8,
-              "multipleOf": 0.0625
-            },
-            "mul1_multiplier": { "type": "integer", "const": 2212286765 },
-            "codebook": { "enum": ["rtq1", "mul1"] },
-            "logical_shape": { "$ref": "#/$defs/logicalShape" },
-            "ka": { "type": "integer", "minimum": 1, "maximum": 8 },
-            "period16_mask": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 65534,
-              "description": "16-bit uint16 mask; 0xFFFF is forbidden for canonical (ka, mask) encoding."
-            },
-            "tile_words": { "type": "integer", "minimum": 16, "maximum": 128 },
-            "rotation": {
-              "allOf": [
-                { "$ref": "#/$defs/rotation" },
-                { "properties": { "scale_dtype": { "enum": ["fp16", "bf16"] } } }
-              ]
-            },
-            "stored_tensors": {
-              "propertyNames": {
-                "pattern": "\\.(ext\\.trellis|suh|svh|mul1|bias)$"
-              },
-              "additionalProperties": { "$ref": "#/$defs/strictStoredTensor" }
-            }
-          },
-          "allOf": [
-            {
-              "if": {
-                "properties": { "ka": { "const": 8 } },
-                "required": ["ka"]
-              },
-              "then": {
-                "properties": { "period16_mask": { "const": 0 } }
-              }
-            }
-          ]
-        }
-      ],
-      "unevaluatedProperties": false
-    },
-    "rtq2Leaf": {
-      "description": "Reserved Phase-3 codebook slot. Must emit .ext.trellis and .rtq2 (not .mul1) and declare rtq2 in must_understand.",
-      "allOf": [
-        { "$ref": "#/$defs/baseLeaf" },
-        {
-          "required": ["quant_format", "bits_per_weight"],
-          "properties": {
-            "quant_format": { "const": "rtq2" },
-            "bits_per_weight": {
-              "type": "number",
-              "minimum": 0.5,
-              "maximum": 8,
-              "multipleOf": 0.0625
-            },
-            "codebook": { "const": "rtq2" },
-            "logical_shape": { "$ref": "#/$defs/logicalShape" },
-            "ka": { "type": "integer", "minimum": 0, "maximum": 8 },
-            "period16_mask": { "type": "integer", "minimum": 0, "maximum": 65534 },
-            "tile_words": { "type": "integer", "minimum": 8, "maximum": 128 },
-            "rtq2_id": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
-            "rotation": { "$ref": "#/$defs/rotation" },
-            "stored_tensors": {
-              "propertyNames": {
-                "pattern": "\\.(ext\\.trellis|rtq2|suh|svh|bias)$"
-              },
-              "additionalProperties": { "$ref": "#/$defs/strictStoredTensor" }
-            }
-          }
-        }
-      ],
-      "unevaluatedProperties": false
     },
     "mul1RingLeaf": {
       "allOf": [
@@ -543,26 +392,18 @@
       }
     },
     "quantFormat": {
-      "enum": [
-        "utq1", "fp8_e4m3", "fp16", "bf16", "mul1_ring",
-        "mul1", "exl3", "rtq1", "rtq2"
-      ]
+      "enum": ["utq1", "fp8_e4m3", "fp16", "bf16", "mul1_ring"]
     },
     "leafDefaults": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "quant_format": { "$ref": "#/$defs/quantFormat" },
-        "bits_per_weight": { "type": "number", "minimum": 0.5, "maximum": 32, "multipleOf": 0.0625 },
-        "mul1_multiplier": { "type": "integer", "const": 2212286765 },
-        "codebook": { "enum": ["utq1_cubic", "mul1", "rtq1", "rtq2"] },
-        "ka": { "type": "integer", "minimum": 0, "maximum": 8 },
-        "period16_mask": { "type": "integer", "minimum": 0, "maximum": 65534 },
-        "tile_words": { "type": "integer", "minimum": 8, "maximum": 128 },
-        "rtq2_id": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "bits_per_weight": { "type": "number", "minimum": 1, "maximum": 32, "multipleOf": 0.5 },
+        "codebook": { "enum": ["utq1_cubic", "mul1", "none"] },
+        "tile_words": { "enum": [16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 128] },
         "ring_kind": { "enum": ["embed", "ple"] },
-        "scale_strategy": { "enum": ["channel", "block", "group", "tensor_group"] },
-        "group_size": { "enum": [16, 32] },
+        "scale_strategy": { "enum": ["channel", "block"] },
         "block_structure": { "const": [128, 128] },
         "rotation": { "$ref": "#/$defs/rotationFields" },
         "compute_hint": { "$ref": "#/$defs/computeHint" },
@@ -576,15 +417,10 @@
       "properties": {
         "quant_format": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/quantFormat" }] },
         "bits_per_weight": { "$ref": "#/$defs/leafDefaults/properties/bits_per_weight" },
-        "mul1_multiplier": { "$ref": "#/$defs/leafDefaults/properties/mul1_multiplier" },
         "codebook": { "$ref": "#/$defs/leafDefaults/properties/codebook" },
-        "ka": { "$ref": "#/$defs/leafDefaults/properties/ka" },
-        "period16_mask": { "$ref": "#/$defs/leafDefaults/properties/period16_mask" },
         "tile_words": { "$ref": "#/$defs/leafDefaults/properties/tile_words" },
-        "rtq2_id": { "$ref": "#/$defs/leafDefaults/properties/rtq2_id" },
         "ring_kind": { "$ref": "#/$defs/leafDefaults/properties/ring_kind" },
         "scale_strategy": { "$ref": "#/$defs/leafDefaults/properties/scale_strategy" },
-        "group_size": { "$ref": "#/$defs/leafDefaults/properties/group_size" },
         "block_structure": { "$ref": "#/$defs/leafDefaults/properties/block_structure" },
         "rotation": { "$ref": "#/$defs/rotationFields" },
         "compute_hint": { "$ref": "#/$defs/computeHint" },
@@ -598,18 +434,6 @@
       "type": "object",
       "properties": { "quant_format": { "$ref": "#/$defs/quantFormat" } },
       "allOf": [
-        {
-          "if": { "properties": { "quant_format": { "enum": ["mul1", "exl3"] } }, "required": ["quant_format"] },
-          "then": { "$ref": "#/$defs/mul1Leaf" }
-        },
-        {
-          "if": { "properties": { "quant_format": { "const": "rtq1" } }, "required": ["quant_format"] },
-          "then": { "$ref": "#/$defs/rtq1Leaf" }
-        },
-        {
-          "if": { "properties": { "quant_format": { "const": "rtq2" } }, "required": ["quant_format"] },
-          "then": { "$ref": "#/$defs/rtq2Leaf" }
-        },
         {
           "if": { "properties": { "quant_format": { "const": "utq1" } }, "required": ["quant_format"] },
           "then": { "$ref": "#/$defs/utq1Leaf" }
@@ -633,33 +457,12 @@
         }
       ]
     },
-    "strictLeafDescriptor": {
-      "required": ["stored_tensors"],
-      "allOf": [
-        { "$ref": "#/$defs/leafDescriptor" },
-        {
-          "properties": {
-            "stored_tensors": {
-              "propertyNames": {
-                "not": { "pattern": "\\.ext\\.(trellis|weight|weight_packed)$" }
-              }
-            }
-          }
-        },
-        {
-          "anyOf": [
-            { "not": { "required": ["quant_format"] } },
-            { "properties": { "quant_format": { "enum": ["exl3", "mul1"] } }, "required": ["quant_format"] }
-          ]
-        }
-      ]
-    },
     "tensorStorage": {
       "type": "object",
       "minProperties": 1,
       "propertyNames": {
         "minLength": 1,
-        "not": { "pattern": "^__(pqx|exl3)_pad__\\.|(?:^|\\.)ext$" }
+        "not": { "pattern": "^__pqx_pad__\\.|(?:^|\\.)ext$" }
       },
       "additionalProperties": { "$ref": "#/$defs/leafDescriptor" }
     },
@@ -676,7 +479,7 @@
       "properties": {
         "quant_method": {
           "type": "string",
-          "enum": ["pqx", "exl3"]
+          "const": "pqx"
         },
         "version": {
           "type": "string",
@@ -688,7 +491,7 @@
         },
         "compat_profile": {
           "type": "string",
-          "enum": ["pqx-1.0", "exllamav3-1.7-strict"]
+          "const": "pqx-1.0"
         },
         "bits": {
           "type": "number",
@@ -702,7 +505,7 @@
         },
         "codebook": {
           "type": "string",
-          "enum": ["utq1_cubic", "mul1", "rtq1", "rtq2"]
+          "enum": ["utq1_cubic", "none"]
         },
         "out_scales": {
           "type": "string",
@@ -731,7 +534,7 @@
           "uniqueItems": true
         },
         "ngram_sidecars": {
-          "description": "pqx-1.0 only. The relative path of each n-gram table file, which replaces the default ngram_embedding.safetensors. The reader also refuses a path outside the checkpoint directory, an undeclared .safetensors file next to a declared table, and two tables with one prefix or one tensor key.",
+          "description": "The relative path of each n-gram table file, which replaces the default ngram_embedding.safetensors. The reader also refuses a path outside the checkpoint directory, an undeclared .safetensors file next to a declared table, and two tables with one prefix or one tensor key.",
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
@@ -741,7 +544,7 @@
           }
         },
         "excluded_components": {
-          "description": "pqx-1.0 only. Dotted component names, such as vision or mtp, whose leaves the served model does not load. The reader also refuses a name at or below another name, and a component that holds an n-gram table.",
+          "description": "Dotted component names, such as vision or mtp, whose leaves the served model does not load. The reader also refuses a name at or below another name, and a component that holds an n-gram table.",
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
@@ -752,42 +555,6 @@
         }
       },
       "allOf": [
-        {
-          "if": {
-            "properties": { "compat_profile": { "const": "exllamav3-1.7-strict" } },
-            "required": ["compat_profile"]
-          },
-          "then": {
-            "properties": {
-              "quant_method": { "enum": ["exl3", "pqx"] },
-              "codebook": { "const": "mul1" },
-              "must_understand": { "maxItems": 0 },
-              "ngram_sidecars": false,
-              "excluded_components": false,
-              "shard_alignment": {
-                "properties": { "pad_tensors": { "const": false } }
-              },
-              "rotation_defaults": {
-                "properties": {
-                  "trellis": { "$ref": "#/$defs/defaultTrellisRotation" },
-                  "exl3": { "$ref": "#/$defs/defaultTrellisRotation" },
-                  "native": { "$ref": "#/$defs/defaultNativeRotation" }
-                }
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": { "compat_profile": { "const": "pqx-1.0" } },
-            "required": ["compat_profile"]
-          },
-          "then": {
-            "properties": {
-              "quant_method": { "const": "pqx" }
-            }
-          }
-        },
         {
           "if": {
             "properties": {
@@ -822,13 +589,10 @@
           }
         },
         {
-          "if": {
-            "properties": { "codebook": { "const": "rtq2" } },
-            "required": ["codebook"]
-          },
+          "if": { "properties": { "must_understand": { "contains": { "const": "split_gate_up_k" } } } },
           "then": {
             "properties": {
-              "must_understand": { "contains": { "const": "rtq2" } }
+              "must_understand": { "contains": { "const": "utq1" } }
             }
           }
         }
@@ -854,66 +618,7 @@
       "oneOf": [{ "required": ["tensor_storage"] }, { "required": ["leaf_defaults"] }],
       "dependentRequired": { "leaf_overrides": ["leaf_defaults"] },
       "allOf": [
-        { "$ref": "#/$defs/quantizationConfigBase" },
-        {
-          "if": { "required": ["leaf_defaults"] },
-          "then": { "properties": { "compat_profile": { "const": "pqx-1.0" } } }
-        },
-        {
-          "if": {
-            "not": {
-              "properties": {
-                "tensor_storage": { "additionalProperties": { "$ref": "#/$defs/canonicalMaskIfPresent" } },
-                "leaf_defaults": { "$ref": "#/$defs/canonicalMaskIfPresent" },
-                "leaf_overrides": { "additionalProperties": { "$ref": "#/$defs/canonicalMaskIfPresent" } }
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "must_understand": {
-                "allOf": [
-                  { "contains": { "const": "period16_mask" } },
-                  { "contains": { "const": "arbitrary_period16_mask" } }
-                ]
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": { "compat_profile": { "const": "exllamav3-1.7-strict" } },
-            "required": ["compat_profile"]
-          },
-          "then": {
-            "properties": {
-              "tensor_storage": {
-                "additionalProperties": { "$ref": "#/$defs/strictLeafDescriptor" }
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "compat_profile": { "const": "exllamav3-1.7-strict" },
-              "quant_method": { "const": "exl3" }
-            },
-            "required": ["compat_profile", "quant_method"]
-          },
-          "then": {
-            "properties": {
-              "tensor_storage": {
-                "additionalProperties": {
-                  "anyOf": [
-                    { "not": { "required": ["quant_format"] } },
-                    { "properties": { "quant_format": { "const": "exl3" } }, "required": ["quant_format"] }
-                  ]
-                }
-              }
-            }
-          }
-        }
+        { "$ref": "#/$defs/quantizationConfigBase" }
       ],
       "unevaluatedProperties": false
     }

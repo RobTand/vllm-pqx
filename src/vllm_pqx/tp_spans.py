@@ -6,10 +6,9 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from .spec_ext import (
-    UTQ1_SUFFIXES, DEFAULT_NATIVE_ROTATION, DEFAULT_TRELLIS_ROTATION, LEAF_TRELLIS_FORMATS,
-    MAX_SAFETENSORS_HEADER_BYTES, NATIVE_FORMATS, PAD_TO, QUANT_FORMAT_UTQ1, QUANT_FORMAT_RTQ2, TILE,
-    WIRE_WIDTH, _read_header, _tensor_bounds, require, rotation_tokens, split_tensor_key,
-    validate_utq1_leaf, validate_native_leaf, validate_trellis_layout,
+    DEFAULT_NATIVE_ROTATION, MAX_SAFETENSORS_HEADER_BYTES, NATIVE_FORMATS, PAD_TO,
+    QUANT_FORMAT_UTQ1, TILE, UTQ1_SUFFIXES, WIRE_WIDTH, _read_header, _tensor_bounds,
+    require, split_tensor_key, validate_native_leaf, validate_utq1_leaf,
 )
 
 
@@ -152,20 +151,6 @@ def _utq1(leaf, parts, row):
     }
 
 
-def _trellis(leaf, parts, row, rotation):
-    rotation_tokens(leaf.name, rotation, DEFAULT_TRELLIS_ROTATION)
-    logical = leaf.logical_shape
-    pads, words = validate_trellis_layout(leaf, parts, None if logical is None else list(logical))
-    require(all(not n or n == p for n, p in zip((leaf.in_pad, leaf.out_pad), pads)),
-            f"{leaf.name} trellis shape does not match padding")
-    k = leaf.bits_per_weight
-    require(k is None or (type(k) in (float, int) and words == TILE * k), f"{leaf.name} tile_words")
-    axis = 0 if row else 1
-    scale = leaf.su_suffix if row else leaf.sv_suffix
-    layout = {leaf.trellis_suffix: (axis, TILE), scale: (0, 1 if scale.endswith("h") else TILE)}
-    return (logical or pads)[axis], TILE, layout
-
-
 def _native(leaf, parts, row, rotation):
     block = "weight_scale_inv" in parts
     plan = validate_native_leaf(leaf.name, leaf.quant_format, parts, "block" if block else "channel", None,
@@ -191,21 +176,20 @@ def _ranges(shape, itemsize, axis, unit, segments):
 
 def plan_leaf_spans(leaf, header, header_len, *, axis="replicated", offset=None, width=None,
                     tp_rank=None, tp_size=None, segments=None) -> tuple[ByteSpan, ...]:
-    """Plan absolute reads. A full logical slice includes the physical tail padding."""
+    """Plan absolute byte reads for a UTQ1 or native FP8 leaf."""
     require(isinstance(header, dict) and type(header_len) is int and
             0 < header_len <= MAX_SAFETENSORS_HEADER_BYTES, "invalid header or header length")
     require(axis in ("row", "col", "replicated"), f"invalid axis {axis}")
     prefix, fmt = leaf.raw_name or leaf.name, leaf.quant_format
     native, utq1 = fmt in NATIVE_FORMATS, fmt == QUANT_FORMAT_UTQ1
     require(not leaf.is_ring_embedding, f"{prefix} unsupported ring embedding")
-    require(native or (isinstance(fmt, str) and fmt in LEAF_TRELLIS_FORMATS and fmt != QUANT_FORMAT_RTQ2),
-            f"{prefix} unsupported quant_format {fmt}")
+    require(native or utq1, f"{prefix} unsupported quant_format {fmt}")
     keys = leaf.stored_tensors
     if not keys:
         if native:
             keys = [key for key in header if key.startswith(prefix + ".") and split_tensor_key(key)[0] == prefix]
         else:
-            suffixes = list(UTQ1_SUFFIXES) if utq1 else [leaf.trellis_suffix, leaf.su_suffix, leaf.sv_suffix, "mul1"]
+            suffixes = list(UTQ1_SUFFIXES)
             if leaf.has_bias:
                 suffixes.append("bias")
             keys = [prefix + "." + suffix for suffix in suffixes]
@@ -220,12 +204,12 @@ def plan_leaf_spans(leaf, header, header_len, *, axis="replicated", offset=None,
 
     row = axis == "row"
     require(isinstance(leaf.rotation, dict), f"{prefix} invalid rotation")
-    plain = native and leaf.rotation.get("kind", "none") == "none"
-    rotation = (DEFAULT_NATIVE_ROTATION if plain else DEFAULT_TRELLIS_ROTATION) | leaf.rotation
     if utq1:
         dim, align, layout = _utq1(leaf, parts, row)
+        rotation = leaf.rotation
     else:
-        dim, align, layout = _native(leaf, parts, row, rotation) if native else _trellis(leaf, parts, row, rotation)
+        rotation = DEFAULT_NATIVE_ROTATION | leaf.rotation
+        dim, align, layout = _native(leaf, parts, row, rotation)
     if not row:
         layout["bias"] = (0, 1)
     if rotation["kind"] != "none" and rotation["sides"] in ("in_out", "in_only" if row else "out_only"):
@@ -234,13 +218,9 @@ def plan_leaf_spans(leaf, header, header_len, *, axis="replicated", offset=None,
         coalesce_segments(segments)
         utq1_ranges(segments)
     slices = _select(axis, dim, offset, width, tp_rank, tp_size, segments)
-    padded_slices = []
     for off, length in slices:
-        tail = not (native or utq1) and off + length == dim
-        require(off % align == 0 and (length % align == 0 or tail),
+        require(off % align == 0 and length % align == 0,
                 f"{prefix} needs align={align} axis={axis} offset={off} width={length} dim={dim}")
-        padded_slices.append((off, pad_128(dim) - off if tail else length))
-    padded_slices = tuple(padded_slices)
 
     spans, cursor = [], 0
     for start, end, key, suffix in sorted(bounds):
@@ -249,8 +229,7 @@ def plan_leaf_spans(leaf, header, header_len, *, axis="replicated", offset=None,
         base = 8 + header_len + start
         if slices and suffix in layout:
             dtype, shape = parts[suffix]
-            active = slices if suffix == "bias" and shape[0] == dim else padded_slices
-            ranges = _ranges(shape, WIRE_WIDTH[dtype], *layout[suffix], active)
+            ranges = _ranges(shape, WIRE_WIDTH[dtype], *layout[suffix], slices)
             spans.extend(ByteSpan(key, base + off, n) for off, n in coalesce_segments(ranges))
         else:
             spans.append(ByteSpan(key, base, end - start))

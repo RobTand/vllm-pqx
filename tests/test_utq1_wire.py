@@ -1,9 +1,6 @@
 import hashlib
 import json
-import os
 import struct
-import subprocess
-import sys
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -13,7 +10,6 @@ from jsonschema import Draft202012Validator
 from safetensors.numpy import load_file
 
 from _utq1 import ASSETS, RATES, byte_sum, checkpoint, cubic, decode, descriptor, payload, windows
-from _checkpoint import dense, write
 from vllm_pqx import spec, tp_spans
 from vllm_pqx.runtime_contract import utq1_leaf_bytes
 
@@ -127,7 +123,7 @@ def test_bad_utq1_rejected_before_mapping(tmp_path, case):
                                       "missing_token": ["utq1"]}[case]
     if case == "stripped":
         leaf = {}
-        changes.update(codebook="mul1", must_understand=[])
+        changes.update(codebook="none", must_understand=[])
     if case == "extra_field":
         leaf["calibration"] = {"seed": 2026}
     if case == "summary_calibration":
@@ -135,9 +131,9 @@ def test_bad_utq1_rejected_before_mapping(tmp_path, case):
     if case == "summary_unknown":
         changes["encoder"] = "unpublished"
     if case == "wrong_book":
-        changes["codebook"] = "mul1"
+        changes["codebook"] = "none"
     if case == "strict_profile":
-        changes["compat_profile"] = "exllamav3-1.7-strict"
+        changes["compat_profile"] = "legacy-1.7-strict"
     checkpoint(tmp_path, data, {"proj": leaf}, changes=changes, index=case == "index")
     if case == "index":
         index = tmp_path / "model.safetensors.index.json"
@@ -172,51 +168,6 @@ def test_exact_utq_spans_for_qwen_narrow_projection(tmp_path):
             tp_spans.plan_leaf_spans(leaf, header, length, axis="col", tp_rank=0, tp_size=tp)
     with pytest.raises(ValueError, match="utq1_unaligned_shard"):
         tp_spans.plan_leaf_spans(leaf, header, length, axis="col", segments=((0, 8), (8, 8)))
-
-
-def test_pinned_reader_rejects_utq_even_under_optimization(tmp_path):
-    reader = tmp_path / "pinned"
-    with ZipFile(ASSETS / "pinned-reader.zip") as archive:
-        assert archive.comment.decode() == "d7cc2a3c99a3cf20356691529a4d7bc4bfdf72e8"
-        archive.extractall(reader)
-    pure, mixed, stripped, mislabeled, swapped, legacy = (tmp_path / k for k in
-        ("pure", "mixed", "stripped", "mislabeled", "swapped", "legacy"))
-    for root in (pure, mixed, stripped, mislabeled, swapped, legacy):
-        root.mkdir()
-    utq = payload("proj", k=128, n=128, rate=3)
-    normal = dense("plain")
-    checkpoint(pure, utq, {"proj": descriptor(3)})
-    checkpoint(mixed, utq | normal, {"proj": descriptor(3)}, legacy=True)
-    checkpoint(stripped, utq, {"proj": descriptor(3)}, legacy=True, changes={"must_understand": []})
-    legacy_desc = dict(quant_format="rtq1", codebook="mul1", bits_per_weight=3, mul1_multiplier=2212286765)
-    changes = {"must_understand": ["rtq1"]}
-    checkpoint(mislabeled, utq, {"proj": legacy_desc}, legacy=True, changes=changes)
-    swapped_tensors = dict(utq)
-    swapped_tensors.pop("proj.utq1")
-    swapped_tensors["proj.mul1"] = ("I32", [], struct.pack("<I", 2212286765))
-    checkpoint(swapped, swapped_tensors, {"proj": legacy_desc}, legacy=True, changes=changes)
-    write(legacy)
-    assert spec.load_and_validate_checkpoint(legacy).leaves
-    code = """
-import sys
-from vllm_pqx.spec import load_and_validate_checkpoint
-load_and_validate_checkpoint(sys.argv[1])
-for path, expected in zip(sys.argv[2::2], sys.argv[3::2]):
-    try:
-        load_and_validate_checkpoint(path)
-    except ValueError as error:
-        if expected not in str(error):
-            raise
-    else:
-        raise RuntimeError(f"old reader admitted {path}")
-"""
-    args = [os.fspath(v) for v in (legacy, pure, "codebook", mixed, "must_understand", stripped, "quant_format",
-                                   mislabeled, ".mul1", swapped, "rtq1 requires suh and svh")]
-    for flags in ([], ["-O"]):
-        result = subprocess.run([sys.executable, "-B", *flags, "-c", code, *args], cwd=tmp_path,
-                                env={**os.environ, "PYTHONPATH": f"{reader / 'src'}:{os.getenv('PYTHONPATH', '')}"},
-                                capture_output=True, text=True)
-        assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("declared,bits", [(dict(activation_format="fp8_e4m3"), 8), (dict(activation_format="int8", activation_bits=8), 8),

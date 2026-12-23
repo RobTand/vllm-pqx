@@ -38,7 +38,6 @@ from .spec_ext import (
     LEAF_TRELLIS_FORMATS,
     NATIVE_FORMATS,
     PAD_TO,
-    QUANT_FORMAT_EXL3,
     QUANT_FORMAT_UTQ1,
     TILE,
     TORCH_TO_WIRE_DTYPE,
@@ -245,11 +244,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                     raise NotImplementedError(f"{name} expert bias")
                 require(not s.is_ring_embedding, f"{name} ring embedding cannot serve an expert")
                 if s.quant_format in LEAF_TRELLIS_FORMATS:
-                    require(
-                        s.quant_format == QUANT_FORMAT_UTQ1 or (self._has_utq1 and s.has_mul1),
-                        f"{name} mixed MoE trellis expert must be utq1; a legacy mul1 or rtq1 expert needs a utq1 expert in its layer",
-                    )
-                    kinds = ops.wire_kinds(s, allow_extended_half=True, utq_moe=True)
+                    kinds = ops.wire_kinds(s)
                     trellis_rates_by_role[role].add(s.bits_per_weight)
                 elif s.quant_format in NATIVE_FORMATS:
                     kinds = native_leaf_kinds(s)
@@ -283,8 +278,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         return g2l
 
     def _trellis_plane_shape(self, role, plane, s):
-        inter, hi = (self.inter_logical, self.hidden_size) if s.quant_format == QUANT_FORMAT_UTQ1 else (self.inter, self.hi)
-        d, n = (inter, hi) if role == "w2" else (hi, inter)
+        d, n = (self.inter_logical, self.hidden_size) if role == "w2" else (self.hidden_size, self.inter_logical)
         if plane == "trellis":
             return d // TILE, n // TILE, int(TILE * s.bits_per_weight)
         return (d,) if plane == "suh" else (n,)
@@ -314,15 +308,10 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
             full = (full_inter, hidden_size) if role == "w2" else (hidden_size, full_inter)
             s = _normalize_expert_leaf(s, full)
             if s.quant_format in LEAF_TRELLIS_FORMATS:
-                utq = s.quant_format == QUANT_FORMAT_UTQ1
-                expected = full if utq else tuple(map(ops.pad_128, full))
-                if (s.in_pad, s.out_pad) != expected or (s.logical_shape and tuple(s.logical_shape) != full):
+                if (s.in_pad, s.out_pad) != full or (s.logical_shape and tuple(s.logical_shape) != full):
                     raise ValueError(f"{s.name} shape does not match {full}")
-                if utq:
-                    require(all(n % TILE == 0 for n in (hidden_size, width, self.first)),
-                            f"{s.name} utq1_unaligned_shard")
-                elif size > 1 and width % PAD_TO:
-                    raise ValueError(f"{s.name} legacy MoE TP split needs {PAD_TO} alignment")
+                require(all(n % TILE == 0 for n in (hidden_size, width, self.first)),
+                        f"{s.name} utq1_unaligned_shard")
             elif s.quant_format in NATIVE_FORMATS:
                 dim = 0 if role == "w2" else 1
                 check_native_partition(s, dim, ((self.first, width),), (full_inter,), full_inter, self.prefix)
@@ -411,9 +400,9 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                     raise ValueError(f"{self.prefix} invalid expert_id {expert_id}")
                 s, kinds = entry
                 if suffix == "ext.trellis":
-                    if s.trellis_suffix != "ext.trellis":
+                    if s.trellis_suffix != "ext.trellis" or s.quant_format != QUANT_FORMAT_UTQ1:
                         raise ValueError(f"{s.name} unexpected {suffix} shard")
-                    kind = UTQ1_WEIGHT if s.quant_format == QUANT_FORMAT_UTQ1 else "trellis"
+                    kind = UTQ1_WEIGHT
                 elif suffix == "ext.weight":
                     if not (s.quant_format in NATIVE_FORMATS and s.plan.is_rotated and suffix == s.plan.weight_name):
                         raise ValueError(f"{s.name} unexpected {suffix} shard")
@@ -471,17 +460,13 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
 
             dim = 0 if group == "w2" else 1
             if s.quant_format in LEAF_TRELLIS_FORMATS:
-                if kind == "mul1":
-                    ops.validate_mul1(loaded_weight, s.name)
-                    t = None
-                elif kind == "utq1":
+                if kind == "utq1":
                     ops.validate_utq1_marker(loaded_weight, s.name)
                     t = None
                 else:
                     if not self._plane_views:
                         self._init_trellis_planes(param.device)
                     slot = self._plane_views[key]
-                    size = self.inter_logical if s.quant_format == QUANT_FORMAT_UTQ1 else self.inter
 
                     def alloc(shape, dtype, device):
                         require(slot.shape == shape and slot.dtype == dtype and slot.device == device,
@@ -489,7 +474,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                         return slot
 
                     t = ops.load_shard(param, loaded_weight, s, kind, norm, dim,
-                                       ((self.first, self.first + size),), alloc=alloc)
+                                       ((self.first, self.first + self.inter_logical),), alloc=alloc)
                     self._plane_views[key] = t
                     setattr(layer, f"_pqx_moe_{shard_id}_{norm}_{local}", t)
             elif s.quant_format in NATIVE_FORMATS:
@@ -620,16 +605,13 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                 g2l_a[e] = idx
             g2l_a_t = _keep(layer, "g2l_utq1", torch.tensor(g2l_a, dtype=torch.long, device=device))
             trellises, su, sv, codecs, rates, rotations, names = [], [], [], [], [], [], []
-            codec_names = set()
             for e, local in bucket_a:
                 for role in role_order:
                     leaf, _ = self.shards[role, e]
-                    codec_name = "mul1" if leaf.quant_format == QUANT_FORMAT_EXL3 else leaf.quant_format
-                    codec_names.add(codec_name)
-                    routes.append((codec_name, "native"))
+                    routes.append(("utq1", "native"))
                     for planes, kind in zip((trellises, su, sv), _PLANES):
                         planes.append(self._plane_views[role, kind, local])
-                    codecs.append(int(leaf.quant_format == QUANT_FORMAT_UTQ1))
+                    codecs.append(1)
                     rates.append(int(2 * leaf.bits_per_weight))
                     rotations.append(_ROTATION_CODES[leaf.rotation["sides"]])
                     names.append(leaf.name)
@@ -638,7 +620,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                 trellises, su, sv, codecs, rates, rotations, g2l_a_t,
                 self.hidden_size, self.inter_logical, self.topk,
                 self._native_activation, self.act_limit, self._utq_pool,
-                names=names, rows=rows, codecs=tuple(sorted(codec_names)), prefix=self.prefix,
+                names=names, rows=rows, codecs=("utq1",), prefix=self.prefix,
                 ep_rank=getattr(self.moe, "ep_rank", 0) or 0, ep_size=getattr(self.moe, "ep_size", 1) or 1, **identity,
             )
             ops.register_custom_ops()
@@ -767,9 +749,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                         role_runners[role] = ("utq1", (handle, out_dim))
                         routes.append(("utq1", "native"))
                     else:
-                        raise NotImplementedError(
-                            f"{leaf.name} mixed-role legacy trellis expert requires uniform trellis expert"
-                        )
+                        raise ValueError(f"{leaf.name} unsupported mixed-role expert format {leaf.quant_format!r}")
                 self._general_experts[idx] = role_runners
             self._general_count = len(bucket_c)
 

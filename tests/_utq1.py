@@ -33,11 +33,11 @@ def payload(name, k=16, n=32, rate=6.5, scale="fp16", seed=15, gain=1.0):
             name + ".sv": (tag, [n], v.to(DTYPES[tag]).view(torch.int16).numpy().tobytes())}
 
 
-def checkpoint(root, data, leaves, *, legacy=False, tokens=(), changes=None, defaults=None, **kwargs):
+def checkpoint(root, data, leaves, *, tokens=(), changes=None, defaults=None, **kwargs):
     required = ["utq1", "custom_rotation", *tokens]
     if any(desc.get("rotation", {}).get("scale_dtype") == "bf16" for desc in leaves.values()):
         required.append("bf16_scales")
-    summary = dict(codebook="mul1" if legacy else "utq1_cubic", must_understand=sorted(set(required)))
+    summary = dict(codebook="utq1_cubic", must_understand=sorted(set(required)))
     summary.update(changes or {})
 
     def edit(storage):

@@ -7,14 +7,14 @@ import pytest
 import torch
 from torch import nn
 
-from vllm_pqx import delegate, hints, ring, spec_ext as spec
+from vllm_pqx import delegate, ring, spec_ext as spec
 
 
 @pytest.mark.parametrize("declared,required,supported,profile,error", [
     (["future"], [], ["future"], "pqx-1.0", "unknown"),
     ([], ["custom_rotation"], ["custom_rotation"], "pqx-1.0", "undeclared"),
-    (["period16_mask"], [], [], "pqx-1.0", "unsupported"),
-    (["pad_tensors"], [], ["pad_tensors"], "exllamav3-1.7-strict", "strict"),
+    (["utq1"], [], [], "pqx-1.0", "unsupported"),
+    (["pad_tensors"], [], ["pad_tensors"], "legacy-1.7-strict", "compat_profile"),
     ("bf16_scales", [], [], "pqx-1.0", "invalid"),
     ([True], [], [], "pqx-1.0", "invalid"),
     ([], [], [], "other", "compat_profile"),
@@ -22,113 +22,8 @@ from vllm_pqx import delegate, hints, ring, spec_ext as spec
 def test_tokens(declared, required, supported, profile, error):
     all_tokens = spec.RESERVED_MUST_UNDERSTAND_TOKENS
     assert spec.validate_extended_tokens(list(all_tokens), all_tokens, all_tokens, "pqx-1.0") == all_tokens
-    assert not spec.validate_extended_tokens([], [], [], "exllamav3-1.7-strict")
     with pytest.raises(ValueError, match=error):
         spec.validate_extended_tokens(declared, required, supported, profile)
-
-
-def periodic(**changes):
-    args = dict(name="linear", bits_per_weight=2.5, ka=2, period16_mask=0xAAAA,
-                rotation=spec.DEFAULT_TRELLIS_ROTATION, trellis_suffix="trellis", tile_words=40)
-    return spec.validate_trellis_ext_leaf(**(args | changes))
-
-
-@pytest.mark.parametrize("k", [4.5, 5.5, 6.5])
-def test_extended_rates(k):
-    args = dict(bits_per_weight=k, ka=int(k), tile_words=int(16 * k))
-    with pytest.raises(ValueError, match="ext.trellis"):
-        periodic(**args)
-    args["trellis_suffix"] = ".ext.trellis"
-    with pytest.raises(NotImplementedError, match="extended_half_rates"):
-        periodic(**args)
-    plan = periodic(**args, available_backends={"extended_half_rates"})
-    assert plan.required_tokens == {"extended_half_rates"} and plan.execution_path == "fused"
-
-
-@pytest.mark.parametrize("changes,field", [
-    ({"ka": True}, "ka"), ({"ka": 2.0}, "ka"), ({"bits_per_weight": True}, "bits_per_weight"),
-    ({"period16_mask": -1}, "period16_mask"), ({"period16_mask": True}, "period16_mask"),
-    ({"period16_mask": 65536}, "period16_mask"), ({"tile_words": True}, "tile_words"),
-    ({"tile_words": 40.0}, "tile_words"), ({"period16_mask": 1}, "tile_words"),
-    ({"bits_per_weight": 2.25}, "bits_per_weight"), ({"trellis_suffix": "ext.trellis"}, "trellis"),
-    ({"period16_mask": 0x5555}, "ext.trellis"),
-])
-def test_periodic_fields(changes, field):
-    assert periodic().required_tokens == set()
-    with pytest.raises(ValueError, match=field):
-        periodic(**changes)
-
-
-def test_canonical_masks():
-    masks = spec.CANONICAL_PERIOD16_MASKS
-    assert len(masks) == 16 and masks[8] == spec.HALF_MASK == 0xAAAA
-    for p, mask in enumerate(masks):
-        assert mask.bit_count() == p
-        assert mask == sum(1 << i for i in range(16) if (i + 1) * p // 16 > i * p // 16)
-
-
-@pytest.mark.parametrize("mask,k", [(0x8888, 2.25), (0x1111, 2.25), (0x5555, 2.5), (7, 2.1875)])
-def test_mask_needs_backend_even_at_same_width(mask, k):
-    args = dict(quant_format="rtq1", period16_mask=mask, tile_words=int(k * 16), bits_per_weight=k,
-                trellis_suffix="ext.trellis")
-    with pytest.raises(NotImplementedError, match="capability period16_mask"):
-        periodic(**args)
-    needed = {"period16_mask"}
-    if mask != 0x8888:
-        with pytest.raises(NotImplementedError, match="arbitrary_period16_mask"):
-            periodic(**args, available_backends=needed)
-        needed.add("arbitrary_period16_mask")
-    plan = periodic(**args, available_backends=needed)
-    assert plan.required_tokens == {"rtq1"} | needed and plan.tile_words == k * 16
-
-
-@pytest.mark.parametrize("update", [dict(kind="dct"), dict(block_size=0), dict(sides="both"), dict(sides="none"),
-                                    dict(scale_dtype="float"), dict(scale_dtype="none"), dict(extra=True)])
-def test_rotation_fields(update):
-    with pytest.raises(ValueError, match="rotation"):
-        periodic(rotation=spec.DEFAULT_TRELLIS_ROTATION | update)
-
-
-@pytest.mark.parametrize("sides", ["in_only", "out_only", "none"])
-def test_custom_rotation(sides):
-    rotation = dict(spec.DEFAULT_TRELLIS_ROTATION, sides=sides, scale_dtype="bf16")
-    if sides == "none":
-        rotation.update(kind="none", block_size=0)
-    with pytest.raises(ValueError, match="ext.trellis"):
-        periodic(rotation=rotation)
-    plan = periodic(rotation=rotation, trellis_suffix="ext.trellis")
-    assert plan.execution_path == "reconstruct_" + sides
-    assert plan.needs_bf16_scale_factoring and plan.required_tokens == {"custom_rotation", "bf16_scales"}
-
-
-def bf(*values):
-    return torch.tensor(values, dtype=torch.bfloat16)
-
-
-@pytest.mark.parametrize("a,b", [(-20, -20), (20, 20), (-20, 20), (-100, -100), (100, 100)])
-def test_signed_bf16_factoring(a, b):
-    u, v = bf(-1, 0, 4, -2) * 2.**a, bf(2, -3, 1, -1) * 2.**b
-    f = spec.factor_bf16_scales(u, v)
-    assert f.mode == "factored" and not f.is_zero
-    mid = math.sqrt(65504 * 2.**-14)
-    assert f.alpha_u == 2.**(a + 1) / mid
-    assert f.alpha_v == math.sqrt(3 * 2.**(2*b)) / mid
-    for original, half in ((u, f.suh_f16), (v, f.svh_f16)):
-        assert half.dtype == torch.float16 and torch.isfinite(half).all()
-        assert torch.equal(half.sign(), original.sign())
-        assert (half[original != 0].abs() >= 2.**-14).all()
-    result = (f.suh_f16.double() @ f.svh_f16.double()) * f.alpha_u * f.alpha_v
-    torch.testing.assert_close(result, u.double() @ v.double(), rtol=2 * torch.finfo(torch.half).eps, atol=0)
-
-
-def test_scale_exceptions():
-    zero = spec.factor_bf16_scales(bf(0, 0), bf(-1))
-    assert zero.is_zero and zero.suh_f16.dtype == torch.half and not zero.suh_f16.any()
-    for value in (math.inf, -math.inf, math.nan):
-        with pytest.raises(ValueError, match="non-finite"):
-            spec.factor_bf16_scales(bf(0), bf(value))
-    assert spec.factor_bf16_scales(bf(-1), bf(2.**-20, 2.**20)) == spec.ScaleFactorResult(
-        "fp32_fallback", None, None, None, None, False)
 
 
 def dense_h():
@@ -136,50 +31,6 @@ def dense_h():
     while h.shape[0] < 128:
         h = torch.kron(h, torch.tensor([[1., 1.], [1., -1.]], dtype=torch.double))
     return h / math.sqrt(128)
-
-
-@pytest.mark.parametrize("sides", ["in_only", "out_only", "none", "in_out"])
-@pytest.mark.parametrize("wide", [False, True])
-def test_reconstruct(sides, wide):
-    h = dense_h().float()
-    w = torch.cat((torch.eye(128), -torch.eye(128)), 1).half()
-    trellis = torch.zeros((8, 16, 40), dtype=torch.short)
-    x = torch.arange(128).half().reshape(1, -1)
-    u, v = torch.ones(128).half(), torch.ones(256).half()
-    u[1::2], v[::3] = -2, -1
-    if wide:
-        u, v = u.bfloat16(), v.bfloat16()
-        v[0], v[1] = 2.**-20, 2.**20
-    starts = []
-
-    def reconstruct(buf, packed, k, mcg, mul1, offset):
-        assert packed is trellis and k == 2.5 and not mcg and mul1 and buf.dtype == torch.half
-        starts.append(offset)
-        buf.copy_(w[:, offset:offset + 128])
-
-    def had(t, out, pre, post, scale):
-        assert scale == 1 and t.dtype == out.dtype
-        if wide:
-            assert t.dtype == torch.float32 and pre is post is None
-        y = (t.float() if pre is None else t.float() * pre) @ h
-        out.copy_(y if post is None else y * post)
-
-    def gemm(a, b, c):
-        assert not wide and a.dtype == b.dtype == torch.half
-        c.copy_(a.float() @ b.float())
-
-    ext = SimpleNamespace(reconstruct_slice=reconstruct, had_r_128=had, hgemm_recon=gemm)
-    actual = spec.reconstruct_rotated_forward(x, trellis, u, v, sides=sides, ext=ext, slice_width=128)
-    a = x.float() * u
-    if sides in ("in_only", "in_out"):
-        a = a @ h
-        if not wide:
-            a = a.half().float()
-    expected = a @ w.float()
-    if sides in ("out_only", "in_out"):
-        expected = expected @ torch.block_diag(h, h)
-    assert starts == [0, 128]
-    torch.testing.assert_close(actual, expected * v.float())
 
 
 @pytest.mark.parametrize("fmt,strategy,group,block,weight,scale", [
@@ -244,90 +95,16 @@ def test_ragged_fp8_block():
 
 
 def test_pads():
-    pad = "__exl3_pad__.000000"
+    pad = "__pqx_pad__.000000"
     shards = ["e.shard_0.trellis", "e.shard_1.trellis"]
     assert spec.validate_pad_tensors([*shards, pad], True, "pqx-1.0", ["pad_tensors"]) == {pad}
     for indexed, profile, tokens in ((False, "pqx-1.0", ["pad_tensors"]), (True, "pqx-1.0", []),
                                      (True, "pqx-1.0", "pad_tensors"),
-                                     (True, "exllamav3-1.7-strict", ["pad_tensors"])):
+                                     (True, "legacy-1.7-strict", ["pad_tensors"])):
         with pytest.raises(ValueError, match="pad_tensors"):
             spec.validate_pad_tensors([pad], indexed, profile, tokens)
     with pytest.raises(ValueError, match="between PLE"):
         spec.validate_pad_tensors([shards[0], pad, shards[1]], True, "pqx-1.0", ["pad_tensors"])
-
-
-@pytest.fixture
-def resolve(monkeypatch):
-    hints.reset_logged_warnings()
-    monkeypatch.delenv("PQX_INT8_PREFILL_MAX_K", raising=False)
-    monkeypatch.delenv("PQX_INT8_PREFILL", raising=False)
-
-    def resolve(hint=None, k=5, **caps):
-        return hints.resolve_compute_hint(hint, bits_per_weight=k, **({"has_int8_prefill": True} | caps))
-
-    return resolve
-
-
-@pytest.mark.parametrize("value", ["auto", 1, 2])
-def test_prefill_terms(resolve, value):
-    hint = resolve({"prefill_activation_terms": value})
-    assert not hint.warnings and hint.prefill_terms == value and type(hint.prefill_terms) is type(value)
-
-
-@pytest.mark.parametrize("value", [True, False, 0, 3, 1.0, 2.0, "2"])
-def test_invalid_prefill_terms(resolve, value):
-    hint = resolve({"prefill_activation_terms": value})
-    assert hint.prefill_terms == "auto" and "prefill_activation_terms" in hint.warnings[0]
-
-
-def test_compute_policy(resolve, monkeypatch):
-    assert resolve() == hints.ResolvedHint("int8", "fp16", "fp16")
-    assert resolve(k=5.5).prefill == "fp16"
-    assert resolve(k=2, is_mul1=False).prefill == "fp16"
-    assert resolve(k=2, has_int8_prefill=False).prefill == "fp16"
-    assert resolve(dict(prefill_activation="fp16")).prefill == "fp16"
-    assert resolve(dict(out_dtype="fp32")).out_dtype == "fp32"
-    assert resolve(dict(out_dtype="fp16"), force_fp32_out=True).out_dtype == "fp32"
-    explicit = dict(prefill_activation="int8", decode_activation="int8")
-    assert resolve(explicit, k=5, int8_decode_enabled=True) == hints.ResolvedHint("int8", "int8", "fp16")
-    capped = resolve(explicit, k=8, int8_decode_enabled=True)
-    assert (capped.prefill, capped.decode, capped.out_dtype) == ("fp16", "int8", "fp16")
-    assert len(capped.warnings) == 1
-    assert resolve(explicit, is_mul1=False, int8_decode_enabled=True).decode == "fp16"
-    monkeypatch.setenv("PQX_INT8_PREFILL_MAX_K", "6.5")
-    assert resolve(k=6.5).prefill == "int8"
-    assert resolve(explicit, k=6.5).prefill == "int8"
-    assert resolve(explicit, k=8).prefill == "fp16"
-    monkeypatch.setenv("PQX_INT8_PREFILL", "00")
-    assert resolve(dict(prefill_activation="auto"), k=1).prefill == "fp16"
-    assert resolve(explicit, k=1).prefill == "fp16"
-    monkeypatch.setenv("PQX_INT8_PREFILL", "invalid")
-    assert resolve(explicit, k=1).prefill == "fp16"
-    monkeypatch.setenv("PQX_INT8_PREFILL", "2")
-    assert resolve(explicit, k=1).prefill == "int8"
-    monkeypatch.setenv("PQX_INT8_PREFILL", "0")
-    assert resolve(dict(prefill_activation="auto"), k=1).prefill == "fp16"
-    assert resolve(explicit, k=1).prefill == "fp16"
-
-
-@pytest.mark.parametrize("kind", ["fp8", "bf16"])
-def test_advisory_prefill(resolve, kind):
-    hint = dict(prefill_activation=kind)
-    fallback = resolve(hint)
-    assert fallback.prefill == "int8" and len(fallback.warnings) == 1
-    assert resolve(hint, **{f"has_{kind}_prefill": True}).prefill == kind
-
-
-def test_warning_once(resolve, caplog):
-    invalid = dict(prefill_activation="other", decode_activation="int8", out_dtype=[], other={})
-    first = resolve(invalid, layer_name="a")
-    assert (first.prefill, first.decode, first.out_dtype) == ("int8", "fp16", "fp16")
-    assert len(first.warnings) == 4 and caplog.messages == list(first.warnings)
-    assert not resolve(invalid, layer_name="b").warnings and len(caplog.messages) == 4
-    assert resolve(dict(decode_activation="unknown")).decode == "fp16"
-    assert len(caplog.messages) == 5
-    hints.reset_logged_warnings()
-    assert len(resolve(invalid).warnings) == 4
 
 
 Key = delegate.DelegateKey
@@ -582,8 +359,8 @@ def test_ring_final_partition():
 SHARD0, SHARD1 = "ple.shard_0.trellis", "ple.shard_1.trellis"
 
 
-def sidecar():
-    metadata = dict(format="exl3_ngram_trellis", version="1", K="2", codebook="mul1",
+def sidecar(fmt="pqx_ngram_trellis"):
+    metadata = dict(format=fmt, version="1", K="2", codebook="mul1",
                     row_dim="32", rows="5", shard_rows="3", source="")
     tensors = {
         "ple.head_offsets": dict(dtype="I64", shape=[2]),
@@ -594,6 +371,14 @@ def sidecar():
         SHARD1: dict(dtype="I16", shape=[2, 5]),
     }
     return metadata, tensors
+
+
+@pytest.mark.parametrize("fmt", ["pqx_ngram_trellis", "exl3_ngram_trellis"])
+@pytest.mark.parametrize("strict", [False, True])
+def test_ple_format_names(fmt, strict):
+    spec_out = ring.validate_ple_sidecar_header(*sidecar(fmt), require_strict_format=strict)
+    assert (spec_out.prefix == "ple" and spec_out.k == 2 and spec_out.rows == 5
+            and spec_out.row_dim == 32 and spec_out.num_heads == 2 and spec_out.num_layers == 1)
 
 
 def write_sidecar(tmp_path, metadata, tensors, *, change=None, tail=b""):
@@ -648,7 +433,7 @@ def test_ple_physical_sequence(tmp_path, error):
     meta, tensors = sidecar()
     last = tensors.pop(SHARD1)
     if error == "pad":
-        tensors["__exl3_pad__.000000"] = dict(dtype="U8", shape=[2])
+        tensors["__pqx_pad__.000000"] = dict(dtype="U8", shape=[2])
     elif error == "other":
         tensors["ple.head_bias"] = tensors.pop("ple.head_bias")
     elif error == "shape":
@@ -743,31 +528,10 @@ def test_single_ple_table(tmp_path):
 
 def test_native_index_limits():
     with torch.device("meta"):
-        x = torch.empty(0, 524288, dtype=torch.half)
-        trellis = torch.empty(32768, 1024, 128, dtype=torch.short)
         rows = torch.empty(2**31, 5, dtype=torch.short)
-    with pytest.raises(ValueError, match="reconstruct_slice exceeds native index"):
-        spec.reconstruct_rotated_forward(x, trellis, None, None, sides="none", ext=object())
     adapter = ple_adapter(ring.validate_ple_sidecar_header(*sidecar()))
     with pytest.raises(ValueError, match="ngram_dequant exceeds native index"):
         adapter.decode_rows(rows, ext=RingExt())
-
-
-@pytest.mark.parametrize("ka,mask", [(1, 0xFFFF), (8, 1)])
-def test_mask_bounds(ka, mask):
-    with pytest.raises(ValueError, match="period16_mask"):
-        periodic(ka=ka, period16_mask=mask, tile_words=16 * ka + mask.bit_count(),
-                 bits_per_weight=ka + mask.bit_count() / 16, trellis_suffix="ext.trellis")
-
-
-def test_mask_capabilities():
-    plan = periodic(ka=7, bits_per_weight=7.5, tile_words=120, trellis_suffix="ext.trellis",
-                    quant_format="rtq1", available_backends={"period16_mask"})
-    assert plan.required_tokens == {"rtq1", "period16_mask"}
-    assert not periodic(ka=3, bits_per_weight=3, period16_mask=0, tile_words=48).required_tokens
-    assert not periodic(in_mixed_k_cohort=True, trellis_suffix="ext.trellis").required_tokens
-    with pytest.raises(ValueError, match="ext.trellis"):
-        periodic(in_mixed_k_cohort=True)
 
 
 @pytest.mark.parametrize("sides", ["in_only", "out_only", "in_out"])
@@ -800,7 +564,7 @@ def test_native_mapper_and_delegate(runtime, tmp_path, sides):
     assert type(mapper) is runtime.mapper
     combined = runtime.mapper() | model_mapper | mapper | runtime.mapper({"rotary.inv_freq": None})
     mapped = "orig.proj." + base
-    assert mapper.apply_dict({"__pqx_pad__.x": 2, "__exl3_pad__.y": 3, "a.g_idx": 4}) == {"a.g_idx": 4}
+    assert mapper.apply_dict({"__pqx_pad__.x": 2, "a.g_idx": 4}) == {"a.g_idx": 4}
     with pytest.raises(ValueError, match="unclaimed"):
         next(combined.apply([(raw, 1)]))
     cfg.native._factory = FakeConfig
@@ -812,8 +576,8 @@ def test_native_mapper_and_delegate(runtime, tmp_path, sides):
     layer.input_size = 128
     method = cfg.get_quant_method(layer, "proj")
     assert isinstance(method, delegate.RotatedNativeLinearMethod)
-    assert list(mapper.apply([(raw, 1), ("__pqx_pad__.x", 2), ("__exl3_pad__.y", 3)])) == [(mapped, 1)]
-    assert list(combined.apply([(raw, 1), ("__pqx_pad__.x", 2), ("__exl3_pad__.y", 3), ("rotary.inv_freq", 4)])) == [
+    assert list(mapper.apply([(raw, 1), ("__pqx_pad__.x", 2)])) == [(mapped, 1)]
+    assert list(combined.apply([(raw, 1), ("__pqx_pad__.x", 2), ("rotary.inv_freq", 4)])) == [
         ("proj." + base, 1)]
     for suffix in ("weight", "weight_packed", "trellis", "unknown"):
         with pytest.raises(ValueError, match="unvalidated"):
@@ -833,24 +597,6 @@ def test_native_mapper_and_delegate(runtime, tmp_path, sides):
             invalid[key] = ("F16", [128], bytes(256))
         with pytest.raises(ValueError, match=name):
             load(invalid)
-
-
-def test_hint_aliases(resolve, monkeypatch):
-    from vllm_pqx import _runtime
-    _runtime.reset_warnings()
-    monkeypatch.setenv("EXL3_INT8_PREFILL", "1")
-    monkeypatch.setenv("EXL3_INT8_PREFILL_MAX_K", "3")
-    with pytest.warns(DeprecationWarning) as log:
-        for _ in range(2):
-            assert resolve(dict(out_dtype="auto")).prefill == "fp16"
-    assert len(log) == 2
-    monkeypatch.setenv("PQX_INT8_PREFILL_MAX_K", "5")
-    monkeypatch.setenv("PQX_INT8_PREFILL", "1")
-    assert resolve(dict(out_dtype="auto")) == hints.ResolvedHint("int8", "fp16", "fp16")
-    assert resolve(dict(out_dtype="bf16")).warnings
-    assert not resolve(dict(out_dtype="bf16")).warnings
-    monkeypatch.setenv("PQX_INT8_PREFILL", "bad")
-    assert resolve().prefill == "fp16" and not resolve().warnings
 
 
 def test_ring_dispatch(runtime, tmp_path, monkeypatch):
@@ -911,13 +657,6 @@ def test_native_partial_alignment(side, d, n):
     assert check(d, n).is_rotated
     with pytest.raises(ValueError, match="alignment"):
         check(n, d)
-
-
-def test_reconstruction_capability():
-    x = torch.ones((1, 128), dtype=torch.half)
-    b = torch.zeros((8, 8, 32), dtype=torch.int16)
-    with pytest.raises(NotImplementedError, match="reconstruct_slice is not exposed"):
-        spec.reconstruct_rotated_forward(x, b, x[0], x[0], sides="none", ext=object(), period16_mask=0)
 
 
 def test_ring_method_preserves_injected_extension(runtime):

@@ -27,8 +27,14 @@ def checkpoint(root, leaf, parts, *, stored=False):
     for suffix, (tag, shape) in parts.items():
         key = (leaf.raw_name or leaf.name) + "." + suffix
         dtype = DTYPES[tag]
-        block = (bytes.fromhex("2dd1dc83") if suffix == "mul1" else
-                 rng.randbytes(math.prod(shape) * dtype.itemsize))
+        if suffix == "utq1":
+            block = b"UTQ1"
+        elif suffix in ("su", "sv") and tag in ("F16", "BF16"):
+            # Finite arbitrary float16/bfloat16 scales (ops.load_shard rejects NaN/Inf scales).
+            vals = torch.tensor([rng.uniform(-4.0, 4.0) for _ in range(math.prod(shape))], dtype=dtype)
+            block = bytes(vals.view(torch.uint8).numpy())
+        else:
+            block = rng.randbytes(math.prod(shape) * dtype.itemsize)
         data[key] = tag, shape, block
         tensors[suffix] = torch.frombuffer(bytearray(block), dtype=torch.uint8).view(dtype).reshape(shape)
     shard(path, data, lambda h: h.update(__metadata__={"format": "pt"}))
@@ -54,40 +60,33 @@ def check(args, path, expected, **selector):
     return spans
 
 
-def trellis(root, d=256, n=384, *, fmt="mul1", k=3, logical=None, padded_bias=False,
-            legacy=False, bf16=False, rotated=True, name="proj", stored=False):
-    ext = fmt == "rtq1" or "experts" in name
-    tr = "ext.trellis" if ext else "trellis"
-    u, v = ("su", "sv") if legacy else ("suh", "svh")
-    rot = dict(DEFAULT_TRELLIS_ROTATION, scale_dtype="bf16" if bf16 else "fp16")
-    if not rotated:
-        rot.update(kind="none", sides="none", block_size=0)
-    leaf = LeafSpec("mapped", fmt, k, d, n, logical, tr, u, v, has_bias=True, raw_name=name, rotation=rot)
-    tag, unit = ("I16", 16) if legacy else ("BF16" if bf16 else "F16", 1)
-    bias = n if padded_bias or logical is None else logical[1]
-    parts = {u: (tag, [d // unit]), tr: ("I16", [d // 16, n // 16, int(16 * k)]),
-             "mul1": ("I32", []), v: (tag, [n // unit]), "bias": ("F16", [bias])}
+def trellis(root, d=256, n=384, *, k=3, bf16=False, name="proj", stored=False):
+    rot = dict(kind="none", block_size=0, sides="none", scale_dtype="bf16" if bf16 else "fp16")
+    leaf = LeafSpec("mapped", "utq1", k, d, n, (d, n), "ext.trellis", "su", "sv",
+                    has_bias=True, raw_name=name, rotation=rot)
+    tag = "BF16" if bf16 else "F16"
+    parts = {"su": (tag, [d]), "ext.trellis": ("I16", [d // 16, n // 16, int(16 * k)]),
+             "utq1": ("I32", []), "sv": (tag, [n]), "bias": ("F16", [n])}
     return checkpoint(root, leaf, parts, stored=stored)
 
 
 @pytest.mark.parametrize("size", [1, 2, 3, 4, 8])
 @pytest.mark.parametrize("axis", ["row", "col"])
-@pytest.mark.parametrize("fmt,legacy,bf16", [("mul1", False, False), ("exl3", True, False),
-                                               ("rtq1", False, False), ("rtq1", False, True)])
-def test_trellis(tmp_path, size, axis, fmt, legacy, bf16):
+@pytest.mark.parametrize("bf16", [False, True])
+def test_trellis(tmp_path, size, axis, bf16):
     row = axis == "row"
     d, n = (128 * size, 384) if row else (256, 128 * size)
-    args, path, tensors = trellis(tmp_path, d, n, fmt=fmt, legacy=legacy, bf16=bf16, stored=bf16)
+    args, path, tensors = trellis(tmp_path, d, n, bf16=bf16, stored=bf16)
     leaf, header, length = args
-    key = "proj." + leaf.trellis_suffix
-    b = tensors[leaf.trellis_suffix]
-    scale = leaf.su_suffix if row else leaf.sv_suffix
+    key = "proj.ext.trellis"
+    b = tensors["ext.trellis"]
+    scale = "su" if row else "sv"
     for rank in range(size):
         tiles = slice(rank * 8, (rank + 1) * 8)
         channels = slice(rank * 128, (rank + 1) * 128)
         expected = tensors.copy()
-        expected[leaf.trellis_suffix] = b[tiles] if row else b[:, tiles]
-        expected[scale] = tensors[scale][tiles if legacy else channels]
+        expected["ext.trellis"] = b[tiles] if row else b[:, tiles]
+        expected[scale] = tensors[scale][channels]
         if not row:
             expected["bias"] = tensors["bias"][channels]
         spans = check(args, path, expected, axis=axis, tp_rank=rank, tp_size=size)
@@ -101,37 +100,6 @@ def test_trellis(tmp_path, size, axis, fmt, legacy, bf16):
         assert [s for s in spans if s.tensor_key == key] == want
 
 
-@pytest.mark.parametrize("padded", [False, True])
-def test_logical_padding(tmp_path, padded):
-    args, path, tensors = trellis(tmp_path, logical=(220, 310), padded_bias=padded)
-    full = check(args, path, tensors, tp_size=3, tp_rank=2)
-    assert len(full) == len(tensors)
-    for axis, width in (("row", 220), ("col", 310)):
-        assert check(args, path, tensors, axis=axis, offset=0, width=width) == full
-    expected = dict(tensors, trellis=tensors["trellis"][:, 8:16], svh=tensors["svh"][128:256],
-                    bias=tensors["bias"][128:256])
-    check(args, path, expected, axis="col", offset=128, width=128)
-    tail = dict(tensors, trellis=tensors["trellis"][:, 16:24], svh=tensors["svh"][256:384],
-                bias=tensors["bias"][256:])
-    check(args, path, tail, axis="col", offset=256, width=54)
-    with pytest.raises(ValueError, match="align=128"):
-        plan_leaf_spans(*args, axis="col", offset=256, width=50)
-
-
-@pytest.mark.parametrize("padded", [False, True])
-def test_fused_tail(tmp_path, padded):
-    segments = partition_segments((256, 64, 16), ("column", "kv", "kv"), 0, 2, num_kv_head_replicas=2)
-    args, path, tensors = trellis(tmp_path, n=384, logical=(256, 336), padded_bias=padded)
-    bias_end = 384 if padded else 336
-    expected = dict(
-        tensors,
-        trellis=torch.cat((tensors["trellis"][:, :8], tensors["trellis"][:, 16:24]), 1),
-        svh=torch.cat((tensors["svh"][:128], tensors["svh"][256:384]), 0),
-        bias=torch.cat((tensors["bias"][:128], tensors["bias"][256:bias_end]), 0),
-    )
-    check(args, path, expected, axis="col", segments=segments)
-
-
 @pytest.mark.parametrize("widths,modes,rank,size,replicas,want", [
     ((384, 384), ("column", "column"), 1, 3, 1, ((128, 128), (512, 128))),
     ((1024, 64, 64), ("column", "kv", "kv"), 2, 4, 4, ((512, 256), (1024, 128))),
@@ -143,35 +111,27 @@ def test_fused(tmp_path, widths, modes, rank, size, replicas, want):
     assert coalesce_segments(segments) == want
     args, path, tensors = trellis(tmp_path, n=sum(widths))
     expected = tensors.copy()
-    for suffix, axis, unit in (("trellis", 1, 16), ("svh", 0, 1), ("bias", 0, 1)):
+    for suffix, axis, unit in (("ext.trellis", 1, 16), ("sv", 0, 1), ("bias", 0, 1)):
         expected[suffix] = torch.cat([tensors[suffix].narrow(axis, a // unit, w // unit) for a, w in want], axis)
     spans = check(args, path, expected, axis="col", segments=segments)
     assert all(a.tensor_key != b.tensor_key or a.offset_bytes + a.length_bytes < b.offset_bytes
                for a, b in zip(spans, spans[1:]))
 
 
-@pytest.mark.parametrize("padded_bias", [False, True])
-def test_unrotated_aligned_tail(tmp_path, padded_bias):
-    args, path, tensors = trellis(tmp_path, n=384, logical=(256, 336), rotated=False, padded_bias=padded_bias)
-    expected = dict(tensors, trellis=tensors["trellis"][:, 16:24], svh=tensors["svh"][256:384],
-                    bias=tensors["bias"][256:384 if padded_bias else 336])
-    check(args, path, expected, axis="col", offset=256, width=80)
-
-
-def test_unrotated_tiles(tmp_path):
-    args, path, tensors = trellis(tmp_path, fmt="rtq1", rotated=False)
-    expected = dict(tensors, svh=tensors["svh"][16:32], bias=tensors["bias"][16:32])
+def test_utq1_tiles(tmp_path):
+    args, path, tensors = trellis(tmp_path, d=48, n=64, k=6.5)
+    expected = dict(tensors, sv=tensors["sv"][16:32], bias=tensors["bias"][16:32])
     expected["ext.trellis"] = tensors["ext.trellis"][:, 1:2]
     check(args, path, expected, axis="col", offset=16, width=16)
     args[0].bits_per_weight = 2.99
-    with pytest.raises(ValueError, match="tile_words"):
+    with pytest.raises(ValueError, match="bits_per_weight"):
         plan_leaf_spans(*args)
 
 
 def test_mixed_experts(tmp_path):
-    for i, k in enumerate((2.5, 3, 4)):
+    for i, k in enumerate((2.5, 3, 6.5)):
         args, path, tensors = trellis(tmp_path, k=k, name=f"mlp.experts.{i}.w2", stored=True)
-        expected = dict(tensors, suh=tensors["suh"][128:])
+        expected = dict(tensors, su=tensors["su"][128:])
         expected["ext.trellis"] = tensors["ext.trellis"][8:]
         spans = check(args, path, expected, axis="row", offset=128, width=128)
         assert [s.length_bytes for s in spans if s.tensor_key.endswith(".trellis")] == [8 * 24 * int(k * 16) * 2]
@@ -227,13 +187,12 @@ def test_partial_block(tmp_path):
 
 
 @pytest.mark.parametrize("fmt,kwargs,axis,w", [
-    ("mul1", {}, "row", 64), ("mul1", {}, "col", 96), ("rtq1", {"rotated": False}, "row", 8),
+    ("utq1", {}, "row", 8), ("utq1", {}, "col", 8),
     ("fp8_e4m3", {"rotated": True}, "col", 64),
     ("fp8_e4m3", {"block": True}, "row", 64), ("fp8_e4m3", {"block": True}, "col", 64),
 ])
 def test_alignment(tmp_path, fmt, kwargs, axis, w):
-    make = trellis if fmt in ("mul1", "rtq1") else native
-    args, _, _ = make(tmp_path, fmt=fmt, **kwargs)
+    args, _, _ = trellis(tmp_path, **kwargs) if fmt == "utq1" else native(tmp_path, fmt=fmt, **kwargs)
     for off, width in ((0, w), (w, 128)):
         with pytest.raises(ValueError, match=f"align=.*axis={axis} offset={off} width={width} dim="):
             plan_leaf_spans(*args, axis=axis, offset=off, width=width)
@@ -284,16 +243,16 @@ def test_bad_header(tmp_path):
         path.write_bytes(raw)
         with pytest.raises(ValueError):
             read_safetensors_header(path)
-    for fmt in ("rtq2", "unknown", "nvfp4", "mxfp4", "mxfp8_e4m3"):
+    for fmt in ("mul1", "exl3", "rtq1", "rtq2", "unknown", "nvfp4", "mxfp4", "mxfp8_e4m3"):
         leaf.quant_format = fmt
         with pytest.raises(ValueError, match=fmt):
             plan_leaf_spans(leaf, header, length)
-    leaf.quant_format, leaf.is_ring_embedding = "mul1", True
+    leaf.quant_format, leaf.is_ring_embedding = "utq1", True
     with pytest.raises(ValueError, match="ring"):
         plan_leaf_spans(leaf, header, length)
 
 
-@pytest.mark.parametrize("suffix", ["trellis", "suh", "svh", "bias", "mul1", "weight", "weight_scale_inv"])
+@pytest.mark.parametrize("suffix", ["ext.trellis", "su", "sv", "bias", "utq1", "weight", "weight_scale_inv"])
 def test_bad_descriptor(tmp_path, suffix):
     args, _, _ = native(tmp_path, "fp8_e4m3", block=True) if suffix.startswith("weight") else trellis(tmp_path)
     leaf, header, length = args
@@ -337,10 +296,10 @@ def test_rotation_bias_and_short_header(tmp_path):
 
     for bad_rot in ({"block_size": 0}, {"block_size": -128}, {"block_size": 64},
                     {"block_size": "128"}, {"sides": "bad"}):
-        (leaf, header, length), _, _ = trellis(tmp_path)
-        leaf.rotation = dict(leaf.rotation, **bad_rot)
+        (nleaf, nheader, nlength), _, _ = native(tmp_path, "fp8_e4m3", rotated=True)
+        nleaf.rotation = dict(nleaf.rotation, **bad_rot)
         with pytest.raises(ValueError, match="rotation"):
-            plan_leaf_spans(leaf, header, length, axis="col", offset=0, width=128)
+            plan_leaf_spans(nleaf, nheader, nlength, axis="col", offset=0, width=128)
     (nleaf, nheader, nlength), _, _ = native(tmp_path, "fp8_e4m3")
     nleaf.has_bias = False
     with pytest.raises(ValueError, match="bias"):
@@ -379,7 +338,10 @@ def test_shard_groups(tmp_path):
             for rank in range(size):
                 segments = partition_segments(widths, ("column",) * len(widths), rank, size)
                 ranges = tuple((start, start + n) for start, n in segments)
-                expected = {k: ops.load_shard(tensors[k], tensors[k], leaf, k, v, 1, ranges)
-                            for k, v in ops.wire_kinds(leaf).items()}
+                expected = {}
+                for k, v in ops.wire_kinds(leaf).items():
+                    raw_k = "ext.trellis" if k == "utq1_trellis" else k
+                    loaded = ops.load_shard(tensors[raw_k], tensors[raw_k], leaf, k, v, 1, ranges)
+                    expected[raw_k] = tensors[raw_k] if loaded is None else loaded
                 expected["bias"] = torch.cat([tensors["bias"][a:b] for a, b in ranges])
                 check(args, path, expected, axis="col", segments=segments)

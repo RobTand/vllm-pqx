@@ -20,7 +20,7 @@ from .linear import PqxLinearMethod
 from .native_dispatch import detect_hardware_profile, plan_native_dispatch
 from .spec import (component_names, in_component, load_and_validate_checkpoint, register_auxiliary_group,
                    validate_raw_quant_config)
-from .spec_ext import (UTQ1_WEIGHT, COMPAT_QUANT_METHOD, DEFAULT_ACTIVATION_BITS, LEAF_TRELLIS_FORMATS, NATIVE_FORMATS,
+from .spec_ext import (UTQ1_WEIGHT, DEFAULT_ACTIVATION_BITS, LEAF_TRELLIS_FORMATS, NATIVE_FORMATS,
                        PAD_TENSOR_PREFIXES, QUANT_FORMAT_UTQ1, QUANT_METHOD, TORCH_TO_WIRE_DTYPE,
                        extract_leaf_suffix, is_pad_key, require, split_tensor_key)
 from .stacked_linear import utq1_stack_leaves, lookup_stacked_linear
@@ -197,10 +197,8 @@ class PqxConfig(QuantizationConfig):
         self._vllm_mappers = []
         self._claimed_leaves = set()
         self._claimed_modules = set()
-        self._warm_keys = set()
         self._utq_pool = ops.Utq1WorkspacePool()
         self._warm_moe_keys = set()
-        self._warm_rdna_devices = set()
         self._expert_index = None
         self._hardware_profile = None
         self._checked = self._tied = False
@@ -225,10 +223,6 @@ class PqxConfig(QuantizationConfig):
     def override_quantization_method(cls, hf_quant_cfg, user_quant, hf_config=None):
         method = hf_quant_cfg.get("quant_method") if isinstance(hf_quant_cfg, dict) else None
         if method == QUANT_METHOD and user_quant in (None, QUANT_METHOD):
-            return QUANT_METHOD
-        if method == COMPAT_QUANT_METHOD and (
-                user_quant == QUANT_METHOD or
-                (user_quant in (None, COMPAT_QUANT_METHOD) and os.getenv("PQX_REGISTER_EXL3_ALIAS") == "1")):
             return QUANT_METHOD
         return None
 
@@ -287,7 +281,7 @@ class PqxConfig(QuantizationConfig):
         self.native = NativeDelegationRegistry(ck.must_understand)
         self._raw_leaves = ck.leaves
         for leaf in ck.leaves.values():
-            if leaf.quant_format in LEAF_TRELLIS_FORMATS and leaf.trellis_suffix == "ext.trellis":
+            if leaf.quant_format == QUANT_FORMAT_UTQ1:
                 suffix = leaf.trellis_suffix
             elif leaf.quant_format in NATIVE_FORMATS and leaf.plan.is_rotated:
                 suffix = leaf.plan.weight_name
@@ -692,8 +686,6 @@ class PqxConfig(QuantizationConfig):
                 method = PqxLinearMethod(utq1_stack_leaves(components), is_lm_head=head, prefix=prefix,
                                          config=self, **(stacked or {}))
         elif trellis:
-            if len(trellis) != len(names) and not any(s.quant_format == QUANT_FORMAT_UTQ1 for s in trellis):
-                raise ValueError(f"{prefix} mixed trellis and unquantized components")
             method = PqxLinearMethod(utq1_stack_leaves(components), is_lm_head=head, prefix=prefix,
                                      config=self, **(stacked or {}))
         else:

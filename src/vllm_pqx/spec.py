@@ -1,4 +1,4 @@
-"""Check local PQX metadata and physical safetensors before name mapping."""
+"""Check local PQX v1.0 metadata and physical safetensors before name mapping."""
 
 import hashlib
 import json
@@ -14,22 +14,17 @@ from types import MappingProxyType
 from . import ring
 from .delegate import DelegateKey
 from .spec_ext import (
-    ALLOWED_HEADER_ALIGNS, ALLOWED_TENSOR_ALIGNS, UTQ1_CODEBOOK, UTQ1_MARKER, UTQ1_WEIGHT, CODEBOOK, CODEBOOKS, COMPAT_PQX,
-    COMPAT_QUANT_METHOD, COMPAT_STRICT, DEFAULT_ACTIVATION_BITS, DEFAULT_NATIVE_ROTATION, DEFAULT_TRELLIS_ROTATION,
-    FLOAT_DTYPES, FORMAT_VERSION, HALF_MASK, LEAF_TRELLIS_FORMATS, MUL1_MULTIPLIER,
-    NATIVE_FORMATS, PAD_TO, QUANT_FORMAT_UTQ1, QUANT_FORMAT_EXL3, QUANT_FORMAT_MUL1, QUANT_FORMAT_RTQ1,
-    QUANT_FORMAT_RTQ2, QUANT_METHOD, QUANT_METHODS, RESERVED_MUST_UNDERSTAND_TOKENS,
-    SIDECAR_NGRAM, STRICT_DTYPES, TILE, TORCH_TO_WIRE_DTYPE, UTQ1_ACTIVATION_FORMATS, UTQ1_ACTIVATION_PRECISION_TOKEN,
-    WIRE_WIDTH, extract_leaf_suffix, is_pad_key,
-    native_rotation_tokens, read_header, read_metadata, require, rotation_tokens, split_tensor_key,
-    valid_shape, validate_utq1_leaf, validate_extended_tokens, validate_leaf_activation_precision,
-    validate_native_leaf, validate_pad_tensors,
-    validate_period16_mask, validate_trellis_ext_leaf, validate_trellis_layout,
+    ALLOWED_HEADER_ALIGNS, ALLOWED_TENSOR_ALIGNS, CODEBOOKS, COMPAT_PQX, DEFAULT_ACTIVATION_BITS,
+    DEFAULT_NATIVE_ROTATION, DEFAULT_TRELLIS_ROTATION, FLOAT_DTYPES, FORMAT_VERSION, LEAF_TRELLIS_FORMATS,
+    NATIVE_FORMATS, NONE_CODEBOOK, PAD_TO, QUANT_FORMAT_UTQ1, QUANT_METHOD,
+    RESERVED_MUST_UNDERSTAND_TOKENS, RING_CODEBOOK, SIDECAR_NGRAM, TORCH_TO_WIRE_DTYPE,
+    UTQ1_ACTIVATION_FORMATS, UTQ1_ACTIVATION_PRECISION_TOKEN, UTQ1_CODEBOOK, UTQ1_MARKER, UTQ1_WEIGHT,
+    WIRE_WIDTH, extract_leaf_suffix, is_pad_key, native_rotation_tokens, read_header, read_metadata,
+    require, rotation_tokens, split_tensor_key, valid_shape, validate_extended_tokens,
+    validate_leaf_activation_precision, validate_native_leaf, validate_pad_tensors, validate_utq1_leaf,
 )
 
-SUPPORTED_TOKENS = frozenset({"pad_tensors", "per_expert_mixed_k", "native_fp8_fp4",
-                              "custom_rotation", "bf16_scales", "rtq1", "extended_half_rates", "utq1",
-                              "split_gate_up_k", "per_leaf_activation_precision", UTQ1_ACTIVATION_PRECISION_TOKEN})
+SUPPORTED_TOKENS = RESERVED_MUST_UNDERSTAND_TOKENS
 SIDECAR_ONLY_KEYS = frozenset({"tensor_storage", "leaf_defaults", "leaf_overrides"})
 _UTQ1_SUMMARY_KEYS = frozenset({
     "quant_method", "format_version", "compat_profile", "bits", "codebook", "must_understand", "version",
@@ -38,7 +33,7 @@ _UTQ1_SUMMARY_KEYS = frozenset({
 }) | SIDECAR_ONLY_KEYS
 SIDECAR_CONFIG_NAMES = ("quantization_config.json", "quantization_config.json.zst", "quantization_config.json.gz")
 _EXPERT_LEAF = re.compile(r"((?:.*\.)?experts)\.([0-9]+)\.(.*)")
-_MARKERS = {".mul1": struct.pack("<I", MUL1_MULTIPLIER), ".utq1": struct.pack("<I", UTQ1_MARKER)}
+_UTQ1_MARKER_BYTES = struct.pack("<I", UTQ1_MARKER)
 _MARKER_DESC = {"dtype": "I32", "shape": [], "n_bytes": 4}
 _MARKER_PREAD_WORKERS = 16
 _MARKER_PREAD_MIN_MARKERS = 256
@@ -122,12 +117,10 @@ class LeafSpec:
     compute_hint: dict = field(default_factory=dict)
     stored_tensors: dict = field(default_factory=dict)
     is_ring_embedding: bool = False
-    has_mul1: bool = False
     raw_name: str = ""
     is_ple_sidecar: bool = False
     plan: object | None = None
     delegate_key: object | None = None
-    needs_ext_trellis_deferred: bool = False
     activation_bits: int = 16
     activation_format: str | None = None
     activation_precision_explicit: bool = False
@@ -200,32 +193,22 @@ def _object(value, field):
 
 def validate_raw_quant_config(cfg_qcfg, *, supported_tokens=SUPPORTED_TOKENS):
     q = _object(cfg_qcfg, "quantization_config").copy()
-    method = q.get("quant_method")
-    require(isinstance(method, str) and method in QUANT_METHODS, "invalid quant_method")
-    legacy = method == COMPAT_QUANT_METHOD and "compat_profile" not in q and "format_version" not in q
-    require(legacy or q.get("format_version") == FORMAT_VERSION, "invalid format_version")
-    profile = q.get("compat_profile", COMPAT_STRICT)
-    strict = profile == COMPAT_STRICT
-    require(profile in (COMPAT_STRICT, COMPAT_PQX), "invalid compat_profile")
-    require(strict or method == QUANT_METHOD, "pqx-1.0 requires quant_method pqx")
+    require(q.get("quant_method") == QUANT_METHOD, "invalid quant_method")
+    require(q.get("format_version") == FORMAT_VERSION, "invalid format_version")
+    profile = q.get("compat_profile")
+    require(profile == COMPAT_PQX, "invalid compat_profile")
+    require("avg_bits" not in q, "avg_bits forbidden with format_version")
     if "leaf_defaults" in q or "leaf_overrides" in q:
-        require(not strict, "leaf_defaults and leaf_overrides require pqx-1.0")
         require("leaf_defaults" in q and "tensor_storage" not in q,
                 "leaf_overrides require leaf_defaults, which excludes tensor_storage")
-    if "avg_bits" in q:
-        require(legacy, "avg_bits forbidden with format_version")
-        avg = q.pop("avg_bits")
-        require(type(avg) in (int, float) and q.setdefault("bits", avg) == avg, "avg_bits mismatch")
     if "bits" in q:
         bits = q["bits"]
         require(type(bits) in (int, float) and 0 < bits < math.inf, "invalid bits")
-    codebook = q.get("codebook", CODEBOOK)
+    codebook = q.get("codebook", NONE_CODEBOOK)
     require(isinstance(codebook, str) and codebook in CODEBOOKS, "invalid codebook")
-    require(not strict or codebook == CODEBOOK, "strict requires mul1 codebook")
     tokens = q.get("must_understand", [])
     require(isinstance(tokens, list), "invalid must_understand")
-    required = {"rtq2"} if codebook == QUANT_FORMAT_RTQ2 else (
-        {"utq1", "custom_rotation"} if codebook == UTQ1_CODEBOOK else set())
+    required = {"utq1", "custom_rotation"} if codebook == UTQ1_CODEBOOK else set()
     require("split_gate_up_k" not in tokens or "utq1" in tokens, "unsupported split_gate_up_k without utq1")
     if "utq1" in tokens:
         require(q.keys() <= _UTQ1_SUMMARY_KEYS, f"invalid UTQ1 metadata fields {q.keys() - _UTQ1_SUMMARY_KEYS}")
@@ -233,12 +216,8 @@ def validate_raw_quant_config(cfg_qcfg, *, supported_tokens=SUPPORTED_TOKENS):
         leaf_defaults = _object(q["leaf_defaults"], "leaf_defaults")
         require(not {"stored_tensors", "logical_shape"}.intersection(leaf_defaults),
                 "leaf_defaults forbids stored_tensors and logical_shape")
-        if "period16_mask" in leaf_defaults:
-            validate_period16_mask("leaf_defaults", leaf_defaults["period16_mask"], required)
     defaults = _object(q.get("rotation_defaults", {}), "rotation_defaults")
-    require(defaults.keys() <= {"trellis", "exl3", "native"}, "unknown rotation_defaults group")
-    if "exl3" in defaults and "trellis" in defaults:
-        require(defaults["exl3"] == defaults["trellis"], "conflicting rotation_defaults")
+    require(defaults.keys() <= {"trellis", "native"}, "unknown rotation_defaults group")
     for group, rotation in defaults.items():
         base = DEFAULT_NATIVE_ROTATION if group == "native" else DEFAULT_TRELLIS_ROTATION
         effective = base | _object(rotation, "rotation_defaults")
@@ -246,11 +225,10 @@ def validate_raw_quant_config(cfg_qcfg, *, supported_tokens=SUPPORTED_TOKENS):
             native_rotation_tokens(group, effective, PAD_TO, PAD_TO)
         else:
             rotation_tokens(group, effective, base)
-        require(not strict or effective == base, "strict rotation_defaults")
     _object(q.get("compute_hint", {}), "compute_hint")
     align = _object(q.get("shard_alignment", {}), "shard_alignment")
     pad = align.get("pad_tensors", False)
-    require(type(pad) is bool and not (strict and pad), "invalid pad_tensors")
+    require(type(pad) is bool, "invalid pad_tensors")
     if pad:
         required.add("pad_tensors")
     for key, allowed in (("header_align_bytes", ALLOWED_HEADER_ALIGNS),
@@ -260,8 +238,6 @@ def validate_raw_quant_config(cfg_qcfg, *, supported_tokens=SUPPORTED_TOKENS):
                     (key != "tensor_align_bytes" or pad), f"invalid {key}")
     require(align.get("tensor_ordering", "unspecified") in ("tiered_desc", "padded_aligned", "unspecified"),
             "invalid tensor_ordering")
-    require(not strict or not {"ngram_sidecars", "excluded_components"} & q.keys(),
-            "ngram_sidecars and excluded_components require pqx-1.0")
     if "ngram_sidecars" in q:
         paths = q["ngram_sidecars"]
         require(isinstance(paths, list) and paths and all(isinstance(p, str) and re.fullmatch(SIDECAR_PATH_PATTERN, p)
@@ -294,21 +270,13 @@ def _config(root, cfg, supported_tokens):
     if found:
         path, = found
         require(path.is_file(), f"invalid sidecar {path.name}")
-        if path.suffix != ".json":
-            require(summary and summary.get("compat_profile") == COMPAT_PQX,
-                    "compressed sidecars require pqx-1.0")
         sidecar_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
         q = validate_raw_quant_config(read_metadata(path), supported_tokens=supported_tokens)
         if summary is not None:
             check_parity(summary, q)
     require(q is not None, "missing quantization_config")
-    if not sidecar_sha256:
-        sidecar_sha256 = hashlib.sha256(
-            json.dumps(q, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
-    if "format_version" in q:
-        require(summary is not None and found and ("tensor_storage" in q or "leaf_defaults" in q),
-                "PQX requires config.json and a sidecar with tensor_storage or leaf_defaults")
+    require(summary is not None and found and ("tensor_storage" in q or "leaf_defaults" in q),
+            "PQX requires config.json and a sidecar with tensor_storage or leaf_defaults")
     return q, sidecar_sha256
 
 
@@ -384,10 +352,10 @@ def _read_shard(path, *, parallel_markers=True):
                 if not (tensor["dtype"] == "U8" and len(tensor["shape"]) == 1):
                     raise ValueError(f"invalid pad {key}")
                 pads.append((cursor, key, tensor["n_bytes"]))
-            if key.endswith((".mul1", ".utq1")):
+            if key.endswith(".utq1"):
                 if tensor != _MARKER_DESC:
                     raise ValueError(f"{key} invalid marker descriptor")
-                markers.append((cursor, key, _MARKERS[key[key.rfind("."):]]))
+                markers.append((cursor, key, _UTQ1_MARKER_BYTES))
             cursor += tensor["n_bytes"]
         for offset, key, n_bytes in pads:
             for block in _blocks(file, offset, n_bytes):
@@ -406,7 +374,6 @@ def _sidecar_paths(root, q, indexed):
     it exists."""
     declared = q.get("ngram_sidecars")
     if declared is None:
-        # Legacy root filename allows symlinks (e.g. snapshot/derived views); declared paths enforce containment below.
         default = root / SIDECAR_NGRAM
         require(indexed or not default.exists(), "ngram sidecar requires index")
         return [SIDECAR_NGRAM] if default.is_file() else []
@@ -422,7 +389,7 @@ def _physical(root, q):
     index = root / "model.safetensors.index.json"
     indexed = index.is_file()
     sidecars = _sidecar_paths(root, q, indexed)
-    profile = q.get("compat_profile", COMPAT_STRICT)
+    profile = q["compat_profile"]
     align = q.get("shard_alignment", {})
     if indexed:
         obj = read_metadata(index)
@@ -481,7 +448,7 @@ def _physical(root, q):
         require(type(total) is int and total == sum(t["n_bytes"] for t in tensors.values()), "total_size")
     tables = {}
     for rel in sidecars:
-        table, new = ring.inspect_ple_sidecar_with_tensors(root / rel, require_strict_format=profile == COMPAT_STRICT)
+        table, new = ring.inspect_ple_sidecar_with_tensors(root / rel)
         require(table.prefix not in tables, f"duplicate sidecar prefix {table.prefix}")
         require(all(t.keys().isdisjoint(new) for t in (tensors, *(t for _, _, t in tables.values()))),
                 "duplicate sidecar key")
@@ -503,69 +470,15 @@ def _merge_leaf(defaults, override):
     return merged
 
 
-def _storage(q, grouped, shards):
+def _storage(q, grouped):
     if "leaf_defaults" in q:
         overrides = _object(q.get("leaf_overrides", {}), "leaf_overrides")
         for name, override in overrides.items():
             require(name in grouped and isinstance(override, dict), f"invalid leaf_overrides entry {name!r}")
         return {name: _merge_leaf(q["leaf_defaults"], overrides.get(name)) for name in grouped}
-    if "tensor_storage" not in q:  # Legacy metadata without descriptors.
-        storage = q["tensor_storage"] = {}
-        for name, tensors in grouped.items():
-            entry = storage[name] = {"stored_tensors": tensors}
-            for key, t in tensors.items():
-                if key.endswith(".trellis") and len(t["shape"]) == 3:
-                    entry.update(quant_format=QUANT_FORMAT_EXL3, bits_per_weight=t["shape"][2] / TILE,
-                                 mul1_multiplier=MUL1_MULTIPLIER)
     storage = dict(_object(q["tensor_storage"], "tensor_storage"))
     require(storage, "invalid tensor_storage")
-    if "format_version" not in q:
-        # Stock 1.7.4 omits these parent-owned tensors from tensor_storage.
-        def is_parent(key, tensor):
-            return (key in shards and key.endswith(("conv.conv.weight", ".expert_bias"))
-                    and tensor["dtype"] in FLOAT_DTYPES and bool(tensor["shape"]))
-
-        for name in storage.keys() & grouped.keys():
-            stored = _object(storage[name], name).get("stored_tensors")
-            if isinstance(stored, dict):
-                require(not any(is_parent(k, grouped[name][k]) for k in grouped[name].keys() - stored.keys()),
-                        f"{name} legacy leaf collision")
-        for name in grouped.keys() - storage.keys():
-            if all(is_parent(k, t) for k, t in grouped[name].items()):
-                storage[name] = {"stored_tensors": grouped[name]}
     return storage
-
-
-def _one_suffix(name, parts, a, b):
-    if (a in parts) == (b in parts):
-        raise ValueError(f"{name} needs exactly one of {a}, {b}")
-    return a if a in parts else b
-
-
-def _trellis(leaf, meta, parts):
-    name = leaf.name
-    rtq1 = leaf.quant_format == QUANT_FORMAT_RTQ1
-    if leaf.quant_format == QUANT_FORMAT_RTQ2:
-        raise ValueError(f"{name} unsupported rtq2")
-    if meta.get("codebook", CODEBOOK) not in ((CODEBOOK, QUANT_FORMAT_RTQ1) if rtq1 else (CODEBOOK,)):
-        raise ValueError(f"{name} codebook")
-    leaf.trellis_suffix = _one_suffix(name, parts, "trellis", "ext.trellis")
-    leaf.su_suffix = _one_suffix(name, parts, "suh", "su")
-    leaf.sv_suffix = _one_suffix(name, parts, "svh", "sv")
-    multiplier = meta.get("mul1_multiplier")
-    if not (leaf.has_mul1 and type(multiplier) is int and multiplier == MUL1_MULTIPLIER):
-        raise ValueError(f"{name}.mul1")
-    logical = meta.get("logical_shape")
-    (leaf.in_pad, leaf.out_pad), words = validate_trellis_layout(leaf, parts, logical)
-    if logical is not None:
-        leaf.logical_shape = tuple(logical)
-    k = leaf.bits_per_weight
-    if not (type(k) in (int, float) and 1 <= k <= 8):
-        raise ValueError(f"{name} bits_per_weight")
-    width = meta.get("tile_words", words)
-    if not (type(width) is int and width == words == TILE * k):
-        raise ValueError(f"{name} trellis tile_words")
-    leaf.needs_ext_trellis_deferred = True
 
 
 def _utq1(leaf, meta, parts):
@@ -583,26 +496,9 @@ def _utq1(leaf, meta, parts):
     return plan.required_tokens
 
 
-def _finish_trellis(leaf, meta, mixed):
-    k = leaf.bits_per_weight
-    mask = meta.get("period16_mask")
-    if "period16_mask" not in meta:
-        if k - int(k) not in (0, 0.5):
-            raise ValueError(f"{leaf.name} requires period16_mask")
-        mask = 0 if k == int(k) else HALF_MASK
-    leaf.plan = validate_trellis_ext_leaf(
-        leaf.name, k, meta.get("ka", int(k)), mask, leaf.rotation, leaf.trellis_suffix, int(k * TILE),
-        quant_format=leaf.quant_format, in_mixed_k_cohort=mixed,
-        available_backends=RESERVED_MUST_UNDERSTAND_TOKENS)
-    if not (leaf.quant_format == QUANT_FORMAT_RTQ1 or not leaf.plan.required_tokens):
-        raise ValueError(f"{leaf.name} requires rtq1 for {leaf.plan.required_tokens}")
-    leaf.needs_ext_trellis_deferred = False
-    return leaf.plan.required_tokens
-
-
 def _ring_metadata(meta, name, kind, k):
     require(meta.get("ring_kind", kind) == kind, f"{name} ring_kind does not match storage")
-    require(meta.get("codebook", CODEBOOK) == CODEBOOK, f"{name} ring codebook")
+    require(meta.get("codebook", RING_CODEBOOK) == RING_CODEBOOK, f"{name} ring codebook")
     bits = meta.get("bits_per_weight", k)
     require(type(bits) is int and bits == k, f"{name} ring bits_per_weight")
 
@@ -637,7 +533,7 @@ def _plain(leaf, parts, meta):
 def _leaf_defaults(q):
     """Return the trellis rotation, native rotation and compute_hint that every leaf starts from."""
     groups = q.get("rotation_defaults", {})
-    return (DEFAULT_TRELLIS_ROTATION | groups.get("trellis", groups.get("exl3", {})),
+    return (DEFAULT_TRELLIS_ROTATION | groups.get("trellis", {}),
             DEFAULT_NATIVE_ROTATION | groups.get("native", {}), q.get("compute_hint", {}))
 
 
@@ -646,7 +542,6 @@ def _leaf(name, meta, q, tensors, sidecars, required, auxiliary, *, defaults=Non
     _leaf_defaults(q), computed once for all leaves."""
     _object(meta, name)
     if "stored_tensors" not in meta:
-        require(q.get("compat_profile") == COMPAT_PQX, f"{name} missing stored_tensors")
         stored = tensors
     else:
         stored = _object(meta["stored_tensors"], f"{name} stored_tensors")
@@ -673,16 +568,13 @@ def _leaf(name, meta, q, tensors, sidecars, required, auxiliary, *, defaults=Non
     fmt = meta.get("quant_format")
     if not (fmt is None or isinstance(fmt, str)):
         raise ValueError(f"{name} quant_format")
-    trellis = fmt in LEAF_TRELLIS_FORMATS
-    if not trellis and "period16_mask" in meta:
-        raise ValueError(f"{name} period16_mask requires trellis")
-    trellis_rot, native_rot, hint = defaults or _leaf_defaults(q)
-    rot = {} if fmt == QUANT_FORMAT_UTQ1 else trellis_rot if trellis else native_rot
+    _, native_rot, hint = defaults or _leaf_defaults(q)
+    rot = {} if fmt == QUANT_FORMAT_UTQ1 else native_rot
     rot = rot | _object(meta["rotation"], f"{name} rotation") if "rotation" in meta else rot.copy()
     hints = (hint | _object(meta["compute_hint"], f"{name} compute_hint") if "compute_hint" in meta
              else hint.copy())
     leaf = LeafSpec(name, fmt, meta.get("bits_per_weight"), raw_name=name, rotation=rot, compute_hint=hints,
-                    has_bias="bias" in parts, stored_tensors=stored, has_mul1="mul1" in parts)
+                    has_bias="bias" in parts, stored_tensors=stored)
     table = sidecars and next((sidecars[key] for key in tensors if key in sidecars), None)
     if auxiliary is not None:
         if table:
@@ -702,8 +594,6 @@ def _leaf(name, meta, q, tensors, sidecars, required, auxiliary, *, defaults=Non
         required.update(plan.required_tokens)
     elif fmt == QUANT_FORMAT_UTQ1:
         required.update(_utq1(leaf, meta, parts))
-    elif trellis:
-        _trellis(leaf, meta, parts)
     else:
         _plain(leaf, parts, meta)
     if "activation_bits" in meta or "activation_format" in meta:
@@ -729,7 +619,7 @@ def _leaf(name, meta, q, tensors, sidecars, required, auxiliary, *, defaults=Non
 
 
 def _cohorts(leaves, required):
-    rates, pairs, cohorts, utq_groups = {}, {}, {}, set()
+    rates, pairs, cohorts = {}, {}, {}
     roles = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2", "w1": "w1", "w2": "w2", "w3": "w3"}
     for name, leaf in leaves.items():
         if "experts." not in name:
@@ -741,20 +631,15 @@ def _cohorts(leaves, required):
         require(proj in roles, f"{name} unknown expert projection")
         proj = roles[proj]
         if leaf.quant_format == QUANT_FORMAT_UTQ1:
-            utq_groups.add(group)
-        if leaf.quant_format in LEAF_TRELLIS_FORMATS:
             cohorts[name] = (group, proj)
             rates.setdefault((group, proj), set()).add(leaf.bits_per_weight)
             if proj in ("w1", "w3"):
                 pairs.setdefault((group, int(number)), set()).add(leaf.bits_per_weight)
-    for (group, _), values in pairs.items():
+    for values in pairs.values():
         if len(values) > 1:
-            require(group in utq_groups, f"{group} unsupported split_gate_up_k without utq1")
             required.add("split_gate_up_k")
-    mixed = {name for name, cohort in cohorts.items() if len(rates[cohort]) > 1}
-    if mixed:
+    if any(len(rates[cohort]) > 1 for cohort in cohorts.values()):
         required.add("per_expert_mixed_k")
-    return mixed
 
 
 def _tied(cfg, hf_config, leaves):
@@ -779,8 +664,7 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
     root = Path(model_dir)
     cfg = read_metadata(root / "config.json")
     q, sidecar_sha256 = _config(root, cfg, supported_tokens)
-    current = "format_version" in q
-    shards, tables, pads, locations = _physical(root, q)
+    shards, tables, pads, _ = _physical(root, q)
     excluded = tuple(q.get("excluded_components", ()))
     covered = sorted(p for p in tables for c in excluded if in_component(p, c))
     require(not covered, f"excluded_components cover sidecars {covered}")
@@ -792,7 +676,7 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
         require(suffix != UTQ1_WEIGHT, f"{key} reserved internal tensor suffix")
         grouped.setdefault(name, {})[key] = tensor
     require(grouped, "no non-pad physical leaves")
-    storage = _storage(q, grouped, shards)
+    storage = _storage(q, grouped)
     if storage.keys() != grouped.keys():
         raise ValueError(f"tensor_storage mismatch {storage.keys() ^ grouped.keys()}")
     required = {"pad_tensors"} if pads else set()
@@ -803,28 +687,15 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
     defaults = _leaf_defaults(q)
     leaves = {n: _leaf(n, t, q, grouped[n], sidecars, required, auxiliary.get(n), defaults=defaults)
               for n, t in storage.items()}
-    formats = {leaf.quant_format for leaf in leaves.values()} & LEAF_TRELLIS_FORMATS
-    summary_book = q.get("codebook", CODEBOOK)
-    if QUANT_FORMAT_UTQ1 in formats or summary_book == UTQ1_CODEBOOK:
-        expected = UTQ1_CODEBOOK if formats == {QUANT_FORMAT_UTQ1} else CODEBOOK
-        require(summary_book == expected, f"utq1 checkpoint requires summary codebook {expected}")
-    profile = q.get("compat_profile", COMPAT_STRICT)
-    mixed = _cohorts(leaves, required)
-    tokens = q.get("must_understand", [])
-    validate_extended_tokens(tokens, required, supported_tokens, profile)
-    for name, leaf in leaves.items():
-        if leaf.needs_ext_trellis_deferred:
-            required.update(_finish_trellis(leaf, storage[name], name in mixed))
-    tokens = validate_extended_tokens(tokens, required, supported_tokens, profile)
-    if profile == COMPAT_STRICT:
-        formats = (None, QUANT_FORMAT_EXL3) if q["quant_method"] == COMPAT_QUANT_METHOD else (
-            None, QUANT_FORMAT_EXL3, QUANT_FORMAT_MUL1)
-        require(all(t["dtype"] in STRICT_DTYPES for t in physical.values()), "strict dtype")
-        require(all(s.quant_format in formats for s in leaves.values()), "strict quant_format")
-        require(not any(key.startswith(s.raw_name + ".ext.")
-                        for s in leaves.values() for key in s.stored_tensors), "strict forbids .ext.*")
+    has_utq1 = any(leaf.quant_format == QUANT_FORMAT_UTQ1 for leaf in leaves.values())
+    summary_book = q.get("codebook", NONE_CODEBOOK)
+    expected = UTQ1_CODEBOOK if has_utq1 else NONE_CODEBOOK
+    require(summary_book == expected, f"checkpoint requires summary codebook {expected}")
+    profile = q["compat_profile"]
+    _cohorts(leaves, required)
+    tokens = validate_extended_tokens(q.get("must_understand", []), required, supported_tokens, profile)
     tied = _tied(cfg, hf_config, leaves)
-    return CheckpointSpec(profile, q.get("format_version"), current, tokens, q.get("bits"), leaves,
+    return CheckpointSpec(profile, q["format_version"], True, tokens, q.get("bits"), leaves,
                           pads, frozenset(physical), bool(tables), q, tied,
                           sidecar_specs=tuple(table for _, table, _ in tables.values()),
                           sidecar_files={prefix: rel for prefix, (rel, _, _) in tables.items()},

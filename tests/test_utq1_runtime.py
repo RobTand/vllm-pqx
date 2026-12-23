@@ -7,7 +7,7 @@ import torch
 from torch.nn import functional as F
 
 from _utq1 import checkpoint, decode, descriptor, payload, tensors, weight
-from _checkpoint import configured, dense
+from _checkpoint import configured
 from test_linear_and_ops import vllm_ops
 from vllm_pqx import _runtime, ops
 from vllm_pqx.runtime_contract import (
@@ -15,7 +15,6 @@ from vllm_pqx.runtime_contract import (
     utq1_leaf_bytes,
     utq1_moe_slab_bytes,
     utq1_moe_table_bytes,
-    legacy_stack_rescale_buffer_bytes,
     stacked_codec_set_admitted,
     stacked_launch_structure,
 )
@@ -181,19 +180,10 @@ def test_qkv_groups_keep_per_leaf_scales_and_kv_replication(runtime, utq_native,
     layer = runtime.linear.QKVParallelLinear()
     if mixed:
         k = n = 128
-        data = payload("q_proj", k, n, rate=3)
-        data |= dense("k_proj", k=4, ext=True)
+        data = payload("q_proj", k, n, rate=3) | payload("k_proj", k, n, rate=4, scale="bf16", seed=19)
         bf16 = torch.tensor(1 / 128, dtype=torch.bfloat16).expand(n, k).contiguous()
         data["v_proj.weight"] = ("BF16", [n, k], bf16.view(torch.int16).numpy().tobytes())
-        leaves = {"q_proj": descriptor(3), "k_proj": dict(quant_format="rtq1", bits_per_weight=4,
-                                                         mul1_multiplier=2212286765),
-                  "v_proj": dict(quant_format="bf16")}
-
-        def legacy_gemm(x, b, out, u, work, v, *args):
-            out.fill_(4)
-
-        utq_native.exl3_gemm = legacy_gemm
-        kwargs = dict(legacy=True, tokens=["rtq1"])
+        leaves = {"q_proj": descriptor(3), "k_proj": descriptor(4, "bf16"), "v_proj": dict(quant_format="bf16")}
         local = [n] * 3
     else:
         k, n = 32, 32
@@ -203,8 +193,7 @@ def test_qkv_groups_keep_per_leaf_scales_and_kv_replication(runtime, utq_native,
                 | payload("v_proj", k, n // 2, 8, seed=17))
         leaves = {name: descriptor(rate, dtype) for name, rate, dtype
                   in zip(names, (2, 6.5, 8), ("fp16", "bf16", "fp16"))}
-        kwargs = {}
-    checkpoint(tmp_path, data, leaves, defaults=descriptor(3), **kwargs)
+    checkpoint(tmp_path, data, leaves, defaults=descriptor(3))
     method = load_linear(runtime, tmp_path, layer, "qkv_proj", data, k=k, widths=local,
                          ids=dict(zip(names, ("q", "k", "v"))),
                          dtype=torch.bfloat16 if mixed else torch.float16)
@@ -219,14 +208,14 @@ def test_qkv_groups_keep_per_leaf_scales_and_kv_replication(runtime, utq_native,
     assert handle.plan.calls == [("full", 1)]
     raw = tensors(data)
     outputs = []
-    for name in names[:1 if mixed else 3]:
+    for name in names[:2 if mixed else 3]:
         p = leaves[name]
         w = weight(raw[name + ".ext.trellis"], raw[name + ".su"], raw[name + ".sv"], int(2 * p["bits_per_weight"]))
         if not mixed and name == "q_proj":
             w = w[:, 16:]
         outputs.append((x.float() @ w).to(x.dtype))
     if mixed:
-        outputs.extend((x.new_full((1, n), 4), x.new_ones((1, n))))
+        outputs.append(x.new_ones((1, n)))
     for index, (actual, expected) in enumerate(zip(result.split(local, dim=-1), outputs)):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0,
                                    msg=lambda detail: f"slot {index}: {detail}; first={actual[0, 0]}, expected={expected[0, 0]}")
@@ -334,11 +323,10 @@ def test_stale_handle_and_fake_meta(runtime, utq_native, tmp_path):
         ops.pqx_utq1_linear_fwd(torch.ones(1, 16).half(), handle, 32, False, None)
 
 
-@pytest.mark.parametrize("case", ["uniform", "split_ep", "hybrid", "tp1", "tp2", "empty"])
+@pytest.mark.parametrize("case", ["uniform", "split_ep", "tp1", "tp2", "empty"])
 def test_moe_native_binding_routes_and_resident_inventory(runtime, utq_native, tmp_path, case):
     prefix = "model.layers.0.mlp.experts"
-    h = 128 if case == "hybrid" else 16
-    i = 128 if case == "hybrid" else 32
+    h, i = 16, 32
     tp = 2 if case == "tp2" else 1
     rank = tp - 1
     local_map = {"split_ep": [-1, 0], "empty": [-1, -1]}.get(case, [0, 1])
@@ -348,22 +336,16 @@ def test_moe_native_binding_routes_and_resident_inventory(runtime, utq_native, t
         for r, part in enumerate(roles):
             name = f"{prefix}.{e}.{part if e == 0 else ('w1', 'w3', 'w2')[r]}"
             dims = (h, i) if r != 2 else (i, h)
-            rtq1 = case == "hybrid" and e == 1 and r == 1
             rate = (3, 3, 6.5)[r]
             if case == "split_ep" and e == 1 and r == 1:
                 rate = 4
-            if rtq1:
-                data.update(dense(name, k=3, ext=True))
-                leaves[name] = dict(quant_format="rtq1", bits_per_weight=3, mul1_multiplier=2212286765)
-                full[e, r] = torch.eye(*dims)
-            else:
-                d = payload(name, *dims, rate, seed=2 + 3 * e + r)
-                planes = tensors(d)
-                full[e, r] = weight(planes[name + ".ext.trellis"], planes[name + ".su"], planes[name + ".sv"], int(2 * rate))
-                data.update(d)
-                leaves[name] = descriptor(rate)
-    tokens = {"split_ep": ("split_gate_up_k", "per_expert_mixed_k"), "hybrid": ("rtq1",)}.get(case, ())
-    checkpoint(tmp_path, data, leaves, legacy=case == "hybrid", tokens=tokens)
+            d = payload(name, *dims, rate, seed=2 + 3 * e + r)
+            planes = tensors(d)
+            full[e, r] = weight(planes[name + ".ext.trellis"], planes[name + ".su"], planes[name + ".sv"], int(2 * rate))
+            data.update(d)
+            leaves[name] = descriptor(rate)
+    tokens = ("split_gate_up_k", "per_expert_mixed_k") if case == "split_ep" else ()
+    checkpoint(tmp_path, data, leaves, tokens=tokens)
     layer = runtime.experts(expert_map=local_map)
     layer.moe_config.hidden_dim = h
     layer.moe_config.intermediate_size_per_partition = i // tp
@@ -400,8 +382,6 @@ def test_moe_native_binding_routes_and_resident_inventory(runtime, utq_native, t
     if e_local:
         assert not torch.equal(got, torch.zeros_like(got))
         plan = method._utq_handle.plan
-        if case == "hybrid":
-            assert plan.codec == [1, 1, 1, 1, 0, 1] and plan.rotation == [0, 0, 0, 0, 3, 0]
         if case == "split_ep":
             assert plan.k2 == [6, 8, 13] and plan.g2l.tolist() == [-1, 0]
         plane_sizes = []
@@ -424,17 +404,16 @@ def test_moe_native_binding_routes_and_resident_inventory(runtime, utq_native, t
     census = ops.utq1_route_census(layer)
     if not e_local:
         assert census == {}
-    elif case == "hybrid":
-        assert census == {"utq1": {"native": 5, "fallback": 0, "plain": 0},
-                          "rtq1": {"native": 1, "fallback": 0, "plain": 0}}
     else:
         assert census == {"utq1": {"native": e_local * 3, "fallback": 0, "plain": 0}}
 
 
 def test_utq_import_sentinel(runtime, utq_native, tmp_path, monkeypatch):
+    blocked = ("exllama" + "v3", "exllama" + "v3_ext", "pqx_moe_ext", "option" + "b_moe_ext")
+
     class BlockLegacy:
         def find_spec(self, name, *args):
-            assert name.split(".")[0] not in ("exllamav3", "exllamav3_ext", "pqx_moe_ext", "optionb_moe_ext")
+            assert name.split(".")[0] not in blocked
             assert name != "pqx_ext._utq_encode"
 
     monkeypatch.setattr(sys, "meta_path", [BlockLegacy(), *sys.meta_path])
@@ -443,41 +422,21 @@ def test_utq_import_sentinel(runtime, utq_native, tmp_path, monkeypatch):
     layer = runtime.linear.ReplicatedLinear()
     method = load_linear(runtime, tmp_path, layer, "proj", data, k=16, widths=[32], ids={"proj": None})
     assert method.apply(layer, torch.ones((1, 16), dtype=torch.half)).isfinite().all()
-    for package in ("exllamav3", "exllamav3_ext", "pqx_ext._utq_encode"):
+    for package in ("exllama" + "v3", "exllama" + "v3_ext", "pqx_ext._utq_encode"):
         assert package not in sys.modules
 
 
-@pytest.mark.parametrize("sibling", ["bf16", "rtq1"])
-def test_gate_up_stacks_compile_with_one_utq_node(runtime, utq_native, vllm_ops, tmp_path, sibling):
+def test_gate_up_stacks_compile_with_one_utq_node(runtime, utq_native, vllm_ops, tmp_path):
     gate, up = "gate_proj", "up_proj"
-    k = n = 128 if sibling == "rtq1" else 16
+    k = n = 16
     data = payload(gate, k, n, 6.5)
-    leaves = {gate: descriptor(6.5)}
-    if sibling == "bf16":
-        value = torch.eye(n, dtype=torch.bfloat16)
-        data[up + ".weight"] = ("BF16", [n, k], value.view(torch.int16).numpy().tobytes())
-        leaves[up] = {"quant_format": "bf16"}
-    else:
-        data.update(dense(up, k=3, ext=True))
-
-        def reconstruct(out, b, su, sv, rate, *args):
-            out.fill_(rate)
-
-        def matmul(x, w, out):
-            out.fill_(w[0, 0])
-
-        def gemm(x, b, out, *args):
-            out.fill_(b.shape[-1] / 16)
-
-        utq_native.reconstruct_had_slice = reconstruct
-        utq_native.hgemm_recon = matmul
-        utq_native.exl3_gemm = gemm
-        leaves[up] = dict(quant_format="rtq1", bits_per_weight=3, mul1_multiplier=2212286765)
-    legacy = sibling == "rtq1"
-    checkpoint(tmp_path, data, leaves, legacy=legacy, tokens=("rtq1",) if legacy else ())
+    value = torch.eye(n, dtype=torch.bfloat16)
+    data[up + ".weight"] = ("BF16", [n, k], value.view(torch.int16).numpy().tobytes())
+    leaves = {gate: descriptor(6.5), up: {"quant_format": "bf16"}}
+    checkpoint(tmp_path, data, leaves)
     layer = runtime.linear.MergedColumnParallelLinear()
     method = load_linear(runtime, tmp_path, layer, "gate_up_proj", data, k=k, widths=[n, n], ids={gate: 0, up: 1},
-                         dtype=torch.half if legacy else torch.bfloat16)
+                         dtype=torch.bfloat16)
     method._is_cuda = True  # The CPU custom-op doubles exercise the production dispatch path.
     graphs = []
 
@@ -491,10 +450,9 @@ def test_gate_up_stacks_compile_with_one_utq_node(runtime, utq_native, vllm_ops,
     w = tensors(data)
     cg = weight(w[gate + ".ext.trellis"], w[gate + ".su"], w[gate + ".sv"], 13)
     expected = (x.float() @ cg).to(x.dtype)
-    tail = x.new_full((2, n), 3) if legacy else x
     out = fn(x, bias)
     assert out.dtype == x.dtype
-    torch.testing.assert_close(out, torch.cat((expected, tail), dim=-1) + bias, rtol=0, atol=0)
+    torch.testing.assert_close(out, torch.cat((expected, x), dim=-1) + bias, rtol=0, atol=0)
     calls = [str(node.target) for graph in graphs for node in graph.nodes if node.op == "call_function"]
     assert sum("pqx_utq1_linear_fwd" in call for call in calls) == 1
 
@@ -564,37 +522,24 @@ def test_utq_warmup_excluded_from_dispatch_counts(runtime, utq_native, tmp_path)
     assert ops.utq1_dispatch_counts(layer) == {"utq1": {"native": 1, "fallback": 0, "plain": 0}}
 
 
-def test_route_census_reports_compiled_fallback_and_pure_legacy(runtime, utq_native, tmp_path, monkeypatch):
-    def bf16_fallback_leaf(prefix, k=128):
-        leaf_data = dense(prefix, k=3, ext=True)
-        # Wide dynamic range forces factor_bf16_scales into fp32_fallback.
-        wide = torch.ones((k,), dtype=torch.bfloat16)
-        wide[0] = torch.tensor(1e-20, dtype=torch.bfloat16)
-        wide[1] = torch.tensor(1e20, dtype=torch.bfloat16)
-        raw = wide.view(torch.int16).numpy().tobytes()
-        leaf_data[f"{prefix}.suh"] = ("BF16", [k], raw)
-        leaf_data[f"{prefix}.svh"] = ("BF16", [k], raw)
-        desc = dict(quant_format="rtq1", bits_per_weight=3, mul1_multiplier=2212286765,
-                    rotation=dict(kind="hadamard", block_size=128, sides="in_out", scale_dtype="bf16"))
-        return leaf_data, desc
-
+def test_route_census_reports_mixed_utq1_and_bf16(runtime, utq_native, tmp_path, monkeypatch):
     gate, up, pure = "model.layers.0.mlp.gate_proj", "model.layers.0.mlp.up_proj", "model.layers.0.self_attn.o_proj"
-    k = n = 128
-    up_data, up_desc = bf16_fallback_leaf(up, k)
-    pure_data, pure_desc = bf16_fallback_leaf(pure, k)
-    data = payload(gate, k, n, 6.5, "bf16") | up_data | pure_data
-    leaves = {gate: descriptor(6.5, "bf16"), up: up_desc, pure: pure_desc}
-    checkpoint(tmp_path, data, leaves, legacy=True, tokens=("rtq1", "bf16_scales"))
+    k = n = 32
+    bf16_w = torch.eye(n, k, dtype=torch.bfloat16).contiguous()
+    up_data = {f"{up}.weight": ("BF16", [n, k], bf16_w.view(torch.int16).numpy().tobytes())}
+    data = payload(gate, k, n, 6.5, "bf16") | up_data | payload(pure, k, n, 4.0, "bf16", seed=9)
+    leaves = {gate: descriptor(6.5, "bf16"), up: dict(quant_format="bf16"), pure: descriptor(4.0, "bf16")}
+    checkpoint(tmp_path, data, leaves)
 
     cfg = configured(runtime, tmp_path)
     mixed = runtime.linear.MergedColumnParallelLinear()
     mixed_method = mixed.quant_method = cfg.get_quant_method(mixed, "model.layers.0.mlp.gate_up_proj")
     mixed_method.create_weights(mixed, k, [n, n], k, 2 * n, torch.bfloat16)
-    legacy = runtime.linear.ReplicatedLinear()
-    legacy_method = legacy.quant_method = cfg.get_quant_method(legacy, pure)
-    legacy_method.create_weights(legacy, k, [n], k, n, torch.bfloat16)
+    pure_layer = runtime.linear.ReplicatedLinear()
+    pure_method = pure_layer.quant_method = cfg.get_quant_method(pure_layer, pure)
+    pure_method.create_weights(pure_layer, k, [n], k, n, torch.bfloat16)
     mapper = cfg.get_checkpoint_weight_mapper()
-    targets = {gate: (mixed, 0), up: (mixed, 1), pure: (legacy, None)}
+    targets = {gate: (mixed, 0), up: (mixed, 1), pure: (pure_layer, None)}
     for name, val in mapper.apply(tensors(data).items()):
         prefix, _, kind = name.rpartition(".")
         if kind == "bias":
@@ -603,26 +548,24 @@ def test_route_census_reports_compiled_fallback_and_pure_legacy(runtime, utq_nat
         p = getattr(target_layer, kind)
         p.weight_loader(p, val, shard_id)
     mixed_method.process_weights_after_loading(mixed)
-    legacy_method.process_weights_after_loading(legacy)
+    pure_method.process_weights_after_loading(pure_layer)
 
     model = torch.nn.Module()
     model.mixed = mixed
-    model.legacy = legacy
+    model.pure = pure_layer
 
     assert ops.utq1_dispatch_counts(mixed) == {}
     assert UTQ1_RUNTIME_CONTRACT["dispatch"]["route_census_api"] == "vllm_pqx.ops.utq1_route_census"
-    assert mixed_method.plan[0].path == "fp32_fallback"
 
-    # Under torch.compile / graph replay, static route census still catches fallback routes
-    # across both mixed stacks and pure-legacy layers.
+    # Under torch.compile / graph replay, static route census reports every UTQ1 and BF16 leaf accurately.
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    mixed_census = ops.utq1_route_census(mixed)
-    assert mixed_census["utq1"]["native"] == 1
-    assert mixed_census["rtq1"]["fallback"] == 1
-    model_census = ops.utq1_route_census(model)
-    assert model_census == {
+    assert ops.utq1_route_census(mixed) == {
         "utq1": {"native": 1, "fallback": 0, "plain": 0},
-        "rtq1": {"native": 0, "fallback": 2, "plain": 0},
+        "bf16": {"native": 0, "fallback": 0, "plain": 1},
+    }
+    assert ops.utq1_route_census(model) == {
+        "utq1": {"native": 2, "fallback": 0, "plain": 0},
+        "bf16": {"native": 0, "fallback": 0, "plain": 1},
     }
 
 
@@ -648,13 +591,11 @@ def test_utq_stack_accepts_torch_bfloat16_plain_slot():
 
 def test_resident_tensors_recurses_and_deduplicates_shared_storage(runtime, utq_native, tmp_path):
     gate, up = "model.layers.0.mlp.gate_proj", "model.layers.0.mlp.up_proj"
-    k = n = 128
-    up_data = dense(up, k=3, ext=True)
-    up_desc = dict(quant_format="rtq1", bits_per_weight=3, mul1_multiplier=2212286765,
-                   rotation=dict(kind="hadamard", block_size=128, sides="in_out", scale_dtype="fp16"))
+    k = n = 64
+    bf16_w = torch.eye(n, k, dtype=torch.bfloat16).contiguous()
+    up_data = {f"{up}.weight": ("BF16", [n, k], bf16_w.view(torch.int16).numpy().tobytes())}
     data = payload(gate, k, n, 4.0) | up_data
-    utq_native.exl3_gemm = lambda *args, **kwargs: None
-    checkpoint(tmp_path, data, {gate: descriptor(4.0), up: up_desc}, legacy=True, tokens=("rtq1",))
+    checkpoint(tmp_path, data, {gate: descriptor(4.0), up: dict(quant_format="bf16")})
 
     mixed = runtime.linear.MergedColumnParallelLinear()
     load_linear(runtime, tmp_path, mixed, "model.layers.0.mlp.gate_up_proj", data, k=k, widths=[n, n],
@@ -674,12 +615,8 @@ def test_resident_tensors_recurses_and_deduplicates_shared_storage(runtime, utq_
     assert ops.resident_tensors(root, recurse=False) == ()
     mixed_bytes = sum(t.untyped_storage().nbytes() for t in ops.resident_tensors(mixed))
     expected_utq = utq1_leaf_bytes(k, n, 8, wire=False)
-    legacy_marker = UTQ1_RUNTIME_CONTRACT["stacked_linear"]["legacy_leaf_resident_marker_bytes"]
-    expected_legacy = (k * n * 3) // 8 + 2 * (k + n) + legacy_marker
-    expected_rescale = legacy_stack_rescale_buffer_bytes(k, has_legacy_peak=True)
-    assert legacy_marker == 4
-    assert expected_rescale == 8 * k + 4
-    assert mixed_bytes == expected_utq + expected_legacy + expected_rescale
+    expected_bf16 = k * n * 2
+    assert mixed_bytes == expected_utq + expected_bf16
 
     root_bytes = sum(t.untyped_storage().nbytes() for t in ops.resident_tensors(root))
     assert root_bytes == mixed_bytes + extra.norm_w.untyped_storage().nbytes()
@@ -695,37 +632,35 @@ def test_runtime_contract_numeric_tables_and_stack_eligibility():
         "bytes_per_local_expert": 4,
         "bytes_per_global_expert": 8,
     }
-    assert c["stacked_linear"]["legacy_sibling_buffers"]["bytes_per_k_pad"] == 8
-    assert c["stacked_linear"]["legacy_sibling_buffers"]["fixed_scalar_bytes"] == 4
     assert c["resident_census"] == {
         "api": "vllm_pqx.ops.resident_tensors",
         "default_recurse": True,
         "deduplicates_storage": True,
     }
-    assert "reconstruct" in c["dispatch"]["route_taxonomy"]["fallback"]
-    assert "fp32_fallback" in c["dispatch"]["route_taxonomy"]["fallback"]
+    assert c["dispatch"]["route_taxonomy"] == {
+        "native": ("utq1", "fp8_e4m3", "moe_native"),
+        "fallback": (),
+        "plain": ("bf16",),
+    }
     assert c["dispatch"]["ring_embedding_scope"] == "excluded_from_route_census"
 
     assert stacked_launch_structure(("utq1", "utq1", "bf16")) == {
-        "admitted": True, "reason": None, "utq_plans": 1, "legacy_leaves": 0, "plain_slots": 1, "native_leaves": 0,
+        "admitted": True, "reason": None, "utq_plans": 1, "plain_slots": 1, "native_leaves": 0,
     }
-    assert stacked_launch_structure(("utq1", "rtq1", "bf16")) == {
-        "admitted": True, "reason": None, "utq_plans": 1, "legacy_leaves": 1, "plain_slots": 1, "native_leaves": 0,
-    }
-    assert stacked_codec_set_admitted(("rtq1", "rtq1")) is True
     assert stacked_codec_set_admitted(("fp8_e4m3",)) is True
     assert not any(stacked_codec_set_admitted(("utq1", c)) for c in ("nvfp4", "mxfp4", "mxfp8_e4m3", "mxfp8_e5m2"))
-    # WS-17: stacked & mixed native projections are admitted alongside UTQ1 and BF16.
+    # Stacked & mixed native projections are admitted alongside UTQ1 and BF16.
     assert stacked_codec_set_admitted(("fp8_e4m3", "fp8_e4m3")) is True
     assert stacked_codec_set_admitted(("utq1", "fp8_e4m3")) is True
     assert stacked_codec_set_admitted(("utq1", "fp8_e4m3", "bf16")) is True
     assert stacked_codec_set_admitted(("fp8_e4m3", "fp8_e4m3_block", "bf16")) is True
     assert stacked_launch_structure(("utq1", "fp8_e4m3", "bf16")) == {
-        "admitted": True, "reason": None, "utq_plans": 1, "legacy_leaves": 0, "plain_slots": 1, "native_leaves": 1,
+        "admitted": True, "reason": None, "utq_plans": 1, "plain_slots": 1, "native_leaves": 1,
     }
-    # Still refused: legacy+plain without UTQ1/native, and >4 UTQ1 leaves.
-    assert stacked_codec_set_admitted(("rtq1", "bf16")) is False
-    assert stacked_codec_set_admitted(("mul1", "bf16")) is False
+    # Legacy codecs and >4 UTQ1 leaves are refused.
+    for legacy_codec in ("rtq1", "mul1", "exl3"):
+        assert stacked_codec_set_admitted((legacy_codec,)) is False
+        assert stacked_codec_set_admitted(("utq1", legacy_codec)) is False
     assert stacked_codec_set_admitted(("utq1",) * 5) is False
     assert c["stacked_linear"]["packed_native_admitted"] is True
     assert c["moe"]["native_experts_admitted"] is True
@@ -733,8 +668,6 @@ def test_runtime_contract_numeric_tables_and_stack_eligibility():
     assert set(c["silicon_profiles"]) >= {
         "sm_121a", "sm_120", "sm_89", "sm_86", "sm_80", "gfx1201", "gfx1151", "apple_metal",
     }
-    assert legacy_stack_rescale_buffer_bytes(128, has_legacy_peak=False) == 0
-    assert legacy_stack_rescale_buffer_bytes(128, has_legacy_peak=True) == 1028
 
 
 @pytest.mark.parametrize("rate", [1, 1.5])

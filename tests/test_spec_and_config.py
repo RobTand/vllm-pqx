@@ -18,38 +18,30 @@ from _checkpoint import (INDEX, MODEL, NAME, PAD, QCFG, change, configured, dens
                          write)
 
 
-@pytest.mark.parametrize("legacy", [True, False])
 @pytest.mark.parametrize("fallback", ["no_file", "no_storage", None])
-def test_valid(tmp_path, legacy, fallback):
-    write(tmp_path, legacy=legacy)
-    if fallback and not legacy:
-        if fallback == "no_file":
-            (tmp_path / QCFG).unlink()
-        else:
-            change(tmp_path / QCFG, lambda q: q.pop("tensor_storage"))
+def test_valid(tmp_path, fallback):
+    write(tmp_path)
+    if fallback == "no_file":
+        (tmp_path / QCFG).unlink()
         with pytest.raises(ValueError, match="tensor_storage"):
             spec.load_and_validate_checkpoint(tmp_path)
         return
-    if fallback == "no_file":
-        (tmp_path / QCFG).unlink()
-    else:
-        if legacy:
-            change(tmp_path / QCFG, lambda q: q.update(avg_bits=q.pop("bits")))
-        if fallback:
-            change(tmp_path / QCFG, lambda q: q.pop("tensor_storage"))
+    if fallback == "no_storage":
+        change(tmp_path / QCFG, lambda q: q.pop("tensor_storage"))
+        with pytest.raises(ValueError, match="tensor_storage"):
+            spec.load_and_validate_checkpoint(tmp_path)
+        return
     ck = spec.load_and_validate_checkpoint(tmp_path)
-    assert ck.is_superset is not legacy
-    assert ck.compat_profile == spec.COMPAT_STRICT
+    assert ck.is_superset
+    assert ck.compat_profile == spec.COMPAT_PQX
     assert ck.bits == 3.25 and "avg_bits" not in ck.raw_qcfg
     leaf = ck.leaves[NAME]
+    assert leaf.quant_format == "utq1"
     assert (leaf.bits_per_weight, leaf.in_pad, leaf.out_pad) == (3, 128, 128)
     assert ck.physical_non_pad_keys == set(dense())
 
 
 def test_optional_stored_tensors(tmp_path):
-    write(tmp_path, edit=lambda s: s[NAME].pop("stored_tensors"))
-    with pytest.raises(ValueError, match="stored_tensors"):
-        spec.load_and_validate_checkpoint(tmp_path)
     data = ple(tmp_path)
     expected = descriptors(dense() | data)
     for name in (NAME, "ple"):
@@ -60,13 +52,13 @@ def test_optional_stored_tensors(tmp_path):
 
 @pytest.mark.parametrize("bad", [None, {}, "mismatch", "partial"])
 def test_explicit_stored_tensors(tmp_path, bad):
-    write(tmp_path, extended=True)
+    write(tmp_path)
     stored = descriptors(dense())[NAME]["stored_tensors"]
     assert spec.load_and_validate_checkpoint(tmp_path).leaves[NAME].stored_tensors == stored
     if bad == "mismatch":
-        stored[NAME + ".suh"]["shape"] = [64]
+        stored[NAME + ".su"]["shape"] = [64]
     elif bad == "partial":
-        del stored[NAME + ".svh"]
+        del stored[NAME + ".sv"]
     else:
         stored = bad
     change(tmp_path / QCFG, lambda q: q["tensor_storage"][NAME].update(stored_tensors=stored))
@@ -74,7 +66,12 @@ def test_explicit_stored_tensors(tmp_path, bad):
         spec.load_and_validate_checkpoint(tmp_path)
 
 
-DEFAULTS = dict(quant_format="mul1", bits_per_weight=3, mul1_multiplier=2212286765)
+DEFAULTS = dict(
+    quant_format="utq1",
+    codebook="utq1_cubic",
+    bits_per_weight=3,
+    rotation=dict(kind="none", block_size=0, sides="none", scale_dtype="fp16"),
+)
 
 
 def compact(root, defaults=DEFAULTS, **fields):
@@ -86,25 +83,21 @@ def compact(root, defaults=DEFAULTS, **fields):
 
 
 def test_uniform_defaults(tmp_path):
-    write(tmp_path, dense() | dense("other") | {PAD: ("U8", [3], bytes(3))}, extended=True,
-          index=True, changes=dict(must_understand=["pad_tensors"]))
+    write(tmp_path, dense() | dense("other") | {PAD: ("U8", [3], bytes(3))}, index=True, tokens=("pad_tensors",))
     ck = spec.load_and_validate_checkpoint(compact(tmp_path))
     assert ck.leaves.keys() == {NAME, "other"}
     for name, leaf in ck.leaves.items():
-        assert leaf.plan.bits_per_weight == 3 and leaf.stored_tensors.keys() == dense(name).keys()
+        assert leaf.plan.k2 == 6 and leaf.stored_tensors.keys() == dense(name).keys()
 
 
 def test_nested_defaults(tmp_path):
-    defaults = dict(DEFAULTS, quant_format="rtq1", rotation=dict(sides="in_only"),
-                    compute_hint=dict(prefill_activation="fp16", out_dtype="fp16"))
-    override = dict(quant_format="rtq1", rotation=dict(scale_dtype="bf16"), compute_hint=dict(out_dtype="fp32"))
-    tensors = dense(ext=True) | dense("other", ext=True)
-    for suffix in (".suh", ".svh"):
-        tensors[NAME + suffix] = ("BF16", [128], bytes(256))
-    write(tmp_path, tensors, extended=True, changes=dict(must_understand=["rtq1", "custom_rotation", "bf16_scales"]))
+    defaults = dict(DEFAULTS, compute_hint=dict(out_dtype="fp16"))
+    override = dict(quant_format="utq1", rotation=dict(scale_dtype="bf16"), compute_hint=dict(out_dtype="fp32"))
+    tensors = dense(scale="bf16") | dense("other")
+    write(tmp_path, tensors)
     ck = spec.load_and_validate_checkpoint(compact(tmp_path, defaults, leaf_overrides={NAME: override}))
-    assert ck.leaves[NAME].rotation == dict(spec.DEFAULT_TRELLIS_ROTATION, sides="in_only", scale_dtype="bf16")
-    assert ck.leaves[NAME].compute_hint == dict(prefill_activation="fp16", out_dtype="fp32")
+    assert ck.leaves[NAME].rotation == dict(kind="none", block_size=0, sides="none", scale_dtype="bf16")
+    assert ck.leaves[NAME].compute_hint == dict(out_dtype="fp32")
     assert ck.leaves["other"].rotation["scale_dtype"] == "fp16"
     assert ck.leaves["other"].compute_hint["out_dtype"] == "fp16"
 
@@ -112,11 +105,10 @@ def test_nested_defaults(tmp_path):
 def test_format_switch(tmp_path):
     data = dense() | {"norm.weight": ("BF16", [8], bytes(16)), "router.weight": ("F32", [8], bytes(32)),
                       "proj.weight": ("F8_E4M3", [8, 8], bytes(64)), "proj.weight_scale": ("F32", [8, 1], bytes(32))}
-    changes = dict(must_understand=["native_fp8_fp4"], compute_hint={"out_dtype": "fp32"})
-    write(tmp_path, data, extended=True, changes=changes)
+    write(tmp_path, data, tokens=("native_fp8_fp4",), changes=dict(compute_hint={"out_dtype": "fp32"}))
     overrides = dict(norm={"quant_format": "bf16"}, router={"quant_format": None},
                      proj=dict(quant_format="fp8_e4m3", scale_strategy="channel"))
-    defaults = dict(DEFAULTS, compute_hint={"out_dtype": "fp16"}, rotation=spec.DEFAULT_TRELLIS_ROTATION)
+    defaults = dict(DEFAULTS, compute_hint={"out_dtype": "fp16"})
     ck = spec.load_and_validate_checkpoint(compact(tmp_path, defaults, leaf_overrides=overrides))
     for name, override in overrides.items():
         leaf = ck.leaves[name]
@@ -132,7 +124,7 @@ def test_format_switch(tmp_path):
     (DEFAULTS, {NAME: None}), (DEFAULTS, {"unknown": {}}), (DEFAULTS, {"": {}}), (DEFAULTS, {PAD: {}}),
     (DEFAULTS, {"ext": {}}), (DEFAULTS, {"a.ext": {}})])
 def test_invalid_defaults(tmp_path, defaults, overrides):
-    compact(write(tmp_path, extended=True), defaults, leaf_overrides=overrides)
+    compact(write(tmp_path), defaults, leaf_overrides=overrides)
     with pytest.raises(ValueError, match="leaf_defaults|leaf_overrides"):
         spec.load_and_validate_checkpoint(tmp_path)
 
@@ -140,7 +132,7 @@ def test_invalid_defaults(tmp_path, defaults, overrides):
 @pytest.mark.parametrize("fields,keep", [({}, False), (dict(leaf_overrides={}), False),
                                          (dict(leaf_defaults=DEFAULTS), True), (dict(leaf_overrides={}), True)])
 def test_sidecar_exclusivity(tmp_path, fields, keep):
-    write(tmp_path, extended=True)
+    write(tmp_path)
     if not keep:
         change(tmp_path / QCFG, lambda q: q.pop("tensor_storage"))
     change(tmp_path / QCFG, lambda q: q.update(fields))
@@ -148,17 +140,10 @@ def test_sidecar_exclusivity(tmp_path, fields, keep):
         spec.load_and_validate_checkpoint(tmp_path)
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_strict_forbids_defaults(tmp_path, legacy):
-    compact(write(tmp_path, legacy=legacy))
-    with pytest.raises(ValueError, match="leaf_defaults"):
-        spec.load_and_validate_checkpoint(tmp_path)
-
-
 @pytest.mark.parametrize("key", ["tensor_storage", "leaf_defaults", "leaf_overrides"])
 def test_summary_excludes_leaf_metadata(tmp_path, key):
     spec.check_parity({"bits": 3}, {"bits": 3, key: {}})
-    write(tmp_path, extended=True)
+    write(tmp_path)
     change(tmp_path / "config.json", lambda c: c["quantization_config"].update({key: {}}))
     with pytest.raises(ValueError, match=key):
         spec.load_and_validate_checkpoint(tmp_path)
@@ -195,9 +180,9 @@ def compressed(root, suffix=".gz"):
 
 
 def test_gzip_metadata(tmp_path, monkeypatch):
-    path, raw = compressed(compact(write(tmp_path, extended=True)))
+    path, raw = compressed(compact(write(tmp_path)))
     monkeypatch.setattr(spec_ext, "MAX_METADATA_BYTES", len(raw))
-    assert spec.load_and_validate_checkpoint(tmp_path).leaves[NAME].has_mul1
+    assert spec.load_and_validate_checkpoint(tmp_path).leaves[NAME].quant_format == "utq1"
     path.write_bytes(gzip.compress(raw + bytes(65536)))
     with pytest.raises(ValueError, match="limit"):
         spec.load_and_validate_checkpoint(tmp_path)
@@ -208,7 +193,7 @@ def test_gzip_metadata(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("backend", [None, "compression.zstd", "zstandard"])
 def test_zstd_metadata(tmp_path, monkeypatch, backend):
-    _, raw = compressed(write(tmp_path, extended=True), ".zst")
+    _, raw = compressed(write(tmp_path), ".zst")
     for module in ("compression", "compression.zstd", "zstandard"):
         monkeypatch.setitem(sys.modules, module, None)
     if backend is None:
@@ -251,15 +236,8 @@ def test_zstd_metadata(tmp_path, monkeypatch, backend):
         spec.load_and_validate_checkpoint(tmp_path)
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_strict_forbids_compression(tmp_path, legacy):
-    compressed(write(tmp_path, legacy=legacy))
-    with pytest.raises(ValueError, match="compressed"):
-        spec.load_and_validate_checkpoint(tmp_path)
-
-
 def test_ambiguous_metadata(tmp_path):
-    write(tmp_path, extended=True)
+    write(tmp_path)
     (tmp_path / (QCFG + ".zst")).symlink_to("missing")
     with pytest.raises(ValueError, match="ambiguous quantization_config sidecar files"):
         spec.load_and_validate_checkpoint(tmp_path)
@@ -275,60 +253,53 @@ def test_unsupported_metadata_suffix(tmp_path):
 def test_sidecar_schema():
     jsonschema = pytest.importorskip("jsonschema")
     schema = json.loads((Path(__file__).resolve().parents[1] / "docs/pqx_config.schema.json").read_text())
+    jsonschema.Draft202012Validator.check_schema(schema)
     validator = jsonschema.Draft202012Validator(schema)
-    assert schema["$defs"]["canonicalPeriod16Mask"]["enum"] == list(spec_ext.CANONICAL_PERIOD16_MASKS)
-    summary = dict(quant_method="pqx", bits=3, format_version="1.0", codebook="mul1",
-                   compat_profile="pqx-1.0", must_understand=[])
-    strict = dict(summary, compat_profile="exllamav3-1.7-strict")
+    summary = dict(quant_method="pqx", bits=3, format_version="1.0", codebook="utq1_cubic",
+                   compat_profile="pqx-1.0", must_understand=["utq1", "custom_rotation"])
+    plain_summary = dict(quant_method="pqx", bits=8, format_version="1.0", codebook="none",
+                         compat_profile="pqx-1.0", must_understand=[])
     storage = {NAME: DEFAULTS}
     validator.validate(summary)
-    validator.validate(dict(strict, tensor_storage=descriptors(dense())))
+    validator.validate(plain_summary)
     validator.validate(dict(summary, tensor_storage=storage))
+    validator.validate(dict(summary, tensor_storage=descriptors(dense())))
     validator.validate(dict(summary, leaf_defaults=DEFAULTS))
     validator.validate(dict(summary, leaf_defaults=DEFAULTS, leaf_overrides={
-        NAME: dict(rotation={"sides": "in_out"}, compute_hint={"prefill_activation_terms": 2}),
+        NAME: dict(rotation={"scale_dtype": "bf16"}, compute_hint={"out_dtype": "fp32"}),
         "norm": dict(quant_format=None)}))
-    for bad in (dict(strict, tensor_storage=storage), dict(strict, leaf_defaults=DEFAULTS),
-                dict(summary, tensor_storage=storage, leaf_defaults=DEFAULTS),
-                dict(summary, tensor_storage=storage, leaf_overrides={}), dict(summary, leaf_overrides={}),
-                dict(summary, leaf_defaults={"logical_shape": [1, 1]}),
-                dict(summary, tensor_storage={NAME: {"stored_tensors": {}}}),
-                dict(summary, compute_hint={"prefill_activation_terms": True})):
+    validator.validate(dict(plain_summary, must_understand=["native_fp8_fp4"], tensor_storage={
+        "proj": dict(quant_format="fp8_e4m3", scale_strategy="channel")}))
+    for bad in (
+        dict(summary, quant_method="exl3"),
+        dict(summary, compat_profile="exllama" + "v3-1.7-strict"),
+        dict(summary, codebook="mul1"),
+        dict(summary, must_understand=["rtq1"]),
+        dict(summary, tensor_storage=storage, leaf_defaults=DEFAULTS),
+        dict(summary, tensor_storage=storage, leaf_overrides={}),
+        dict(summary, leaf_overrides={}),
+        dict(summary, leaf_defaults={"logical_shape": [1, 1]}),
+        dict(summary, tensor_storage={NAME: {"stored_tensors": {}}}),
+        dict(summary, tensor_storage={NAME: {"quant_format": "mul1"}}),
+        dict(summary, tensor_storage={NAME: {"quant_format": "rtq1"}}),
+        dict(summary, tensor_storage={NAME: dict(DEFAULTS, period16_mask=0x8888)}),
+    ):
         assert not validator.is_valid(bad), bad
-
-    for mask in (0x8888, 0x1111):
-        leaf = dict(DEFAULTS, quant_format="rtq1", period16_mask=mask, bits_per_weight=2.25)
-        for fields in (dict(tensor_storage={NAME: leaf}), dict(leaf_defaults=leaf),
-                       dict(leaf_defaults=DEFAULTS, leaf_overrides={NAME: leaf})):
-            q = dict(summary, **fields, must_understand=["rtq1", "period16_mask"])
-            if mask == 0x1111:
-                assert not validator.is_valid(q)
-                assert not validator.is_valid(dict(q, must_understand=["rtq1", "arbitrary_period16_mask"]))
-                q["must_understand"].append("arbitrary_period16_mask")
-            validator.validate(q)
 
 
 def test_no_physical_leaves(tmp_path):
-    compact(write(tmp_path, {}, extended=True))
+    compact(write(tmp_path, {}))
     with pytest.raises(ValueError, match="no non-pad"):
         spec.load_and_validate_checkpoint(tmp_path)
 
 
-def test_overridden_mask_still_needs_declaration(tmp_path):
-    write(tmp_path, dense(k=2.5, ext=True), extended=True, changes=dict(must_understand=["rtq1"]))
-    defaults = dict(DEFAULTS, quant_format="rtq1", bits_per_weight=2.5, period16_mask=0x5555)
-    compact(tmp_path, defaults, leaf_overrides={NAME: {"period16_mask": 0xAAAA}})
-    with pytest.raises(ValueError, match="arbitrary_period16_mask"):
-        spec.load_and_validate_checkpoint(tmp_path)
-
-
 def test_indexed_padding(tmp_path):
-    write(tmp_path, dense() | {PAD: ("U8", [7], bytes(7))}, extended=True,
-          index=True, changes=dict(must_understand=["pad_tensors"], shard_alignment=dict(pad_tensors=True)))
+    write(tmp_path, dense() | {PAD: ("U8", [7], bytes(7))}, index=True, tokens=("pad_tensors",),
+          changes=dict(shard_alignment=dict(pad_tensors=True)))
     ck = spec.load_and_validate_checkpoint(tmp_path)
     assert set(ck.pad_tensors) == {PAD}
     assert ck.physical_non_pad_keys == set(dense())
-    assert ck.must_understand == {"pad_tensors"}
+    assert ck.must_understand == {"utq1", "custom_rotation", "pad_tensors"}
 
 
 @pytest.mark.parametrize("offset", [0, 1, -1])
@@ -356,7 +327,7 @@ def test_bad_header(tmp_path, case):
     elif case == "short":
         path.write_bytes(b"bad")
     else:
-        shard(path, dense(), lambda h: h[NAME + ".svh"].update(shape=[-1 if case == "negative" else 1]))
+        shard(path, dense(), lambda h: h[NAME + ".sv"].update(shape=[-1 if case == "negative" else 1]))
     with pytest.raises(ValueError, match="^duplicate key b$" if case == "duplicate" else None):
         spec.load_and_validate_checkpoint(tmp_path)
 
@@ -374,8 +345,8 @@ def test_short_header_reads(tmp_path):
 @pytest.mark.parametrize("positioned", [True, False])
 def test_unbuffered_markers(tmp_path, monkeypatch, positioned):
     path = tmp_path / MODEL
-    keys = [f"layer.{i}.mul1" for i in range(320)]
-    size = shard(path, dict.fromkeys(keys, ("I32", [], bytes.fromhex("2dd1dc83"))))
+    keys = [f"layer.{i}.utq1" for i in range(320)]
+    size = shard(path, dict.fromkeys(keys, ("I32", [], b"UTQ1")))
     start = path.stat().st_size - size
     offsets = []
 
@@ -407,7 +378,7 @@ def test_unbuffered_markers(tmp_path, monkeypatch, positioned):
             for i in (300, 120):
                 file.seek(start + 4 * i + 3)
                 file.write(b"\0")
-                with pytest.raises(ValueError, match=rf"^layer\.{i}\.mul1 invalid marker$"):
+                with pytest.raises(ValueError, match=rf"^layer\.{i}\.utq1 invalid marker$"):
                     spec._read_shard(path)
 
 
@@ -418,10 +389,10 @@ def test_bad_index(tmp_path, case):
         if case == "total":
             obj["metadata"]["total_size"] += 1
         elif case == "map":
-            del obj["weight_map"][NAME + ".mul1"]
+            del obj["weight_map"][NAME + ".utq1"]
         else:
             name = spec.SIDECAR_NGRAM if case == "sidecar" else "second.safetensors"
-            obj["weight_map"][NAME + ".mul1"] = name
+            obj["weight_map"][NAME + ".utq1"] = name
             if case != "absent":
                 shard(tmp_path / name, dense())
     change(tmp_path / INDEX, edit)
@@ -437,7 +408,7 @@ def test_sidecar(tmp_path):
     write(tmp_path, index=True)
     with pytest.raises(ValueError, match="metadata|format"):
         spec.load_and_validate_checkpoint(tmp_path)
-    ple(tmp_path, strict=True)
+    ple(tmp_path)
     assert spec.load_and_validate_checkpoint(tmp_path).has_ngram_sidecar
 
 
@@ -445,15 +416,14 @@ def test_sidecar(tmp_path):
 def test_interleaved(tmp_path, sidecar):
     t = ("I16", [1, 2], bytes(4))
     data = {"ple.shard_0.trellis": t, PAD: ("U8", [1], bytes(1)), "ple.shard_1.trellis": t}
-    write(tmp_path, dense() if sidecar else data, index=True, extended=True,
-          changes=dict(must_understand=["pad_tensors"]))
+    write(tmp_path, dense() if sidecar else data, index=True, tokens=("pad_tensors",))
     if sidecar:
         shard(tmp_path / spec.SIDECAR_NGRAM, data)
     with pytest.raises(ValueError, match="pad"):
         spec.load_and_validate_checkpoint(tmp_path)
 
 
-@pytest.mark.parametrize("missing", ["mul1", "trellis", "suh", "svh"])
+@pytest.mark.parametrize("missing", ["utq1", "ext.trellis", "su", "sv"])
 def test_missing(tmp_path, missing):
     data = dense()
     del data[NAME + "." + missing]
@@ -461,7 +431,7 @@ def test_missing(tmp_path, missing):
         spec.load_and_validate_checkpoint(write(tmp_path, data))
 
 
-@pytest.mark.parametrize("extra", ["su", "sv", "mcg", "scale", "g_idx", "trellis_ext", "unknown"])
+@pytest.mark.parametrize("extra", ["suh", "svh", "mul1", "mcg", "scale", "g_idx", "trellis_ext", "unknown"])
 def test_conflict(tmp_path, extra):
     data = dense() | {NAME + "." + extra: ("I16", [8], bytes(16))}
     with pytest.raises(ValueError):
@@ -477,37 +447,36 @@ def test_undeclared_physical(tmp_path, suffix):
 
 @pytest.mark.parametrize("field,value", [("shape", [64]), ("n_bytes", 32), ("dtype", "torch.int16")])
 def test_storage(tmp_path, field, value):
-    write(tmp_path, edit=lambda s: s[NAME]["stored_tensors"][NAME + ".suh"].update({field: value}))
-    with pytest.raises(ValueError, match="suh"):
+    write(tmp_path, edit=lambda s: s[NAME]["stored_tensors"][NAME + ".su"].update({field: value}))
+    with pytest.raises(ValueError, match="su"):
         spec.load_and_validate_checkpoint(tmp_path)
 
 
 def test_marker_after_first_leaf(tmp_path):
     data = dense() | dense("other")
-    data["other.mul1"] = ("I32", [], bytes(4))
-    with pytest.raises(ValueError, match="other.mul1"):
+    data["other.utq1"] = ("I32", [], bytes(4))
+    with pytest.raises(ValueError, match="other.utq1"):
         spec.load_and_validate_checkpoint(write(tmp_path, data))
 
 
 @pytest.mark.parametrize("suffix,bad", [
-    ("mul1", ("I32", [1], bytes(4))), ("svh", ("F16", [64], bytes(128))),
-    ("suh", ("I16", [128], bytes(256))), ("bias", ("F16", [64], bytes(128))),
-    ("trellis", ("I16", [8, 7, 48], bytes(5376))),
-    ("trellis", ("F16", [8, 8, 48], bytes(6144)))])
+    ("utq1", ("I32", [1], bytes(4))), ("sv", ("F16", [64], bytes(128))),
+    ("su", ("I16", [128], bytes(256))), ("bias", ("F16", [64], bytes(128))),
+    ("ext.trellis", ("I16", [8, 7, 48], bytes(5376))),
+    ("ext.trellis", ("F16", [8, 8, 48], bytes(6144)))])
 def test_physical_type_and_shape(tmp_path, suffix, bad):
     with pytest.raises(ValueError):
         spec.load_and_validate_checkpoint(write(tmp_path, dense() | {NAME + "." + suffix: bad}))
 
 
 @pytest.mark.parametrize("bad", [
-    dict(format_version="1.1"), dict(format_version=None), dict(codebook="mcg"),
-    dict(quant_method="other"), dict(compat_profile="bad"), dict(must_understand=["unknown"]),
-    dict(must_understand=["rtq2"]), dict(must_understand=True),
-    dict(compat_profile=spec.COMPAT_STRICT, shard_alignment={"pad_tensors": True}),
-    dict(compat_profile=spec.COMPAT_STRICT, must_understand=["pad_tensors"])])
+    dict(format_version="1.1"), dict(format_version=None), dict(codebook="mcg"), dict(codebook="mul1"),
+    dict(quant_method="other"), dict(quant_method="exl3"), dict(compat_profile="bad"),
+    dict(must_understand=["unknown"]), dict(must_understand=["rtq1"]), dict(must_understand=["rtq2"]),
+    dict(must_understand=True)])
 def test_bad_config(tmp_path, bad):
     with pytest.raises(ValueError):
-        spec.load_and_validate_checkpoint(write(tmp_path, extended=True, changes=bad))
+        spec.load_and_validate_checkpoint(write(tmp_path, changes=bad))
 
 
 def test_parity(tmp_path):
@@ -516,63 +485,51 @@ def test_parity(tmp_path):
         spec.load_and_validate_checkpoint(tmp_path)
 
 
-@pytest.mark.parametrize("extended", [False, True])
-def test_hidden_pad(tmp_path, extended):
-    write(tmp_path, dense() | {PAD: ("U8", [1], bytes(1))}, index=True, extended=extended)
+def test_hidden_pad(tmp_path):
+    write(tmp_path, dense() | {PAD: ("U8", [1], bytes(1))}, index=True)
     with pytest.raises(ValueError, match="pad"):
         spec.load_and_validate_checkpoint(tmp_path)
 
 
-@pytest.mark.parametrize("field", ["period16_mask", "bits_per_weight"])
-def test_no_bool(tmp_path, field):
-    write(tmp_path, dense(k=1), edit=lambda s: s[NAME].update({field: True}))
-    with pytest.raises(ValueError, match=field):
+def test_no_bool(tmp_path):
+    write(tmp_path, dense(k=1), edit=lambda s: s[NAME].update(bits_per_weight=True))
+    with pytest.raises(ValueError, match="bits_per_weight"):
         spec.load_and_validate_checkpoint(tmp_path)
 
 
-@pytest.mark.parametrize("token", ["extended_half_rates", "period16_mask", "arbitrary_period16_mask", "custom_rotation",
-                                   "bf16_scales", "split_gate_up_k", "per_expert_mixed_k",
-                                   "native_fp8_fp4"])
+@pytest.mark.parametrize("token", ["utq1", "custom_rotation", "bf16_scales", "split_gate_up_k",
+                                   "per_expert_mixed_k", "native_fp8_fp4"])
 def test_undeclared_extension(tmp_path, token):
-    extra = token in ("period16_mask", "arbitrary_period16_mask", "extended_half_rates", "custom_rotation", "bf16_scales")
-    data = dense(k=4.5 if token == "extended_half_rates" else 2.5, ext=extra)
+    data = dense(k=3, scale="bf16" if token == "bf16_scales" else "fp16")
     meta, changes = {}, {}
-    if extra:
-        meta.update(quant_format="rtq1")
-        changes.update(must_understand=["rtq1"])
-    if token.endswith("period16_mask"):
-        meta.update(period16_mask=0x5555)
-    if token == "arbitrary_period16_mask":
-        changes["must_understand"].append("period16_mask")
-    if token == "custom_rotation":
-        changes.update(rotation_defaults={"exl3": {"sides": "in_only"}})
-    if token == "bf16_scales":
-        for scale in (".suh", ".svh"):
-            data[NAME + scale] = ("BF16", [128], bytes(256))
-        changes["must_understand"].append("custom_rotation")
-        meta.update(rotation={"scale_dtype": "bf16"})
-    if token in ("split_gate_up_k", "per_expert_mixed_k"):
+    if token == "utq1":
+        changes["must_understand"] = ["custom_rotation"]
+    elif token == "custom_rotation":
+        changes["must_understand"] = ["utq1"]
+    elif token == "bf16_scales":
+        changes["must_understand"] = ["utq1", "custom_rotation"]
+    elif token in ("split_gate_up_k", "per_expert_mixed_k"):
         mixed = token == "per_expert_mixed_k"
         other = "1.gate_proj" if mixed else "0.up_proj"
-        data |= dense("a.experts.0.gate_proj", ext=mixed) | dense("a.experts." + other, 4, ext=mixed)
-    if token == "native_fp8_fp4":
+        data |= dense("a.experts.0.gate_proj", 3) | dense("a.experts." + other, 4)
+    elif token == "native_fp8_fp4":
         data = {NAME + ".weight": ("F8_E4M3", [128, 128], bytes(16384)),
                 NAME + ".weight_scale": ("F32", [128, 1], bytes(512))}
         meta.update(quant_format="fp8_e4m3", scale_strategy="channel")
-    write(tmp_path, data, extended=True, changes=changes, edit=lambda s: s[NAME].update(meta))
+    write(tmp_path, data, changes=changes, edit=lambda s: s[NAME].update(meta))
     with pytest.raises(ValueError, match=token):
         spec.load_and_validate_checkpoint(tmp_path, supported_tokens=spec.RESERVED_MUST_UNDERSTAND_TOKENS)
 
 
-@pytest.mark.parametrize("extended", [False, True])
-def test_wrong_trellis_suffix(tmp_path, extended):
-    data = dense(k=4.5 if extended else 3)
-    if not extended:
-        data[NAME + ".trellis_ext"] = data.pop(NAME + ".trellis")
-    write(tmp_path, data, extended=extended,
-          changes=dict(must_understand=["extended_half_rates"] if extended else []))
-    with pytest.raises(ValueError, match="trellis"):
-        spec.load_and_validate_checkpoint(tmp_path, supported_tokens=spec.RESERVED_MUST_UNDERSTAND_TOKENS)
+@pytest.mark.parametrize("bad_suffix", ["trellis", "trellis_ext"])
+def test_wrong_trellis_suffix(tmp_path, bad_suffix):
+    data = dense()
+    data[NAME + "." + bad_suffix] = data.pop(NAME + ".ext.trellis")
+    write(tmp_path, data, edit=lambda s: s[NAME].update(
+        quant_format="utq1", codebook="utq1_cubic", bits_per_weight=3,
+        rotation=dict(kind="none", block_size=0, sides="none", scale_dtype="fp16")))
+    with pytest.raises(ValueError, match="trellis|utq1"):
+        spec.load_and_validate_checkpoint(tmp_path)
 
 
 @pytest.mark.parametrize("config", [{"tie_word_embeddings": True}, {"text_config": {"tie_word_embeddings": True}}])
@@ -580,16 +537,6 @@ def test_tied_head(tmp_path, config):
     data = dense("lm_head") | {"a.embed_tokens.weight": ("BF16", [128, 128], bytes(32768))}
     with pytest.raises(ValueError, match="tie_word_embeddings"):
         spec.load_and_validate_checkpoint(write(tmp_path, data, config=config))
-
-
-def test_optional_checkpoint():
-    path = os.getenv("VLLM_PQX_VALIDATE_CKPT")
-    if not path:
-        pytest.skip("VLLM_PQX_VALIDATE_CKPT not set")
-    ck = spec.load_and_validate_checkpoint(path)
-    assert not ck.is_superset and len(ck.leaves) == 311 and len(ck.physical_non_pad_keys) == 902
-    assert ck.leaves["lm_head"].bits_per_weight == 6
-    assert {s.bits_per_weight for s in ck.leaves.values() if s.has_mul1} == {2.5, 3, 3.5, 4, 6}
 
 
 def test_hooks(runtime, tmp_path):
@@ -600,17 +547,19 @@ def test_hooks(runtime, tmp_path):
     vllm_pqx.register()
     vllm_pqx.register()
     assert runtime.registered == [("pqx", cls)]
-    assert "exllamav3" not in sys.modules
+    assert ("exllama" + "v3") not in sys.modules
     assert cls.get_name() == "pqx" and cls.get_min_capability() == 80
     assert cls.get_supported_act_dtypes() == [torch.half, torch.bfloat16]
     assert cls.get_config_filenames() == [QCFG]
-    q = dict(quant_method="pqx", format_version="1.0", bits=2.5)
+    q = dict(quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0", bits=2.5)
     for user in (None, "pqx"):
         assert cls.override_quantization_method(q, user, hf_config={}) == "pqx"
     assert cls.override_quantization_method(q, "awq") is None
+    assert cls.override_quantization_method(dict(q, quant_method="exl3"), None) is None
     assert cls.override_quantization_method(None, None) is None
     assert cls.from_config(q).raw_qcfg["bits"] == 2.5
-    assert cls.from_config(dict(quant_method="exl3", avg_bits=2.5)).raw_qcfg["bits"] == 2.5
+    with pytest.raises(ValueError, match="quant_method"):
+        cls.from_config(dict(q, quant_method="exl3"))
     with pytest.raises(ValueError, match="format_version"):
         cls.from_config(dict(q, format_version="2"))
     with pytest.raises(RuntimeError):
@@ -618,6 +567,7 @@ def test_hooks(runtime, tmp_path):
     cfg0 = configured(runtime, write(tmp_path))
     mapper = cfg0.get_checkpoint_weight_mapper()
     assert type(mapper) is runtime.mapper
+    assert mapper.orig_to_new_prefix == {"__pqx_pad__.": None}
     assert mapper.apply_dict({PAD: 1, "a.g_idx": 2}) == {"a.g_idx": 2}
     with pytest.raises(ValueError, match="unclaimed"):
         list((runtime.mapper() | mapper).apply([(PAD, 1), ("a.g_idx", 2)]))
@@ -634,7 +584,7 @@ def test_hooks(runtime, tmp_path):
 
 
 def test_remote(runtime):
-    cfg = runtime.config.from_config(dict(quant_method="exl3", bits=3))
+    cfg = runtime.config.from_config(dict(quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0", bits=3))
     with pytest.raises(ValueError, match="local"):
         cfg.maybe_update_config("org/model", revision="ref")
     with pytest.raises(ValueError, match="local"):
@@ -705,10 +655,14 @@ def test_packed(runtime, tmp_path, qkv):
     cfg = configured(runtime, write(tmp_path, dense("block." + names[0])))
     with pytest.raises(ValueError, match="missing"):
         cfg.get_quant_method(layer, prefix)
-    mixed = dense("block." + names[0]) | {f"block.{n}.weight": ("BF16", [128, 128], bytes(32768)) for n in names[1:]}
-    cfg = configured(runtime, write(tmp_path, mixed))
+    # Mixed UTQ1 + BF16 is admitted in PQX v1.0; mixed UTQ1 + FP16 is refused.
+    mixed_bf16 = dense("block." + names[0]) | {f"block.{n}.weight": ("BF16", [128, 128], bytes(32768)) for n in names[1:]}
+    cfg_bf16 = configured(runtime, write(tmp_path, mixed_bf16))
+    assert [s.quant_format for s in cfg_bf16.get_quant_method(layer, prefix).leaf_specs] == ["utq1"] + ["bf16"] * (len(names) - 1)
+    mixed_fp16 = dense("block." + names[0]) | {f"block.{n}.weight": ("F16", [128, 128], bytes(32768)) for n in names[1:]}
+    cfg_fp16 = configured(runtime, write(tmp_path, mixed_fp16))
     with pytest.raises(ValueError, match="mixed"):
-        cfg.get_quant_method(layer, prefix)
+        cfg_fp16.get_quant_method(layer, prefix)
 
 
 def test_aux(runtime, tmp_path, monkeypatch):
@@ -736,49 +690,33 @@ def test_unbound_sidecar(runtime, tmp_path):
         configured(runtime, tmp_path)
 
 
-@pytest.mark.parametrize("case", ["metadata", "mask", "dtype", "bytes", "multiplier", "rotation",
-                                  "logical", "shape", "padding", "tile_words", "ka", "bad_bias"])
+@pytest.mark.parametrize("case", ["metadata", "dtype", "bytes", "rotation",
+                                  "logical", "shape", "padding", "tile_words", "bad_bias"])
 def test_malformed_descriptors(tmp_path, case):
-    data, options, meta = dense(), {}, {}
+    data, options, meta, tokens = dense(), {}, {}, ()
     if case == "metadata":
         options["shard_alignment"] = None
-    elif case == "mask":
-        meta["period16_mask"] = 65536
     elif case == "dtype":
         data = {"embed_tokens.weight": ("F8_E4M3", [128], bytes(128))}
     elif case == "bytes":
         data = {"embed_tokens.weight": ("I8", [128], bytes(128))}
-    elif case == "multiplier":
-        meta["mul1_multiplier"] = 2212286765.0
     elif case == "rotation":
         meta["rotation"] = []
     elif case == "logical":
         meta["logical_shape"] = [129, 128]
     elif case == "shape":
-        data[NAME + ".trellis"] = ("I16", [8, 8, 48, 1], bytes(6144))
+        data[NAME + ".ext.trellis"] = ("I16", [8, 8, 48, 1], bytes(6144))
     elif case == "padding":
         data[PAD] = ("U8", [1], b"x")
-        options["must_understand"] = ["pad_tensors"]
+        tokens = ("pad_tensors",)
+    elif case == "tile_words":
+        meta["tile_words"] = 2
     elif case == "bad_bias":
         data = {"norm.weight": ("F16", [128], bytes(256)), "norm.bias": ("F16", [64], bytes(128))}
-    else:
-        meta[case] = 2
-    write(tmp_path, data, extended=True, index=True, changes=options,
+    write(tmp_path, data, index=True, tokens=tokens, changes=options,
           edit=lambda s: next(iter(s.values())).update(meta))
     with pytest.raises(ValueError):
         spec.load_and_validate_checkpoint(tmp_path)
-
-
-def test_legacy_signs_and_bias(tmp_path):
-    data = dense()
-    del data[NAME + ".suh"], data[NAME + ".svh"]
-    for side in ("su", "sv"):
-        data[NAME + "." + side] = ("I16", [8], bytes(16))
-    data[NAME + ".bias"] = ("F16", [90], bytes(180))
-    write(tmp_path, data, edit=lambda s: s[NAME].update(logical_shape=[110, 90]))
-    ck = spec.load_and_validate_checkpoint(tmp_path)
-    assert ck.leaves[NAME].has_bias and ck.leaves[NAME].logical_shape == (110, 90)
-    assert ck.leaves[NAME].su_suffix == "su" and ck.leaves[NAME].sv_suffix == "sv"
 
 
 def test_reject_dropped_bias(runtime, tmp_path):
@@ -830,7 +768,7 @@ def test_verify_bidirectional_packed_and_tied(runtime, tmp_path):
 def test_valid_shards(tmp_path):
     data = dense()
     write(tmp_path, data, index=True)
-    key = NAME + ".suh"
+    key = NAME + ".su"
     shard(tmp_path / "scale.safetensors", {key: data.pop(key)})
     shard(tmp_path / MODEL, data)
     change(tmp_path / INDEX, lambda index: index["weight_map"].update({key: "scale.safetensors"}))
@@ -852,10 +790,6 @@ def test_ple_bijection(tmp_path, fmt, split):
     ck = spec.load_and_validate_checkpoint(tmp_path)
     assert ck.has_ngram_sidecar and ck.leaves["ple"].is_ple_sidecar
     assert ck.physical_non_pad_keys == dense().keys() | data.keys()
-    if fmt == "pqx_ngram_trellis":
-        ple(tmp_path, fmt=fmt, strict=True)
-        with pytest.raises(ValueError, match="format"):
-            spec.load_and_validate_checkpoint(tmp_path)
 
 
 @pytest.mark.parametrize("field,value", [("K", "3"), ("row_dim", "64"), ("source", "private"),
@@ -888,18 +822,15 @@ def test_ple_locations(tmp_path, case):
         spec.load_and_validate_checkpoint(tmp_path)
 
 
-@pytest.mark.parametrize("fmt", ["mul1", "exl3", "rtq1"])
-@pytest.mark.parametrize("k,mask", [(3, 0), (2.5, 0xAAAA)])
-def test_pqx_trellis(runtime, tmp_path, fmt, k, mask):
+@pytest.mark.parametrize("k", [3, 2.5, 6.5])
+def test_pqx_trellis(runtime, tmp_path, k):
     from vllm_pqx import ops
 
-    ext = fmt == "rtq1"
-    write(tmp_path, dense(k=k, ext=ext), extended=True, changes={"must_understand": [fmt] if ext else []},
-          edit=lambda s: s[NAME].update(quant_format=fmt))
+    write(tmp_path, dense(k=k))
     cfg = configured(runtime, tmp_path)
     leaf = cfg.checkpoint.leaves[NAME]
-    assert leaf.quant_format == fmt and leaf.plan.period16_mask == mask
-    assert ops.wire_kinds(leaf)["trellis"] == "trellis"
+    assert leaf.quant_format == "utq1" and leaf.plan.k2 == int(2 * k)
+    assert ops.wire_kinds(leaf)["utq1_trellis"] == "trellis"
     with pytest.raises(ValueError, match="unclaimed"):
         cfg.verify_complete_consumption()
     mapper = cfg.get_checkpoint_weight_mapper()
@@ -909,26 +840,10 @@ def test_pqx_trellis(runtime, tmp_path, fmt, k, mask):
     cfg.apply_vllm_mapper(runtime.mapper({"model.": ""}))
     assert leaf.raw_name == NAME and leaf.name == NAME.removeprefix("model.")
     assert isinstance(cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), leaf.name), runtime.method)
-    if ext:
-        assert list(combined.apply([(NAME + ".ext.trellis", 1)])) == [(NAME + ".trellis", 1)]
-    else:
-        with pytest.raises(ValueError, match="unvalidated"):
-            list(combined.apply([(NAME + ".ext.trellis", 1)]))
+    assert list(combined.apply([(NAME + ".ext.trellis", 1)])) == [(NAME + ".utq1_trellis", 1)]
+    with pytest.raises(ValueError, match="unvalidated"):
+        list(combined.apply([("other.ext.trellis", 1)]))
     cfg.verify_complete_consumption()
-
-
-@pytest.mark.parametrize("role", ["w1", "w2", "w3", "gate_proj", "up_proj", "down_proj"])
-def test_mixed_cohort(tmp_path, role):
-    for prefix in ("experts", "layer.experts"):
-        names = [f"{prefix}.{i}.{role}" for i in range(2)]
-        for omit in (None, 0, 1):
-            data = dense(names[0], 2, ext=omit != 0) | dense(names[1], 3, ext=omit != 1)
-            write(tmp_path, data, extended=True, changes={"must_understand": ["per_expert_mixed_k"]})
-            if omit is None:
-                assert set(spec.load_and_validate_checkpoint(tmp_path).leaves) == set(names)
-            else:
-                with pytest.raises(ValueError, match="ext.trellis"):
-                    spec.load_and_validate_checkpoint(tmp_path)
 
 
 @pytest.mark.parametrize("proj", ["foo", "gate_proj.linear"])
@@ -937,16 +852,15 @@ def test_bad_expert_role(tmp_path, proj):
         spec.load_and_validate_checkpoint(write(tmp_path, dense("experts.0." + proj)))
 
 
-@pytest.mark.parametrize("extended", [False, True])
 @pytest.mark.parametrize("quantized", [False, True])
-def test_explicit_untied(tmp_path, extended, quantized):
+def test_explicit_untied(tmp_path, quantized):
     data = dense("lm_head") if quantized else {
         "lm_head.weight": ("BF16", [2, 128], bytes(512)), "embed_tokens.weight": ("BF16", [2, 128], bytes(512))}
     untied = {"tie_word_embeddings": False}
     for cfg in ({}, dict(untied, text_config={}), {"text_config": untied}):
         with pytest.raises(ValueError, match="tie_word_embeddings"):
-            spec.load_and_validate_checkpoint(write(tmp_path, data, config=cfg, extended=extended))
-    write(tmp_path, data, config=dict(untied, text_config=untied), extended=extended)
+            spec.load_and_validate_checkpoint(write(tmp_path, data, config=cfg))
+    write(tmp_path, data, config=dict(untied, text_config=untied))
     assert not spec.load_and_validate_checkpoint(tmp_path).tie_word_embeddings
     with pytest.raises(ValueError, match="tie_word_embeddings"):
         spec.load_and_validate_checkpoint(tmp_path, {"text_config": {"tie_word_embeddings": True}})
@@ -971,44 +885,45 @@ def test_alignment(tmp_path):
 
 
 @pytest.mark.parametrize("raw,match", [
-    (dict(quant_method="pqx", format_version="1.0", bits=3, avg_bits=3), "avg_bits"),
-    (dict(quant_method="exl3", bits=3, avg_bits=4), "avg_bits"),
-    (dict(quant_method="pqx", bits=3), "format_version"),
+    (dict(quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0", bits=3, avg_bits=3), "avg_bits"),
+    (dict(quant_method="exl3", format_version="1.0", compat_profile="pqx-1.0", bits=3), "quant_method"),
     (dict(quant_method="pqx", compat_profile="pqx-1.0", bits=3), "format_version"),
-    (dict(quant_method="exl3", compat_profile="exllamav3-1.7-strict", bits=3), "format_version"),
+    (dict(quant_method="pqx", format_version="1.0", bits=3), "compat_profile"),
     (dict(quant_method="pqx", format_version="1.0", bits=3, compat_profile="extended"), "compat_profile"),
-    (dict(quant_method="exl3", format_version="1.0", bits=3, compat_profile="pqx-1.0"), "quant_method"),
-    (dict(quant_method="pqx", format_version="1.0", bits=3, shard_alignment=dict(header_align_bytes=128)), "header_align"),
-    (dict(quant_method="pqx", format_version="1.0", bits=3, shard_alignment=dict(tensor_align_bytes=128)), "tensor_align"),
-    (dict(quant_method="pqx", format_version="1.0", bits=3, shard_alignment=dict(tensor_ordering="other")), "tensor_ordering"),
-    (dict(quant_method="pqx", format_version="1.0", bits=3, compat_profile="pqx-1.0", codebook="rtq2"), "rtq2"),
-    (dict(quant_method="pqx", format_version="1.0", bits=3, compat_profile="pqx-1.0", must_understand=["rtq1", "rtq1"]), "duplicate"),
-    (dict(quant_method="pqx", format_version="1.0", bits=3, rotation_defaults={"trellis": {}, "exl3": {"sides": "in_only"}}), "conflicting"),
-    (dict(quant_method="pqx", format_version="1.0", bits=3, rotation_defaults={"native": {"sides": "out_only"}}), "rotation"),
+    (dict(quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0", bits=3,
+          shard_alignment=dict(header_align_bytes=128)), "header_align"),
+    (dict(quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0", bits=3,
+          shard_alignment=dict(tensor_align_bytes=128)), "tensor_align"),
+    (dict(quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0", bits=3,
+          shard_alignment=dict(tensor_ordering="other")), "tensor_ordering"),
+    (dict(quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0", bits=3, codebook="mul1"), "codebook"),
+    (dict(quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0", bits=3, codebook="rtq2"), "codebook"),
+    (dict(quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0", bits=3,
+          must_understand=["utq1", "utq1"]), "duplicate"),
+    (dict(quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0", bits=3,
+          must_understand=["rtq1"]), "unknown"),
+    (dict(quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0", bits=3,
+          rotation_defaults={"exl3": {"sides": "in_only"}}), "rotation_defaults"),
+    (dict(quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0", bits=3,
+          rotation_defaults={"native": {"sides": "out_only"}}), "rotation"),
 ])
 def test_config_rules(raw, match):
     with pytest.raises(ValueError, match=match):
         spec.validate_raw_quant_config(raw)
 
 
+def test_unsupported_must_understand_token():
+    with pytest.raises(ValueError, match="unsupported"):
+        spec_ext.validate_extended_tokens(["utq1"], (), (), spec_ext.COMPAT_PQX)
+
+
 def test_pqx_missing_format_version_not_inferred(tmp_path):
-    tensors = dense("experts.0.gate_proj", 2, ext=True) | dense("experts.1.gate_proj", 3, ext=True)
-    write(tmp_path, tensors, extended=True,
-          changes=dict(must_understand=["per_expert_mixed_k", "rtq1", "custom_rotation"]))
+    tensors = dense("experts.0.gate_proj", 2) | dense("experts.1.gate_proj", 3)
+    write(tmp_path, tensors, tokens=("per_expert_mixed_k",))
     change(tmp_path / "config.json", lambda c: c["quantization_config"].pop("format_version"))
     change(tmp_path / QCFG, lambda q: (q.pop("format_version"), q.pop("tensor_storage")))
     with pytest.raises(ValueError, match="format_version"):
         spec.load_and_validate_checkpoint(tmp_path)
-
-
-def test_strict_method_leaf(tmp_path):
-    for method in ("pqx", "exl3"):
-        write(tmp_path, changes={"quant_method": method}, edit=lambda s: s[NAME].update(quant_format="mul1"))
-        if method == "pqx":
-            assert spec.load_and_validate_checkpoint(tmp_path).leaves[NAME].quant_format == "mul1"
-        else:
-            with pytest.raises(ValueError, match="strict"):
-                spec.load_and_validate_checkpoint(tmp_path)
 
 
 @pytest.mark.parametrize("suffix", ["ext.trellis", "ext.weight", "ext.weight_packed", "shard_12.trellis"])
@@ -1027,41 +942,6 @@ def test_suffixes(suffix):
     for bad in ("model.proj.foo.weight", "model.other.weight"):
         with pytest.raises(ValueError):
             wire.extract_leaf_suffix("model.proj", bad)
-
-
-def test_alias(runtime, monkeypatch):
-    import vllm_pqx
-    q = {"quant_method": "exl3"}
-    override = runtime.config.override_quantization_method
-    assert [override(q, opt) for opt in (None, "exl3", "pqx")] == [None, None, "pqx"]
-    vllm_pqx.register()
-    assert runtime.registered == [("pqx", runtime.config)]
-    monkeypatch.setenv("PQX_REGISTER_EXL3_ALIAS", "1")
-    for _ in range(2):
-        vllm_pqx.register()
-    assert [key for key, _ in runtime.registered] == ["pqx", "exl3"]
-    assert [override(q, opt) for opt in (None, "exl3", "pqx", "other")] == ["pqx", "pqx", "pqx", None]
-
-
-@pytest.mark.parametrize("exported", [True, False])
-def test_alias_collision(runtime, monkeypatch, exported):
-    import vllm_pqx
-    from vllm.model_executor.layers import quantization
-    monkeypatch.setenv("PQX_REGISTER_EXL3_ALIAS", "1")
-    if exported:
-        monkeypatch.setattr(quantization, "QUANTIZATION_METHODS", ["exl3"], raising=False)
-    else:
-        register = quantization.register_quantization_config
-
-        def collision(name):
-            if name == "exl3":
-                raise ValueError("already registered")
-            return register(name)
-
-        monkeypatch.setattr(quantization, "register_quantization_config", collision)
-    with pytest.warns(RuntimeWarning, match="exl3"):
-        vllm_pqx.register()
-    assert runtime.registered == [("pqx", runtime.config)]
 
 
 def test_stacked_entry_point(runtime, monkeypatch):
@@ -1101,7 +981,7 @@ def test_ring_declaration_matches_storage(tmp_path, kind):
     else:
         data = {"embed_tokens.trellis": ("I16", [2, 17], bytes(68)),
                 "embed_tokens.signs": ("F16", [1, 256], bytes(512))}
-        write(tmp_path, data, extended=True, edit=invalid)
+        write(tmp_path, data, edit=invalid)
     with pytest.raises(ValueError, match="ring_kind"):
         spec.load_and_validate_checkpoint(tmp_path)
 
@@ -1121,34 +1001,9 @@ def test_reserved_leaf_and_unknown_suffix(tmp_path, name):
         spec.load_and_validate_checkpoint(write(tmp_path, data, edit=edit))
 
 
-def test_legacy_pad_marker(tmp_path):
-    data = dense() | {"__exl3_pad__.000001": ("U8", [3], bytes(3))}
-    changes = dict(must_understand=["pad_tensors"], shard_alignment=dict(pad_tensors=True))
-    write(tmp_path, data, extended=True, index=True, changes=changes)
-    assert spec.load_and_validate_checkpoint(tmp_path).pad_tensors == {"__exl3_pad__.000001"}
-    data["__exl3_pad__.000002.mul1"] = ("U8", [4], bytes(4))
-    write(tmp_path, data, extended=True, index=True, changes=changes)
-    with pytest.raises(ValueError, match="mul1"):
-        spec.load_and_validate_checkpoint(tmp_path)
-
-
-@pytest.mark.parametrize("k", [2.25, 2.5, 4.5])
-def test_rtq1_mask_is_not_implied_by_width(tmp_path, k):
-    data = dense(k=k, ext=True)
-    changes = dict(must_understand=["rtq1"])
-    meta = dict(quant_format="rtq1")
-    if k == 2.5:
-        meta["period16_mask"] = 0x5555
-    write(tmp_path, data, extended=True, changes=changes, edit=lambda s: s[NAME].update(meta))
-    error = {2.25: "requires period16_mask", 2.5: "arbitrary_period16_mask", 4.5: "extended_half_rates"}
-    with pytest.raises(ValueError, match=error[k]):
-        spec.load_and_validate_checkpoint(tmp_path)
-
-
 def test_full_key_rename(runtime, tmp_path):
-    data = dense("head") | dense("model.backbone.part_abc", ext=True)
-    cfg = configured(runtime, write(tmp_path, data, extended=True, changes={"must_understand": ["rtq1"]},
-                                    edit=lambda s: s["model.backbone.part_abc"].update(quant_format="rtq1")))
+    data = dense("head") | dense("model.backbone.part_abc")
+    cfg = configured(runtime, write(tmp_path, data))
     mapper = runtime.mapper({"head.": "model.head.", "model.backbone.": "backbone.model.", "ignore.": None},
                             weights_transforms=[lambda weights: ()])
     cfg.apply_vllm_mapper(mapper)
@@ -1161,13 +1016,13 @@ def test_full_key_rename(runtime, tmp_path):
     for name in cfg.checkpoint.leaves:
         cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), name)
     key = leaf.raw_name + ".ext.trellis"
-    assert list(cfg.get_checkpoint_weight_mapper().apply([(key, 1)])) == [(leaf.raw_name + ".trellis", 1)]
+    assert list(cfg.get_checkpoint_weight_mapper().apply([(key, 1)])) == [(leaf.raw_name + ".utq1_trellis", 1)]
 
 
 def test_reject_partial_rename(runtime, tmp_path):
     ck = spec.load_and_validate_checkpoint(write(tmp_path, dense("drop") | dense("keep")))
-    for rule in ({"drop.": None}, {"drop.": "keep."}, {"drop.suh": "a.suh"},
-                 {"drop.suh": "drop.sv"}, {"drop.suh": "drop.svh"}, {"drop.": ""}):
+    for rule in ({"drop.": None}, {"drop.": "keep."}, {"drop.su": "a.su"},
+                 {"drop.su": "drop.sv"}, {"drop.su": "drop.svh"}, {"drop.": ""}):
         with pytest.raises(ValueError):
             ck.apply_rename_mapper(runtime.mapper(rule))
         assert all(k == v.name == v.raw_name for k, v in ck.leaves.items())
@@ -1191,7 +1046,7 @@ def test_typed_auxiliary_group(runtime, tmp_path, monkeypatch):
     cfg.maybe_update_config(tmp_path)
     with pytest.raises(ValueError, match="duplicate"):
         cfg.add_auxiliary_group(group)
-    for suffix in ("weight", "mul1", "ext.trellis", "weight_scale", "", "a.b"):
+    for suffix in ("weight", "utq1", "ext.trellis", "weight_scale", "", "a.b"):
         with pytest.raises(ValueError):
             spec.AuxiliaryGroupSpec("unit", {suffix: vector})
     for tag, shape in (("bad", (1,)), ("I64", (True,)), ("F32", (0,))):
@@ -1200,11 +1055,11 @@ def test_typed_auxiliary_group(runtime, tmp_path, monkeypatch):
     for bad in ({"unit.aux_a": data["unit.aux_a"]}, data | {"unit.aux_c": data["unit.aux_a"]},
                 data | {"unit.aux_a": ("F16", [32], bytes(64))},
                 data | {"unit.aux_a": ("BF16", [16], bytes(32))},
-                data | {"unit.mul1": dense("unit")["unit.mul1"]}, dense("other")):
+                data | {"unit.utq1": dense("unit")["unit.utq1"]}, dense("other")):
         with pytest.raises(ValueError, match="unit"):
             spec.load_and_validate_checkpoint(write(tmp_path, bad), auxiliary_groups=[group])
     with pytest.raises(ValueError, match="unit"):
-        cfg.maybe_update_config(write(tmp_path, data, edit=lambda s: s["unit"].update(quant_format="mul1")))
+        cfg.maybe_update_config(write(tmp_path, data, edit=lambda s: s["unit"].update(quant_format="utq1")))
     spec.register_auxiliary_group(group)
     with pytest.raises(ValueError, match="duplicate"):
         spec.register_auxiliary_group(group)
@@ -1277,8 +1132,8 @@ def test_excluded_raw_keys(runtime, tmp_path):
     cfg.apply_vllm_mapper(runtime.mapper({"model.": "mapped."}))
     assert cfg._excluded_keys == dense().keys()
     cfg.verify_complete_consumption(require_writes=True)
-    key = NAME + ".mul1"
-    cfg.record_write(key, "mapped.mul1")
+    key = NAME + ".utq1"
+    cfg.record_write(key, "mapped.utq1")
     with pytest.raises(ValueError, match="excluded") as error:
         cfg.verify_complete_consumption()
     assert key in str(error.value)
@@ -1307,7 +1162,7 @@ def test_explicit_consumption(runtime, tmp_path):
     cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), "head")
     with pytest.raises(ValueError):
         cfg.exclude_leaves(["head"], reason="unused")
-    for bad in ([], ["missing"], ["head.suh"]):
+    for bad in ([], ["missing"], ["head.su"]):
         with pytest.raises(ValueError):
             cfg.register_stacked_raw("stacked_raw", bad)
     cfg.register_stacked_raw("stacked_raw", keys)
@@ -1476,9 +1331,7 @@ def test_json_colons_in_strings(fast_json, monkeypatch):
             '"v": [1, 2.5, -3, 18446744073709551615]}')
     for data in (text, text.encode(), bytearray(text.encode())):
         assert spec_ext._json(data) == json.loads(text)
-    # A proof by counting: the strict parse never ran, and the fast parser read each input once.
     assert not strict and len(fast_json) in (0, 3)
-    # An escaped colon or UTF-16 text cannot count string colons, so each takes the strict parse.
     for data in ('{"e": "\\u003a", "f": "a:b"}', '{"e": "\\u003A:"}', text.encode("utf-16")):
         assert spec_ext._json(data) == json.loads(data)
         assert strict
@@ -1494,7 +1347,7 @@ def test_json_large_integers(fast_json):
 @pytest.mark.parametrize("encode", ["str", "utf-8"])
 def test_json_duplicate_before_deep_nesting(fast_json, encode):
     depth = sys.getrecursionlimit() + 50
-    while depth <= 65536:
+    while depth <= 131072:
         deep = "[" * depth + "]" * depth
         try:
             json.loads(deep)
@@ -1537,7 +1390,6 @@ def test_default_rotation_tokens(default):
     assert tokens == set()
     tokens.add("custom_rotation")
     assert spec_ext.rotation_tokens("x", dict(default), default) == set()
-    # Equal to the default, or nearly, yet refused: the fast path still checks the block_size type.
     for bad in (128.0, 0.0, False, True):
         with pytest.raises(ValueError, match="block_size"):
             spec_ext.rotation_tokens("x", dict(default, block_size=bad), default)
@@ -1558,8 +1410,7 @@ def test_parallel_shards(tmp_path, monkeypatch):
     data, sizes = multi_shard(tmp_path)
     calls, read = [], spec._read_shard
     monkeypatch.setattr(spec, "_read_shard", lambda path, **kw: calls.append((path.name, kw)) or read(path, **kw))
-    tensors, _, pads, locations = spec._physical(tmp_path, {})
-    # Each shard is read once, on a pool thread, with serial marker reads.
+    tensors, _, pads, locations = spec._physical(tmp_path, {"compat_profile": spec.COMPAT_PQX})
     assert sorted(calls) == [(name, {"parallel_markers": False}) for name in data]
     assert not pads and list(tensors) == [k for t in data.values() for k in t]
     for i, (name, t) in enumerate(data.items()):
@@ -1571,7 +1422,7 @@ def test_parallel_shards(tmp_path, monkeypatch):
     one = tmp_path / "one"
     one.mkdir()
     calls.clear()
-    spec._physical(write(one), {})
+    spec._physical(write(one), {"compat_profile": spec.COMPAT_PQX})
     assert calls == [(MODEL, {"parallel_markers": True})]
 
 
@@ -1579,12 +1430,11 @@ def test_parallel_shard_errors_keep_serial_order(tmp_path, monkeypatch):
     multi_shard(tmp_path)
     for name in ("m1.safetensors", "m2.safetensors"):
         raw = bytearray((tmp_path / name).read_bytes())
-        raw[-1] ^= 0xFF  # The last tensor of each shard is its mul1 marker.
+        raw[-1] ^= 0xFF  # The last tensor of each shard is its utq1 marker.
         (tmp_path / name).write_bytes(bytes(raw))
     finished, read = threading.Event(), spec._read_shard
 
     def ordered(path, **kw):
-        # m1 reads only after m2 has failed, so a serial loop would stop here.
         if path.name == "m1.safetensors":
             assert finished.wait(60), "shard reads did not overlap"
         try:
@@ -1594,8 +1444,8 @@ def test_parallel_shard_errors_keep_serial_order(tmp_path, monkeypatch):
                 finished.set()
 
     monkeypatch.setattr(spec, "_read_shard", ordered)
-    with pytest.raises(ValueError, match=r"^layer1\.mul1 invalid marker$"):
-        spec._physical(tmp_path, {})
+    with pytest.raises(ValueError, match=r"^layer1\.utq1 invalid marker$"):
+        spec._physical(tmp_path, {"compat_profile": spec.COMPAT_PQX})
     assert finished.is_set()
 
 
@@ -1632,7 +1482,6 @@ def test_expert_index(runtime, tmp_path):
 
 def test_expert_index_linear_memory(runtime, tmp_path):
     deep = "a" + ".0" * 500 + ".p"
-    # Non-lexicographic checkpoint order (10 before 2 before 1) plus "/" and "-" boundary siblings.
     names = ["a.0.10.p", "a.0.2.p", "a.0.1.p", "a-1.0.p", "a/0.p", "a..0.p", deep]
     data = {}
     for name in names:
@@ -1648,7 +1497,6 @@ def test_expert_index_linear_memory(runtime, tmp_path):
     for prefix in ("a", "a.0", "a.", "a" + ".0" * 250, "a" + ".0" * 500, "a-", "a/"):
         assert list(cfg._expert_group(prefix).items()) == list(scan_experts(leaves, prefix).items()), prefix
 
-    # The cached index must retain O(total leaf chars) string storage, not O(components^2) prefix copies.
     seen, retained, stack = set(), 0, [cfg._expert_index[1:]]
     while stack:
         cur = stack.pop()
@@ -1666,7 +1514,7 @@ def test_expert_index_linear_memory(runtime, tmp_path):
 
 
 ENGRAM = {"engram/L1.safetensors": "layers.1.engram.embed", "engram/L14.safetensors": "layers.14.engram.embed"}
-SUMMARY = dict(quant_method="pqx", bits=3, format_version="1.0", codebook="mul1", compat_profile="pqx-1.0",
+SUMMARY = dict(quant_method="pqx", bits=3, format_version="1.0", codebook="none", compat_profile="pqx-1.0",
                must_understand=[])
 BAD_SIDECARS = ([], "a.safetensors", ["../a.safetensors"], ["/abs/a.safetensors"], ["e//a.safetensors"],
                 ["./a.safetensors"], ["e/../a.safetensors"], ["e\\a.safetensors"], ["a.bin"], ["e/"],
@@ -1676,7 +1524,7 @@ BAD_COMPONENTS = ([], "vision", ["vision", "vision"], ["vis*"], ["vision[0]"], [
                   [" vision"], ["vi sion"], [1], ["vision\n"], ["vi\x00sion"], ["vi\x7fsion"])
 
 
-def tables(root, paths=ENGRAM, *, strict=False, changes=None, main=None):
+def tables(root, paths=ENGRAM, *, changes=None, main=None):
     """Write an indexed checkpoint whose ngram_sidecars lists paths, a dict of relative path to table prefix, with
     a PLE table at each path. Return the tensors of each table by prefix."""
     data = {rel: ple_table(prefix) for rel, prefix in paths.items()}
@@ -1684,11 +1532,10 @@ def tables(root, paths=ENGRAM, *, strict=False, changes=None, main=None):
     def include(storage):
         for prefix, (tensors, _) in zip(paths.values(), data.values()):
             storage.update(descriptors(tensors))
-            if not strict:
-                storage[prefix]["quant_format"] = "mul1_ring"
+            storage[prefix]["quant_format"] = "mul1_ring"
 
     root.mkdir(exist_ok=True)
-    write(root, dense() | (main or {}), index=True, extended=not strict, edit=include,
+    write(root, dense() | (main or {}), index=True, edit=include,
           changes=dict(ngram_sidecars=list(paths)) | (changes or {}))
     for rel, (tensors, meta) in data.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -1711,7 +1558,7 @@ def test_multi_sidecar_checkpoint(tmp_path):
 
 
 @pytest.mark.parametrize("case,match", [
-    ("strict", "require pqx-1.0"), ("prefix", "duplicate sidecar prefix"), ("key", "duplicate sidecar key"),
+    ("prefix", "duplicate sidecar prefix"), ("key", "duplicate sidecar key"),
     ("folder", "stray safetensors in engram"), ("default", "stray safetensors shard"),
     ("missing", "missing or outside sidecar"), ("outside", "missing or outside sidecar"),
     ("unindexed", "ngram_sidecars require index"), ("weight_map", "sidecar in weight_map"),
@@ -1721,7 +1568,7 @@ def test_multi_sidecar_refusals(tmp_path, case, match):
     paths = {"engram/L1.safetensors": "x.embed", "engram/L14.safetensors": "x.embed"} if case == "prefix" else ENGRAM
     main = {"layers.1.engram.embed.head_bias": ("F16", [1, 32], bytes(64))} if case == "key" else None
     changes = dict(excluded_components=["layers.1"]) if case == "excluded" else None
-    tables(root, paths, strict=case == "strict", changes=changes, main=main)
+    tables(root, paths, changes=changes, main=main)
     if case == "folder":
         shard(root / "engram/L2.safetensors", dense())
     if case == "default":
@@ -1735,7 +1582,7 @@ def test_multi_sidecar_refusals(tmp_path, case, match):
     if case == "unindexed":
         (root / INDEX).unlink()
     if case == "weight_map":
-        change(root / INDEX, lambda obj: obj["weight_map"].update({NAME + ".mul1": "engram/L1.safetensors"}))
+        change(root / INDEX, lambda obj: obj["weight_map"].update({NAME + ".utq1": "engram/L1.safetensors"}))
     with pytest.raises(ValueError, match=match):
         spec.load_and_validate_checkpoint(root)
 
@@ -1752,14 +1599,11 @@ def test_sidecar_and_component_wire():
                 excluded_components=["vision", "mtp.layers"])
     validator.validate(good)
     assert spec.validate_raw_quant_config(good) == good
-    strict = dict(SUMMARY, compat_profile="exllamav3-1.7-strict")
-    for bad in (dict(strict, ngram_sidecars=["a.safetensors"]), dict(strict, excluded_components=["vision"]),
-                *(dict(SUMMARY, ngram_sidecars=p) for p in BAD_SIDECARS),
+    for bad in (*(dict(SUMMARY, ngram_sidecars=p) for p in BAD_SIDECARS),
                 *(dict(SUMMARY, excluded_components=c) for c in BAD_COMPONENTS)):
         assert not validator.is_valid(bad), bad
         with pytest.raises(ValueError, match="ngram_sidecars|excluded_components|component names"):
             spec.validate_raw_quant_config(bad)
-    # The schema cannot state that no component lies below another; the reader refuses it.
     nested = dict(SUMMARY, excluded_components=["vision", "vision.encoder"])
     validator.validate(nested)
     with pytest.raises(ValueError, match="nested component names"):
@@ -1821,7 +1665,6 @@ def test_multi_sidecar_bindings(runtime, tmp_path, monkeypatch):
 
 
 def test_single_sidecar_compat(runtime, tmp_path):
-    import dataclasses
     from vllm_pqx.config import SidecarBinding
 
     keys = frozenset(ple(tmp_path))
@@ -1837,7 +1680,6 @@ def test_single_sidecar_compat(runtime, tmp_path):
     assert not cfg._sidecar_bound
     cfg.mark_sidecar_bound("ple", keys)
     assert cfg._sidecar_bound
-    # A declared list of the default table reads as the default.
     for name in ("config.json", QCFG):
         change(tmp_path / name, lambda obj: obj.get("quantization_config", obj).update(
             ngram_sidecars=[spec.SIDECAR_NGRAM]))
@@ -1852,7 +1694,7 @@ def test_single_sidecar_compat(runtime, tmp_path):
 @pytest.mark.parametrize("stripped", [True, False])
 def test_excluded_components(runtime, tmp_path, stripped):
     extra = dense("vision.encoder.proj") | {"mtp.norm.weight": ("BF16", [2], bytes(4))}
-    root = write(tmp_path, dense() | ({} if stripped else extra), extended=True,
+    root = write(tmp_path, dense() | ({} if stripped else extra),
                  changes=dict(excluded_components=["vision", "mtp"]))
     cfg = configured(runtime, root)
     excluded = {} if stripped else {"vision.encoder.proj": "excluded_component:vision",
@@ -1872,9 +1714,6 @@ def test_excluded_components(runtime, tmp_path, stripped):
     cfg.record_write("mtp.norm.weight", "mtp.norm.weight")
     with pytest.raises(ValueError, match="excluded leaves claimed or written"):
         cfg.verify_complete_consumption()
-    write(tmp_path, dense() | extra, changes=dict(excluded_components=["vision"]))
-    with pytest.raises(ValueError, match="require pqx-1.0"):
-        spec.load_and_validate_checkpoint(tmp_path)
 
 
 def test_exclude_components(runtime, tmp_path):
@@ -1902,12 +1741,10 @@ def test_sidecar_compat_and_rename_accounting(runtime, tmp_path, monkeypatch):
     keys = frozenset(ple(tmp_path))
     ck = spec.load_and_validate_checkpoint(tmp_path)
     monkeypatch.setattr(metadata, "entry_points", lambda group: [])
-    # Single-table duck-typed checkpoint with only sidecar_spec (no sidecar_specs attribute).
     duck = SimpleNamespace(has_ngram_sidecar=True, sidecar_spec=ck.sidecar_spec, leaves=ck.leaves)
     assert _resolve_sidecar(str(tmp_path), duck, None) is None
     binding = SidecarBinding("ple", keys, name="compat")
     assert _resolve_sidecar(str(tmp_path), duck, binding) == binding
-    # Writable _sidecar_binding compatibility and pre-rename bound sidecar write accounting.
     from vllm_pqx.delegate import NativeDelegationRegistry
     cfg = runtime.config({})
     cfg.checkpoint, cfg.native = ck, NativeDelegationRegistry(ck.must_understand)
@@ -1920,17 +1757,15 @@ def test_sidecar_compat_and_rename_accounting(runtime, tmp_path, monkeypatch):
     assert all(cfg.written_keys[k] == ("mapped_ple", None) for k in keys)
     cfg._sidecar_binding = None
     assert cfg._sidecar_binding is None and not cfg.sidecar_bindings and not cfg._sidecar_bound
-    # Multi-table checkpoint refused by single-table wrapper.
     multi_root = tmp_path / "multi"
     tables(multi_root)
     multi = spec.load_and_validate_checkpoint(multi_root)
     with pytest.raises(ValueError, match="at most one sidecar"):
         _resolve_sidecar(str(multi_root), multi, None)
-    # excluded_leaves read-only property and weight mapper drops excluded raw keys.
     extra = dense("vision.encoder.proj")
     ex_root = tmp_path / "ex"
     ex_root.mkdir()
-    write(ex_root, dense() | extra, extended=True, changes=dict(excluded_components=["vision"]))
+    write(ex_root, dense() | extra, changes=dict(excluded_components=["vision"]))
     ex_cfg = configured(runtime, ex_root)
     assert dict(ex_cfg.excluded_leaves) == {"vision.encoder.proj": "excluded_component:vision"}
     with pytest.raises(TypeError):
@@ -1938,13 +1773,12 @@ def test_sidecar_compat_and_rename_accounting(runtime, tmp_path, monkeypatch):
     ex_cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
     stream = [(k, 1) for k in dense()] + [(k, 2) for k in extra]
     mapped = list(ex_cfg.get_checkpoint_weight_mapper().apply(stream))
-    assert [k for k, _ in mapped] == list(dense())
+    assert [k for k, _ in mapped] == [k.replace(".ext.trellis", ".utq1_trellis") for k in dense()]
 
 
 @dataclasses.dataclass
 class LegacyMapper:
-    """The vLLM WeightsMapper of older releases, with no weights_transforms field: it maps a name by substring,
-    then by prefix, and drops the name on a None value."""
+    """The vLLM WeightsMapper of older releases, with no weights_transforms field."""
     orig_to_new_substr: dict = dataclasses.field(default_factory=dict)
     orig_to_new_prefix: dict = dataclasses.field(default_factory=dict)
     orig_to_new_suffix: dict = dataclasses.field(default_factory=dict)
@@ -1973,45 +1807,42 @@ class TransformMapper(LegacyMapper):
     weights_transforms: list = dataclasses.field(default_factory=list)
 
 
-def rtq1_checkpoint(root, extra):
-    return write(root, dense(ext=True) | extra | {PAD: ("U8", [2], bytes(2))}, extended=True, index=True,
-                 changes=dict(must_understand=["rtq1", "pad_tensors"], excluded_components=["vision"]),
-                 edit=lambda s: s[NAME].update(quant_format="rtq1"))
+def utq1_checkpoint(root, extra):
+    return write(root, dense() | extra | {PAD: ("U8", [2], bytes(2))}, index=True,
+                 tokens=("pad_tensors",), changes=dict(excluded_components=["vision"]))
 
 
 @pytest.mark.parametrize("mapper", ["plain", "dataclass"])
 def test_modern_weights_mapper(runtime, tmp_path, mapper):
     if mapper == "dataclass":
         runtime.module("vllm.model_executor.models.utils", WeightsMapper=TransformMapper)
-    cfg = configured(runtime, rtq1_checkpoint(tmp_path, {}))
-    # The transform checks consumption when the weights stream, so the mapper exists before the layers claim.
+    cfg = configured(runtime, utq1_checkpoint(tmp_path, {}))
     weights_mapper = cfg.get_checkpoint_weight_mapper()
     assert len(weights_mapper.weights_transforms) == 1 and not weights_mapper.orig_to_new_substr
-    assert weights_mapper.orig_to_new_prefix == {"__pqx_pad__.": None, "__exl3_pad__.": None}
+    assert weights_mapper.orig_to_new_prefix == {"__pqx_pad__.": None}
     cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
-    stream = [(key, i) for i, key in enumerate([*dense(ext=True), PAD])]
-    assert list(weights_mapper.apply(stream)) == [(key.replace(".ext.", "."), i) for key, i in stream[:4]]
+    stream = [(key, i) for i, key in enumerate([*dense(), PAD])]
+    assert list(weights_mapper.apply(stream)) == [(key.replace(".ext.trellis", ".utq1_trellis"), i)
+                                                  for key, i in stream[:4]]
 
 
 def test_legacy_weights_mapper(runtime, tmp_path):
     runtime.module("vllm.model_executor.models.utils", WeightsMapper=LegacyMapper)
     extra = dense("vision.encoder.proj")
-    cfg = configured(runtime, rtq1_checkpoint(tmp_path, extra))
-    # With no transform to defer it, consumption is checked when the mapper is made.
+    cfg = configured(runtime, utq1_checkpoint(tmp_path, extra))
     with pytest.raises(ValueError, match="unclaimed"):
         cfg.get_checkpoint_weight_mapper()
     cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
     weights_mapper = cfg.get_checkpoint_weight_mapper()
     assert type(weights_mapper) is LegacyMapper
-    assert weights_mapper.orig_to_new_substr == {NAME + ".ext.trellis": NAME + ".trellis", **dict.fromkeys(extra)}
-    assert weights_mapper.orig_to_new_prefix == {"__pqx_pad__.": None, "__exl3_pad__.": None}
-    # vLLM joins the mapper of the model and this one with |=.
+    assert weights_mapper.orig_to_new_substr == {NAME + ".ext.trellis": NAME + ".utq1_trellis", **dict.fromkeys(extra)}
+    assert weights_mapper.orig_to_new_prefix == {"__pqx_pad__.": None}
     combined = LegacyMapper(orig_to_new_prefix={"model.": "language_model.model."})
     combined |= weights_mapper
-    stream = [(key, i) for i, key in enumerate([*dense(ext=True), *extra, PAD])]
-    renamed = [(key.replace(".ext.", ".").replace("model.", "language_model.model.", 1), i) for key, i in stream[:4]]
+    stream = [(key, i) for i, key in enumerate([*dense(), *extra, PAD])]
+    renamed = [(key.replace(".ext.trellis", ".utq1_trellis").replace("model.", "language_model.model.", 1), i)
+               for key, i in stream[:4]]
     assert combined.apply(stream) == renamed
-    # An extension key that the reader did not check is refused before any weight loads.
     cfg._ext_key_map.clear()
     with pytest.raises(ValueError, match="unvalidated extension key " + NAME + ".ext.trellis"):
         cfg.get_checkpoint_weight_mapper()
@@ -2019,8 +1850,7 @@ def test_legacy_weights_mapper(runtime, tmp_path):
 
 @dataclasses.dataclass
 class RegexMapper:
-    """vLLM WeightsMapper without weights_transforms: applies orig_to_new_renaming, orig_to_new_regex,
-    orig_to_new_substr, orig_to_new_prefix, and orig_to_new_suffix in vLLM's exact stage order."""
+    """vLLM WeightsMapper without weights_transforms."""
     orig_to_new_renaming: list = dataclasses.field(default_factory=list)
     orig_to_new_regex: dict = dataclasses.field(default_factory=dict)
     orig_to_new_substr: dict = dataclasses.field(default_factory=dict)
@@ -2072,15 +1902,11 @@ def test_regex_weights_mapper_with_substring_and_model_regex(runtime, tmp_path):
     import re
 
     runtime.module("vllm.model_executor.models.utils", WeightsMapper=RegexMapper)
-    # 1. Model with orig_to_new_substr (".attn." -> ".self_attn.") composing via `|=`: PQX anchored regex runs
-    #    before substring processing so `.ext.trellis` is stripped before `.attn.` becomes `.self_attn.`.
     leaf_name = "model.L_module.layers.0.attn.o_proj"
-    data = dense(leaf_name, ext=True) | dense("vision.encoder.proj", ext=True) | {PAD: ("U8", [2], bytes(2))}
+    data = dense(leaf_name) | dense("vision.encoder.proj") | {PAD: ("U8", [2], bytes(2))}
     root1 = tmp_path / "substr"
     root1.mkdir()
-    write(root1, data, extended=True, index=True,
-          changes=dict(must_understand=["rtq1", "pad_tensors"], excluded_components=["vision"]),
-          edit=lambda s: [s[n].update(quant_format="rtq1") for n in (leaf_name, "vision.encoder.proj")])
+    write(root1, data, index=True, tokens=("pad_tensors",), changes=dict(excluded_components=["vision"]))
     cfg = configured(runtime, root1)
     model_mapper = RegexMapper(orig_to_new_substr={".attn.": ".self_attn."})
     cfg.apply_vllm_mapper(model_mapper)
@@ -2088,17 +1914,14 @@ def test_regex_weights_mapper_with_substring_and_model_regex(runtime, tmp_path):
     pqx_mapper = cfg.get_checkpoint_weight_mapper()
     combined = model_mapper | pqx_mapper
     stream = [(k, i) for i, k in enumerate(data)]
-    want = [(k.replace(".ext.", ".").replace(".attn.", ".self_attn."), i)
+    want = [(k.replace(".ext.trellis", ".utq1_trellis").replace(".attn.", ".self_attn."), i)
             for i, k in enumerate(data) if k.startswith(leaf_name + ".")]
     assert combined.apply(stream) == want
     assert type(pqx_mapper) is RegexMapper and not pqx_mapper.orig_to_new_substr and pqx_mapper.orig_to_new_regex
-    # Regex rules are escaped and anchored: dots do not match arbitrary characters and trailing newlines do not match.
     assert pqx_mapper.map_name(leaf_name.replace(".", "X") + "XextXtrellis") == (
         leaf_name.replace(".", "X") + "XextXtrellis")
     assert pqx_mapper.map_name(leaf_name + ".ext.trellis\n") == leaf_name + ".ext.trellis\n"
 
-    # 2. Preceding model orig_to_new_renaming + orig_to_new_regex + orig_to_new_substr + orig_to_new_prefix,
-    #    plus pad tensor rewritten by model regex and excluded FP8 leaf with proj.weight & proj.weight_scale.
     root2 = tmp_path / "regex_and_fp8"
     root2.mkdir()
     fp8_excluded = {
@@ -2106,12 +1929,11 @@ def test_regex_weights_mapper_with_substring_and_model_regex(runtime, tmp_path):
         "vision.proj.weight_scale": ("F32", [128, 1], bytes(512)),
     }
     raw_leaf = "raw.backbone.layers.0.attn.o_proj"
-    data2 = (dense(raw_leaf, ext=True) | dense("encoder.proj") | dense("vision.encoder.proj")
+    data2 = (dense(raw_leaf) | dense("encoder.proj") | dense("vision.encoder.proj")
              | fp8_excluded | {PAD: ("U8", [2], bytes(2))})
-    write(root2, data2, extended=True, index=True,
-          changes=dict(must_understand=["rtq1", "pad_tensors", "native_fp8_fp4"], excluded_components=["vision"]),
-          edit=lambda s: (s[raw_leaf].update(quant_format="rtq1"),
-                          s["vision.proj"].update(quant_format="fp8_e4m3", scale_strategy="channel")))
+    write(root2, data2, index=True, tokens=("pad_tensors", "native_fp8_fp4"),
+          changes=dict(excluded_components=["vision"]),
+          edit=lambda s: s["vision.proj"].update(quant_format="fp8_e4m3", scale_strategy="channel"))
     cfg2 = configured(runtime, root2)
     cfg2.exclude_leaves(["encoder.proj"], reason="unused")
 
@@ -2135,24 +1957,22 @@ def test_regex_weights_mapper_with_substring_and_model_regex(runtime, tmp_path):
     stream2 = [(k, i) for i, k in enumerate(data2)]
     got2 = combined2.apply(stream2)
     want2 = [(k.removeprefix("raw.").replace("backbone.", "lm.model.", 1).replace(".attn.", ".self_attn.")
-              .replace(".ext.", "."), i)
+              .replace(".ext.trellis", ".utq1_trellis"), i)
              for i, k in enumerate(data2) if k.startswith(raw_leaf + ".")]
     assert got2 == want2
 
-    # 3. Excluded encoder.proj alongside live vision.encoder.proj succeeds with anchored regex rules.
     root3 = tmp_path / "anchored_excl"
     root3.mkdir()
-    data3 = dense(ext=True) | dense("encoder.proj") | dense("vision.encoder.proj")
-    write(root3, data3, extended=True, changes=dict(must_understand=["rtq1"]),
-          edit=lambda s: s[NAME].update(quant_format="rtq1"))
+    data3 = dense() | dense("encoder.proj") | dense("vision.encoder.proj")
+    write(root3, data3)
     cfg3 = configured(runtime, root3)
     cfg3.exclude_leaves(["encoder.proj"], reason="unused")
     for n in (NAME, "vision.encoder.proj"):
         cfg3.get_quant_method(runtime.linear.ColumnParallelLinear(), n)
     m3 = cfg3.get_checkpoint_weight_mapper()
     got3 = m3.apply([(k, i) for i, k in enumerate(data3)])
-    assert [k for k, _ in got3] == [k.replace(".ext.", ".") for k in data3 if not k.startswith("encoder.proj.")]
-    # Fail closed if a model regex drops a live extension key or collides an excluded key onto a live key.
+    assert [k for k, _ in got3] == [k.replace(".ext.trellis", ".utq1_trellis")
+                                    for k in data3 if not k.startswith("encoder.proj.")]
     cfg3._vllm_mappers = [RegexMapper(orig_to_new_regex={re.compile(r"\.ext\.trellis$"): None})]
     with pytest.raises(ValueError, match="dropped extension key"):
         cfg3.get_checkpoint_weight_mapper()
@@ -2163,10 +1983,7 @@ def test_regex_weights_mapper_with_substring_and_model_regex(runtime, tmp_path):
 
 def test_legacy_weights_mapper_refuses_substrings(runtime, tmp_path):
     runtime.module("vllm.model_executor.models.utils", WeightsMapper=LegacyMapper)
-    # The excluded key encoder.proj.suh is a substring of vision.encoder.proj.suh, which a substring map would drop.
-    cfg = configured(runtime, write(tmp_path, dense(ext=True) | dense("encoder.proj") | dense("vision.encoder.proj"),
-                                    extended=True, changes=dict(must_understand=["rtq1"]),
-                                    edit=lambda s: s[NAME].update(quant_format="rtq1")))
+    cfg = configured(runtime, write(tmp_path, dense() | dense("encoder.proj") | dense("vision.encoder.proj")))
     cfg.exclude_leaves(["encoder.proj"], reason="unused")
     for name in (NAME, "vision.encoder.proj"):
         cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), name)

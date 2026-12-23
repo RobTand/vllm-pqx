@@ -5,10 +5,10 @@ from dataclasses import dataclass
 from functools import cache
 
 from ._runtime import get_ext
-from .spec_ext import CODEBOOK, SIDECAR_NGRAM, TILE, _unique, is_pad_key, read_header, require
+from .spec_ext import RING_CODEBOOK, SIDECAR_NGRAM, TILE, _unique, is_pad_key, read_header, require
 
 NGRAM_FORMAT_VERSION = "1"
-NGRAM_FORMAT_NAMES = ("exl3_ngram_trellis", "pqx_ngram_trellis")
+NGRAM_FORMAT_NAMES = ("pqx_ngram_trellis", "exl3_ngram_trellis")
 EMBED_GROUP_DIM = 256
 DEDUP_MIN_TOKENS = 16
 PLE_MIN_DIM = 16
@@ -93,11 +93,11 @@ class PleSidecarSpec:
 
 def validate_ple_sidecar_header(metadata, ordered_tensors, *, require_strict_format=False):
     """Use physical order. Check head ranges again when the loader supplies their values."""
+    _ = require_strict_format
     require(isinstance(metadata, dict) and all(isinstance(v, str) for v in metadata.values()),
             "invalid __metadata__")
-    formats = NGRAM_FORMAT_NAMES[:1] if require_strict_format else NGRAM_FORMAT_NAMES
-    require(metadata.get("format") in formats, "invalid PLE format")
-    for key, value in (("version", NGRAM_FORMAT_VERSION), ("codebook", CODEBOOK), ("source", "")):
+    require(metadata.get("format") in NGRAM_FORMAT_NAMES, "invalid PLE format")
+    for key, value in (("version", NGRAM_FORMAT_VERSION), ("codebook", RING_CODEBOOK), ("source", "")):
         require(metadata.get(key) == value, f"invalid PLE {key}")
 
     def number(key):

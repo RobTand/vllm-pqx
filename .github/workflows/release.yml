@@ -81,10 +81,40 @@ jobs:
         run: |
           set -euo pipefail
           python -I - <<'PY'
-          import glob, tarfile, zipfile
+          import glob, re, tarfile, zipfile
           from email import policy
           from email.parser import BytesParser
           from pathlib import Path
+
+          FORBIDDEN = re.compile("|".join((
+              "Turbo" + "derp",
+              "Adel " + "Johar",
+              "rocm_wmma_" + "gemm",
+              "exllama" + "v3",
+              "THIRD_PARTY_" + "NOTICES",
+          )), re.I)
+          MIT_BODY = (
+              "Permission is hereby granted, free of charge, to any person obtaining a copy "
+              'of this software and associated documentation files (the "Software"), to deal '
+              "in the Software without restriction, including without limitation the rights "
+              "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell "
+              "copies of the Software, and to permit persons to whom the Software is "
+              "furnished to do so, subject to the following conditions: "
+              "The above copyright notice and this permission notice shall be included in all "
+              "copies or substantial portions of the Software. "
+              'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR '
+              "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, "
+              "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE "
+              "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER "
+              "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, "
+              "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+              "SOFTWARE."
+          )
+
+          lic_text = Path("LICENSE").read_text(encoding="utf-8")
+          assert "MIT License" in lic_text and "Copyright (c) 2026 PrismaQuant Contributors" in lic_text
+          assert " ".join(lic_text.split()).count(MIT_BODY) == 1
+          assert not FORBIDDEN.search(lic_text)
 
           sdists = sorted(glob.glob("dist/*.tar.gz"))
           wheels = sorted(glob.glob("dist/*.whl"))
@@ -92,11 +122,19 @@ jobs:
 
           with tarfile.open(sdists[0], "r:gz") as tf:
               names = tf.getnames()
-          for suffix in ("/LICENSE", "/THIRD_PARTY_NOTICES.md", "/README.md", "/pyproject.toml"):
-              assert any(n.endswith(suffix) for n in names), f"sdist missing {suffix}"
+              for suffix in ("/LICENSE", "/README.md", "/pyproject.toml"):
+                  assert any(n.endswith(suffix) for n in names), f"sdist missing {suffix}"
+              for item in tf.getmembers():
+                  assert not FORBIDDEN.search(item.name), f"forbidden sdist member {item.name}"
+                  if item.isfile():
+                      data = tf.extractfile(item).read()
+                      assert not FORBIDDEN.search(data.decode("utf-8", "replace")), f"forbidden text in {item.name}"
 
           with zipfile.ZipFile(wheels[0]) as whl:
               members = whl.namelist()
+              for name in members:
+                  assert not FORBIDDEN.search(name), f"forbidden wheel member {name}"
+                  assert not FORBIDDEN.search(whl.read(name).decode("utf-8", "replace")), f"forbidden text in {name}"
               infos = sorted({n.split("/")[0] for n in members if n.split("/")[0].endswith(".dist-info")})
               assert len(infos) == 1 and infos[0].startswith("vllm_pqx-"), infos
               info = infos[0]
@@ -106,8 +144,9 @@ jobs:
               lic_expr = [v.strip() for v in (headers.get_all("License-Expression") or [])]
               assert lic_expr == ["MIT"], lic_expr
               assert b"pqx = vllm_pqx:register" in whl.read(f"{info}/entry_points.txt").splitlines()
-              for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
-                  assert whl.read(f"{info}/licenses/{name}") == Path(name).read_bytes(), name
+              license_members = sorted(n for n in members if n.startswith(f"{info}/licenses/"))
+              assert license_members == [f"{info}/licenses/LICENSE"], license_members
+              assert whl.read(f"{info}/licenses/LICENSE") == Path("LICENSE").read_bytes()
           print("wheel and sdist audit: ok")
           PY
 
@@ -197,7 +236,7 @@ jobs:
           assert callable(entries[0].load())
           assert rc.UTQ1_RUNTIME_CONTRACT["schema"] == "vllm_pqx.utq1_runtime_contract.v1"
           assert rc.UTQ1_RUNTIME_CONTRACT["abi_version"] == 1
-          blocked = {"torch", "vllm", "pqx_ext", "pqx_moe_ext", "exllamav3", "exllamav3_ext", "optionb_moe_ext"}
+          blocked = {"torch", "vllm", "pqx_ext"}
           assert not (blocked & set(sys.modules)), sorted(blocked & set(sys.modules))
           print("Verified installed wheel:", where)
           PY
