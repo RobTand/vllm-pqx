@@ -5,7 +5,7 @@ checkpoint can hold three weight formats, and each layer or expert can use its o
 
 | Weight format | Bits per weight | Kernels |
 |---|---|---|
-| `utq1`, a cubic trellis codec | 1 to 7 in half steps, and 8 | `pqx_ext._utq` |
+| **URTQ** (wire token `utq1`), an unrotated cubic trellis codec | 1 to 7 in half steps, and 8 | `pqx_ext._utq` |
 | `fp8_e4m3`, native FP8 with channel or 128 x 128 block scales | 8 | `pqx_ext.native_fp`, or a stock vLLM method for channel scales |
 | `bf16` | 16 | PyTorch, or `pqx_ext.native_fp` for a routed expert |
 
@@ -41,11 +41,11 @@ The checkpoint declares `quant_method: "pqx"`, so no `--quantization` option is 
 
 ## Supported layouts and limits
 
-- UTQ1 serves dense, stacked, output-head and routed-expert layers, including
+- **URTQ** (wire format `utq1`) serves dense, stacked, output-head and routed-expert layers, including
   per-expert mixed rates (`per_expert_mixed_k`) and split gate/up rates
   (`split_gate_up_k`). The dimensions of each tensor-parallel shard must be multiples
-  of 16. `pqx_ext` must have native UTQ1 code for the GPU (`sm_80`, `sm_86`, `sm_89`,
-  `sm_90`, `sm_120`, `sm_121a`, `gfx1201`, `gfx1151` or `gfx1100`). A UTQ1 dense leaf
+  of 16. `pqx_ext` must have native URTQ (`utq1`) code for the GPU (`sm_80`, `sm_86`, `sm_89`,
+  `sm_90`, `sm_120`, `sm_121a`, `gfx1201`, `gfx1151` or `gfx1100`). A URTQ dense leaf
   can declare fewer activation bits for prefill (`per_leaf_activation_precision_v2`).
 - Native FP8 E4M3 serves eager and with `torch.compile`. Decode runs A16 activations.
   Prefill can run A8 with channel scales on hardware that has FP8 matrix units, and it
@@ -53,11 +53,11 @@ The checkpoint declares `quant_method: "pqx"`, so no `--quantization` option is 
   block-scale leaf needs `pqx_ext` with `native_fp`.
 - An output head and a routed expert always run A16 activations. A lower declaration
   stops the load. On `gfx1201`, an FP8 output head needs `pqx_ext` with `native_fp`.
-- One MoE layer can mix UTQ1, native FP8 and BF16 experts. The layers of a model share
+- One MoE layer can mix URTQ, native FP8 and BF16 experts. The layers of a model share
   one workspace. CUDA/HIP graph capture cannot hold the prefill of native experts or
   an expert that has different formats in its roles.
 - PQX v1.0 has no FP4 or MX weight format. NVFP4 (`nvfp4`) and `iu4` are activation
-  formats of UTQ1 prefill.
+  formats of URTQ prefill.
 - Rotated native layers apply the Hadamard transforms on the specified sides.
 - Token embeddings support ring quantization. The reader validates n-gram (PLE)
   sidecars (`pqx_ngram_trellis`, with wire-reader compatibility for existing
@@ -86,7 +86,7 @@ On plugin registration (`vllm_pqx:register`), `vllm-pqx` automatically wires:
 - Built-in PLE sidecar binding (`ngram_embedding.safetensors`) with companion
   validation and async double-buffered gather/decode.
 - Built-in `Qwen4ExpMTP` speculative decoding (`PqxQwen4ExpMTP`) supporting both
-  UTQ1-quantized and BF16 MTP draft weights with CUDA/HIP graphs. Checkpoints that
+  URTQ-quantized and BF16 MTP draft weights with CUDA/HIP graphs. Checkpoints that
   bundle `mtp.*` weights incur `0 B` VRAM overhead when speculative decoding is not
   requested; enable it with:
   ```bash
