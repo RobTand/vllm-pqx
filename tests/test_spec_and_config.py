@@ -1347,7 +1347,7 @@ def test_json_large_integers(fast_json):
 @pytest.mark.parametrize("encode", ["str", "utf-8"])
 def test_json_duplicate_before_deep_nesting(fast_json, encode):
     depth = sys.getrecursionlimit() + 50
-    while depth <= 131072:
+    while depth <= 1 << 20:
         deep = "[" * depth + "]" * depth
         try:
             json.loads(deep)
