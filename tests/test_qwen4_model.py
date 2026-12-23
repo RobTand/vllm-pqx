@@ -1,0 +1,512 @@
+"""CPU unit tests for clean-room Qwen4 registration, ROCm aliasing, and native pqx-1.0 model loading."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch import nn
+
+from _checkpoint import MODEL
+from _qwen4 import SMALL_TEXT_CONFIG, fake_ngram_ext, write_native_qwen4_checkpoint
+import vllm_pqx
+from vllm_pqx import qwen4_model as qm, qwen4_ple as ple, qwen4_tiering as tiering, spec, stacked_linear
+
+GB = 1 << 30
+
+
+def _read_shard_weights(path):
+    from safetensors.torch import load_file
+    return list(load_file(str(path)).items())
+
+
+def _install_fake_qwen4_backend(runtime, *, backend="nvidia", amd_seven_arg=False,
+                                fused_ple_kv=True, use_amd_ops=False):
+    """Build faithful minimal upstream vllm.models.qwen4_exp.{backend}.{model,ple_layer} stubs."""
+    class FakeLinear(runtime.linear.ColumnParallelLinear):
+        def __init__(self, in_f, out_f, *, quant_config=None, prefix=""):
+            super().__init__()
+            self.quant_method = quant_config.get_quant_method(self, prefix) if quant_config else None
+            if isinstance(self.quant_method, runtime.method):
+                for name in ("utq1_trellis", "su", "sv"):
+                    self.register_parameter(name, nn.Parameter(torch.zeros(1), requires_grad=False))
+            else:
+                self.weight = nn.Parameter(torch.zeros(out_f, in_f, dtype=torch.bfloat16))
+            self.loaded_shard_ids = {}
+
+    class FakeMerged(runtime.linear.MergedColumnParallelLinear):
+        def __init__(self, in_f, out_f, *, quant_config=None, prefix=""):
+            super().__init__()
+            self.quant_method = quant_config.get_quant_method(self, prefix) if quant_config else None
+            self.weight = nn.Parameter(torch.zeros(out_f, in_f, dtype=torch.bfloat16))
+            self.loaded_shard_ids = {}
+
+    class FakeVocab(runtime.embedding):
+        def __init__(self, num_embeddings, embedding_dim, *, quant_config=None, prefix="", **_kw):
+            super().__init__()
+            self.embedding_dim = embedding_dim
+            self.weight = nn.Parameter(torch.zeros(num_embeddings, embedding_dim, dtype=torch.bfloat16))
+            if quant_config is not None:
+                self.quant_method = quant_config.get_quant_method(self, prefix)
+
+        def forward(self, input_ids):
+            return torch.nn.functional.embedding(input_ids, self.weight)
+
+    class FakeHead(runtime.head):
+        def __init__(self, num_embeddings, embedding_dim, *args, quant_config=None, prefix="", **_kw):
+            super().__init__()
+            self.org_vocab_size = self.num_embeddings = num_embeddings
+            self.embedding_dim = embedding_dim
+            self.received_quant_config = quant_config
+            self.quant_method = quant_config.get_quant_method(self, prefix) if quant_config else None
+            if isinstance(self.quant_method, runtime.method):
+                for name in ("utq1_trellis", "su", "sv"):
+                    self.register_parameter(name, nn.Parameter(torch.zeros(1), requires_grad=False))
+            else:
+                self.weight = nn.Parameter(torch.zeros(num_embeddings, embedding_dim, dtype=torch.bfloat16))
+
+    class FakeNGram(nn.Module):
+        if backend == "nvidia":
+            def compute_ngram_ids(self, input_ids, query_start_loc, ngram_context, output=None):
+                ids = self.ngram_embedding.ngram_ids_cpu(
+                    input_ids.cpu(), query_start_loc.cpu(), ngram_context.cpu(), eos_token=self.eos_token_id
+                ).to(input_ids.device)
+                if output is not None:
+                    output.copy_(ids)
+                    return output
+                return ids
+
+    ple_mod = runtime.module(f"vllm.models.qwen4_exp.{backend}.ple_layer", Qwen4ExpNGramEmbedding=FakeNGram)
+
+    class FakeRegistry:
+        @staticmethod
+        def register_processor(*_a, **_kw):
+            return lambda cls: cls
+
+    class BaseCausalLM(nn.Module):
+        hf_to_vllm_mapper = runtime.mapper({"model.language_model.": "model."})
+
+        def __init__(self, *, vllm_config, prefix=""):
+            super().__init__()
+            cfg = vllm_config.model_config.hf_text_config
+            qcfg = vllm_config.quant_config
+            p = f"{prefix}." if prefix else ""
+            self.model = nn.Module()
+            self.model.embed_tokens = model_mod.VocabParallelEmbedding(
+                cfg.vocab_size, cfg.hidden_size, quant_config=None, prefix=f"{p}model.embed_tokens",
+            )
+            self.model.layers = nn.ModuleList([nn.Module(), nn.Module(), nn.Module()])
+
+            # Layer 0: GDN auxiliary tensors + in_proj_ba + HC stacked raw.
+            l0 = self.model.layers[0]
+            l0.linear_attn = nn.Module()
+            l0.linear_attn.A_log = nn.Parameter(torch.zeros(cfg.linear_num_value_heads, dtype=torch.bfloat16))
+            l0.linear_attn.dt_bias = nn.Parameter(torch.zeros(cfg.linear_num_value_heads, dtype=torch.bfloat16))
+            l0.linear_attn.in_proj_ba = FakeMerged(
+                cfg.hidden_size, 2 * cfg.linear_num_value_heads,
+                quant_config=qcfg, prefix=f"{p}model.layers.0.linear_attn.in_proj_ba",
+            )
+            l0.attn_hyper_connection = nn.Module()
+            l0.attn_hyper_connection.input_mix_weight_down_block_inject = FakeMerged(
+                cfg.hidden_size * cfg.hc_count, cfg.hc_lowrank + cfg.hc_count,
+                quant_config=None, prefix=f"{p}model.layers.0.attn_hyper_connection.input_mix_weight_down_block_inject",
+            )
+
+            # Layer 1: GDN auxiliary tensors + PLE layer.
+            l1 = self.model.layers[1]
+            l1.linear_attn = nn.Module()
+            l1.linear_attn.A_log = nn.Parameter(torch.zeros(cfg.linear_num_value_heads, dtype=torch.bfloat16))
+            l1.linear_attn.dt_bias = nn.Parameter(torch.zeros(cfg.linear_num_value_heads, dtype=torch.bfloat16))
+            l1.ple = nn.Module()
+            if fused_ple_kv:
+                l1.ple.kv_proj = FakeMerged(
+                    cfg.ple_embed_dim, 2 * cfg.hidden_size,
+                    quant_config=qcfg, prefix=f"{p}model.layers.1.ple.kv_proj",
+                )
+            else:
+                l1.ple.key_proj = FakeLinear(
+                    cfg.ple_embed_dim, cfg.hidden_size,
+                    quant_config=qcfg, prefix=f"{p}model.layers.1.ple.key_proj",
+                )
+                l1.ple.value_proj = FakeLinear(
+                    cfg.ple_embed_dim, cfg.hidden_size,
+                    quant_config=qcfg, prefix=f"{p}model.layers.1.ple.value_proj",
+                )
+            ple_prefix = f"{p}model.layers.1.ple.ple_embedding"
+            if backend == "amd" and amd_seven_arg:
+                l1.ple.ple_embedding = ple_mod.Qwen4ExpNGramEmbedding(
+                    cfg, cfg.ple_embed_dim, 0, 64, 8, ple_prefix, "ple_layer_0",
+                )
+            elif backend == "amd":
+                l1.ple.ple_embedding = ple_mod.Qwen4ExpNGramEmbedding(
+                    cfg, cfg.ple_embed_dim, 0, 64, ple_prefix, "ple_layer_0",
+                )
+            else:
+                l1.ple.ple_embedding = ple_mod.Qwen4ExpNGramEmbedding(
+                    cfg, cfg.ple_embed_dim, 0, 64, prefix=ple_prefix, quant_config=qcfg,
+                )
+
+            # Layer 2: quantized dense linear.
+            l2 = self.model.layers[2]
+            l2.self_attn = nn.Module()
+            l2.self_attn.q_proj = FakeLinear(
+                128, 128, quant_config=qcfg, prefix=f"{p}model.layers.2.self_attn.q_proj",
+            )
+
+            # LM head: intentionally omit quant_config on AMD to test injection.
+            if backend == "amd":
+                self.lm_head = model_mod.ParallelLMHead(128, 128, prefix=f"{p}lm_head")
+            else:
+                self.lm_head = model_mod.ParallelLMHead(128, 128, quant_config=qcfg, prefix=f"{p}lm_head")
+
+            self._qcfg = qcfg
+            self._prefix = p
+
+        def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
+            emb = self.model.embed_tokens(input_ids)
+            ple_mod_inst = self.model.layers[1].ple.ple_embedding
+            qsl, ctx = kwargs["query_start_loc"], kwargs["ngram_context"]
+            ple_out = ple_mod_inst(input_ids, qsl, ctx)
+            return emb, ple_out
+
+        def load_weights(self, weights):
+            loaded = set()
+            qcfg = self._qcfg
+            p = self._prefix
+            for key, tensor in weights:
+                leaf_name, suffix = spec.split_tensor_key(key)
+                leaf = qcfg._raw_leaves[leaf_name]
+                if leaf.quant_format == "utq1":
+                    dest_suffix = "utq1_trellis" if suffix in ("ext.trellis", "trellis") else suffix
+                    qcfg.record_write(key, f"{leaf.name}.{dest_suffix}")
+                    loaded.add(f"{leaf.name}.{dest_suffix}")
+                elif leaf_name.endswith(".in_proj_b"):
+                    mod = self.get_submodule("model.layers.0.linear_attn.in_proj_ba")
+                    mod.loaded_shard_ids.setdefault("weight", set()).add(0)
+                    loaded.add(f"{p}model.layers.0.linear_attn.in_proj_ba.weight")
+                elif leaf_name.endswith(".in_proj_a"):
+                    mod = self.get_submodule("model.layers.0.linear_attn.in_proj_ba")
+                    mod.loaded_shard_ids.setdefault("weight", set()).add(1)
+                    loaded.add(f"{p}model.layers.0.linear_attn.in_proj_ba.weight")
+                elif leaf_name.endswith(".input_mix_weight_down"):
+                    mod = self.get_submodule("model.layers.0.attn_hyper_connection.input_mix_weight_down_block_inject")
+                    mod.loaded_shard_ids.setdefault("weight", set()).add(0)
+                    loaded.add(f"{p}model.layers.0.attn_hyper_connection.input_mix_weight_down_block_inject.weight")
+                elif leaf_name.endswith(".block_inject_weight"):
+                    mod = self.get_submodule("model.layers.0.attn_hyper_connection.input_mix_weight_down_block_inject")
+                    mod.loaded_shard_ids.setdefault("weight", set()).add(1)
+                    loaded.add(f"{p}model.layers.0.attn_hyper_connection.input_mix_weight_down_block_inject.weight")
+                elif leaf_name.endswith(".key_proj") and fused_ple_kv:
+                    mod = self.get_submodule("model.layers.1.ple.kv_proj")
+                    mod.loaded_shard_ids.setdefault("weight", set()).add(0)
+                    loaded.add(f"{p}model.layers.1.ple.kv_proj.weight")
+                elif leaf_name.endswith(".value_proj") and fused_ple_kv:
+                    mod = self.get_submodule("model.layers.1.ple.kv_proj")
+                    mod.loaded_shard_ids.setdefault("weight", set()).add(1)
+                    loaded.add(f"{p}model.layers.1.ple.kv_proj.weight")
+                else:
+                    dest = leaf.name + key[len(leaf.raw_name):]
+                    mod_path, _, param_name = dest.rpartition(".")
+                    mod = self.get_submodule(mod_path.removeprefix(p)) if mod_path.removeprefix(p) else self
+                    getattr(mod, param_name).data.copy_(tensor)
+                    loaded.add(dest)
+            return loaded
+
+    class BaseCondGen(nn.Module):
+        hf_to_vllm_mapper = runtime.mapper({
+            "model.language_model.": "language_model.model.",
+            "lm_head.": "language_model.lm_head.",
+        })
+
+        def __init__(self, *, vllm_config, prefix=""):
+            super().__init__()
+            self.language_model = BaseCausalLM(vllm_config=vllm_config, prefix="language_model")
+
+        def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
+            return self.language_model(input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs)
+
+        def load_weights(self, weights):
+            return self.language_model.load_weights(weights)
+
+    model_mod = runtime.module(
+        f"vllm.models.qwen4_exp.{backend}.model",
+        VocabParallelEmbedding=FakeVocab,
+        ParallelLMHead=FakeHead,
+        Qwen4ExpForCausalLM=BaseCausalLM,
+        Qwen4ExpForConditionalGeneration=BaseCondGen,
+        MULTIMODAL_REGISTRY=FakeRegistry,
+        Qwen3VLMultiModalProcessor=object,
+        Qwen4ExpProcessingInfo=object,
+        Qwen3VLDummyInputsBuilder=object,
+    )
+    if use_amd_ops:
+        assert backend == "amd"
+    return model_mod, ple_mod
+
+
+def test_cold_import_is_torch_and_vllm_free():
+    code = """
+import sys
+import vllm_pqx
+assert callable(vllm_pqx.register)
+blocked = {"torch", "vllm", "pqx_ext", "numpy", "safetensors"}
+assert not blocked & set(sys.modules), blocked & set(sys.modules)
+"""
+    src = Path(__file__).resolve().parents[1] / "src"
+    subprocess.run([sys.executable, "-B", "-S", "-c", code], check=True,
+                   env={**os.environ, "PYTHONPATH": str(src)})
+
+
+def test_register_wires_qwen4_cuda_and_rocm_aliases(runtime, monkeypatch):
+    monkeypatch.setattr(spec, "_AUXILIARY_GROUPS", {})
+    monkeypatch.setattr(stacked_linear, "_REGISTRY", {})
+
+    # Simulate stock vllm-rocm with qwen4_exp registered but qwen4_moe missing.
+    class FakeQwen4ExpConfig:
+        model_type = "qwen4_exp"
+
+    class FakeQwen4ExpTextConfig:
+        model_type = "qwen4_exp_text"
+
+    cfg_registry = {"qwen4_exp": FakeQwen4ExpConfig, "qwen4_exp_text": FakeQwen4ExpTextConfig}
+    registered_auto = {}
+
+    class FakeAutoConfig:
+        @staticmethod
+        def register(model_type, cls, exist_ok=False):
+            assert exist_ok is True and cls.model_type == model_type
+            registered_auto[model_type] = cls
+
+    runtime.module("vllm.transformers_utils.config", _CONFIG_REGISTRY=cfg_registry)
+    runtime.module("vllm.transformers_utils.configs.qwen4_exp",
+                   Qwen4ExpConfig=FakeQwen4ExpConfig, Qwen4ExpTextConfig=FakeQwen4ExpTextConfig)
+    monkeypatch.setitem(sys.modules, "transformers",
+                        SimpleNamespace(CONFIG_MAPPING={}, AutoConfig=FakeAutoConfig))
+
+    registered_models = []
+    sys.modules["vllm"].ModelRegistry = SimpleNamespace(
+        register_model=lambda arch, target: registered_models.append((arch, target))
+    )
+    runtime.module(
+        "vllm.platforms",
+        current_platform=SimpleNamespace(is_rocm=lambda: True, is_cuda=lambda: False, is_cuda_alike=lambda: True),
+    )
+
+    vllm_pqx.register()
+    vllm_pqx.register()  # Idempotent.
+
+    assert runtime.registered == [("pqx", runtime.config)]
+    assert len(spec._AUXILIARY_GROUPS) == 30
+    assert "model.language_model.layers.0.linear_attn" in spec._AUXILIARY_GROUPS
+    assert "model.language_model.layers.3.linear_attn" not in spec._AUXILIARY_GROUPS
+    assert stacked_linear._REGISTRY[qm.QSA] == qm.make_qsa_stacked_spec()
+    assert cfg_registry["qwen4_moe"] is FakeQwen4ExpConfig
+    assert cfg_registry["qwen4_moe_text"] is FakeQwen4ExpTextConfig
+    assert set(registered_auto) == {"qwen4_moe", "qwen4_moe_text"}
+    assert registered_models == [
+        ("Qwen4MoeForConditionalGeneration", "vllm_pqx.qwen4_model:PqxQwen4ExpForConditionalGeneration"),
+        ("Qwen4ExpForConditionalGeneration", "vllm_pqx.qwen4_model:PqxQwen4ExpForConditionalGeneration"),
+        ("Qwen4ExpForCausalLM", "vllm_pqx.qwen4_model:PqxQwen4ExpForCausalLM"),
+    ]
+
+
+def test_backend_selection_and_fail_closed(runtime, monkeypatch):
+    qm.build_qwen4_model_classes.cache_clear()
+    for flags, expected in (
+        (dict(is_rocm=lambda: True, is_xpu=lambda: False, is_tpu=lambda: False), "amd"),
+        (dict(is_rocm=lambda: False, is_xpu=lambda: False, is_tpu=lambda: False), "nvidia"),
+    ):
+        runtime.module("vllm.platforms", current_platform=SimpleNamespace(**flags))
+        assert qm._qwen4_backend() == expected
+
+    for bad in (dict(is_xpu=lambda: True), dict(is_tpu=lambda: True)):
+        runtime.module("vllm.platforms", current_platform=SimpleNamespace(**bad))
+        with pytest.raises(NotImplementedError, match="CUDA and ROCm only"):
+            qm._qwen4_backend()
+
+    # ROCm never falls back to nvidia when amd backend module is absent.
+    with pytest.raises(RuntimeError, match="ROCm"):
+        qm._qwen4_modules("amd")
+
+
+def test_qsa_four_way_stacked_linear_registration(runtime, tmp_path, monkeypatch):
+    from _checkpoint import dense, write
+
+    monkeypatch.setattr(stacked_linear, "_REGISTRY", {})
+    qm.register_qwen4_stacked_linears()
+    qm.register_qwen4_stacked_linears()  # Idempotent.
+
+    class Qwen4ExpQSAQKVIndexerLinear(runtime.linear.QKVParallelLinear):
+        num_kv_head_replicas = 1
+
+    parent = "model.layers.3.self_attn"
+    bf16 = ("BF16", [128, 128], bytes(128 * 128 * 2))
+    data = (
+        dense(f"{parent}.q_proj", k=3)
+        | dense(f"{parent}.k_proj", k=3)
+        | dense(f"{parent}.v_proj", k=3)
+        | {f"{parent}.indexer.index_qk_proj.weight": bf16}
+    )
+    write(tmp_path, data)
+    cfg = runtime.config.from_config(json.loads((tmp_path / "config.json").read_text())["quantization_config"])
+    cfg.maybe_update_config(str(tmp_path))
+    method = cfg.get_quant_method(Qwen4ExpQSAQKVIndexerLinear(), f"{parent}.qkv_proj")
+    assert isinstance(method, runtime.method)
+    assert [leaf.name for leaf in method.leaf_specs] == [
+        f"{parent}.q_proj", f"{parent}.k_proj", f"{parent}.v_proj", f"{parent}.indexer.index_qk_proj",
+    ]
+    assert method.partition_modes == ("column", "kv", "kv", "replicated")
+    cfg.verify_complete_consumption()
+
+
+@pytest.mark.parametrize("backend,amd_seven_arg,fused_ple_kv", [
+    ("nvidia", False, True),
+    ("amd", False, True),
+    ("amd", True, False),
+])
+def test_native_qwen4_end_to_end_uma_and_discrete(runtime, tmp_path, monkeypatch, backend, amd_seven_arg, fused_ple_kv):
+    monkeypatch.setattr(spec, "_AUXILIARY_GROUPS", {})
+    monkeypatch.setattr(stacked_linear, "_REGISTRY", {})
+    qm.build_qwen4_model_classes.cache_clear()
+    qm.register_gdn_auxiliary_groups(text_config=SMALL_TEXT_CONFIG)
+    qm.register_qwen4_stacked_linears()
+    qm.register_qwen4_sidecar()
+    _install_fake_qwen4_backend(runtime, backend=backend, amd_seven_arg=amd_seven_arg, fused_ple_kv=fused_ple_kv)
+    runtime.module(
+        "vllm.platforms",
+        current_platform=SimpleNamespace(is_rocm=lambda: backend == "amd", is_cuda=lambda: backend == "nvidia"),
+    )
+
+    ckpt = tmp_path / "ckpt_native_pqx"
+    write_native_qwen4_checkpoint(ckpt, text_config=SMALL_TEXT_CONFIG, include_visual=True, include_mtp=True)
+    assert not (ckpt / "derived_manifest_provenance.json").exists()
+
+    def load_model(*, topology, enforce_eager, kv_bytes=None, util=0.9, language_model_only=True,
+                   include_visual=True, ckpt_dir=ckpt):
+        qcfg = runtime.config.from_config(json.loads((ckpt_dir / "config.json").read_text())["quantization_config"])
+        qcfg.packed_modules_mapping.update({
+            "in_proj_ba": ["in_proj_b", "in_proj_a"],
+            "kv_proj": ["key_proj", "value_proj"],
+        })
+        qcfg.maybe_update_config(str(ckpt_dir))
+        cond_cls, _ = qm.build_qwen4_model_classes()
+        qcfg.apply_vllm_mapper(cond_cls.hf_to_vllm_mapper)
+        mc = SimpleNamespace(
+            model=str(ckpt_dir),
+            hf_config=SimpleNamespace(),
+            hf_text_config=SimpleNamespace(**SMALL_TEXT_CONFIG),
+            enforce_eager=enforce_eager,
+            max_model_len=2048,
+            multimodal_config=SimpleNamespace(language_model_only=language_model_only),
+        )
+        vllm_cfg = SimpleNamespace(
+            quant_config=qcfg,
+            model_config=mc,
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=1, pipeline_parallel_size=1,
+                enable_expert_parallel=False, use_sequence_parallel_moe=False,
+            ),
+            cache_config=SimpleNamespace(kv_cache_memory_bytes=kv_bytes, gpu_memory_utilization=util),
+            scheduler_config=SimpleNamespace(max_num_seqs=4),
+        )
+        model = cond_cls(vllm_config=vllm_cfg)
+        model._pqx_ple_topology = topology
+        model.language_model.model.layers[1].ple.ple_embedding.ngram_embedding.ext = fake_ngram_ext()
+        model.load_weights(_read_shard_weights(ckpt_dir / MODEL))
+        return model, qcfg
+
+    # 1. UMA 128 GB (Spark / Strix Halo) with enforce_eager=False & kv_bytes=None -> auto resident + CUDA graphs OK!
+    uma_128 = tiering.HostTopology(True, 100 * GB, 100 * GB, device_total_bytes=128 * GB)
+    m_uma, qcfg_uma = load_model(topology=uma_128, enforce_eager=False)
+    assert m_uma._pqx_ple_decision.mode == "resident"
+    assert m_uma._pqx_embed_decision.mode == "resident"
+    if backend == "amd":
+        assert m_uma.language_model.lm_head.received_quant_config is qcfg_uma
+    qcfg_uma.verify_complete_consumption(m_uma, require_writes=True)
+
+    tokens = torch.tensor([4, 5, 1, 7, 8], dtype=torch.long)
+    qsl = torch.tensor([0, 3, 5], dtype=torch.long)
+    ctx = torch.tensor([[2, 3], [6, 7]], dtype=torch.long)
+    emb_uma, ple_uma = m_uma(tokens, torch.arange(5), query_start_loc=qsl, ngram_context=ctx)
+    m_uma.close()
+
+    # 2. Discrete 16 GB (RX 9070 XT) with enforce_eager=True & kv_bytes=None -> auto pinned_host PLE + host_ram embed!
+    rx_16 = tiering.HostTopology(False, 3 * GB, 42 * GB, device_total_bytes=16 * GB)
+    m_rx, qcfg_rx = load_model(topology=rx_16, enforce_eager=True)
+    assert m_rx._pqx_ple_decision.mode == "streaming"
+    assert m_rx._pqx_ple_decision.active_transport == "pinned_host"
+    assert m_rx._pqx_embed_decision.mode == "host_ram"
+    qcfg_rx.verify_complete_consumption(m_rx, require_writes=True)
+    emb_rx, ple_rx = m_rx(tokens, torch.arange(5), query_start_loc=qsl, ngram_context=ctx,
+                          input_ids_cpu=tokens, query_start_loc_cpu=qsl, ngram_context_cpu=ctx)
+    assert torch.equal(emb_rx, emb_uma) and torch.equal(ple_rx, ple_uma)
+    m_rx.close()
+
+    # 3. Discrete 16 GB without enforce_eager must fail closed before graph capture.
+    with pytest.raises(ValueError, match="CUDA graph capture needs resident PLE"):
+        load_model(topology=rx_16, enforce_eager=False)
+
+    # 4. Explicit PQX_EMBED_MODE=resident override respected on 16 GB discrete GPU.
+    monkeypatch.setenv("PQX_EMBED_MODE", "resident")
+    m_res_embed, _ = load_model(topology=rx_16, enforce_eager=True)
+    assert m_res_embed._pqx_embed_decision.mode == "resident"
+    m_res_embed.close()
+    monkeypatch.delenv("PQX_EMBED_MODE")
+
+    # 5. Text-only checkpoint (no visual weights) refuses language_model_only=False with clear guidance.
+    text_only = tmp_path / "ckpt_text_only"
+    write_native_qwen4_checkpoint(text_only, text_config=SMALL_TEXT_CONFIG, include_visual=False, include_mtp=False)
+    with pytest.raises(ValueError, match="--language-model-only"):
+        load_model(topology=uma_128, enforce_eager=False, language_model_only=False, ckpt_dir=text_only)
+
+    # 6. PQX_ALLOW_CUDAGRAPH=0 with enforce_eager=False refuses startup.
+    monkeypatch.setenv("PQX_ALLOW_CUDAGRAPH", "0")
+    with pytest.raises(ValueError, match="PQX_ALLOW_CUDAGRAPH=0 requires enforce_eager"):
+        load_model(topology=uma_128, enforce_eager=False)
+    monkeypatch.delenv("PQX_ALLOW_CUDAGRAPH")
+
+    # 7. Partial or stale CPU prefetch tuples fail closed.
+    m_stream, _ = load_model(topology=rx_16, enforce_eager=True)
+    with pytest.raises(ValueError, match="partial CPU prefetch tuple"):
+        m_stream(tokens, torch.arange(5), query_start_loc=qsl, ngram_context=ctx, input_ids_cpu=tokens)
+    stale_tokens = tokens.clone()
+    stale_tokens[0] += 1
+    with pytest.raises(ValueError, match="stale CPU prefetch input"):
+        m_stream(tokens, torch.arange(5), query_start_loc=qsl, ngram_context=ctx,
+                 input_ids_cpu=stale_tokens, query_start_loc_cpu=qsl, ngram_context_cpu=ctx)
+    m_stream.close()
+
+    # 8. On AMD 7-arg build, buffered PyTorch n-gram ID fallback matches CPU hash bit-for-bit.
+    if backend == "amd" and amd_seven_arg:
+        m_buf, _ = load_model(topology=uma_128, enforce_eager=True)
+        ple_mod = m_buf.language_model.model.layers[1].ple.ple_embedding
+        out = torch.empty((tokens.numel(), ple_mod.ngram_heads), dtype=torch.int64)
+        got_ids = ple_mod._compute_ngram_ids_buffered(tokens, qsl, ctx, out)
+        want_ids = ple_mod.ngram_embedding.ngram_ids_cpu(tokens, qsl, ctx, eos_token=ple_mod.eos_token_id)
+        assert torch.equal(got_ids, want_ids)
+        m_buf.close()
+
+    # 9. Low gpu_memory_utilization (e.g. 0.30 on a 120 GB UMA Spark with 100 GB pre-load free) must not
+    # subtract OS/other-process memory from vLLM's requested budget (matches vLLM unrequested = init_free - requested).
+    vllm_cfg_low_util = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(**SMALL_TEXT_CONFIG), max_model_len=256),
+        cache_config=SimpleNamespace(kv_cache_memory_bytes=None, gpu_memory_utilization=0.30),
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+    )
+    spark_post = tiering.HostTopology(True, 87 * GB, 87 * GB, device_total_bytes=120 * GB)
+    kv_est = qm._estimate_kv_bytes(vllm_cfg_low_util, spark_post, pre_load_free=100 * GB)
+    # requested = 36 GB, pre_load_free = 100 GB -> unrequested = 64 GB -> headroom = 87 - 64 - 1 (min_kv) - 1 (margin) = 21 GB >= 10 GB PLE!
+    ple_dec = tiering.select_ple_placement(spark_post, ple_bytes=10 * GB, kv_bytes=kv_est)
+    assert ple_dec.mode == "resident", ple_dec
+    # Tight util=0.15 (requested = 18 GB, body = 13 GB -> remaining 5 GB < 10 GB PLE) still streams safely.
+    vllm_cfg_tight = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(**SMALL_TEXT_CONFIG), max_model_len=256),
+        cache_config=SimpleNamespace(kv_cache_memory_bytes=None, gpu_memory_utilization=0.15),
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+    )
+    kv_tight = qm._estimate_kv_bytes(vllm_cfg_tight, spark_post, pre_load_free=100 * GB)
+    assert tiering.select_ple_placement(spark_post, ple_bytes=10 * GB, kv_bytes=kv_tight).mode == "streaming"

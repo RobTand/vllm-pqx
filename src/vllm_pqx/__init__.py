@@ -9,7 +9,9 @@ def register():
         return
     from vllm.model_executor.layers import quantization
     from .config import PqxConfig
+    from .qwen4_model import register_qwen4
     from .spec_ext import QUANT_METHOD
 
     quantization.register_quantization_config(QUANT_METHOD)(PqxConfig)
+    register_qwen4()
     _REGISTERED = True

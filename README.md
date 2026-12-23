@@ -23,7 +23,7 @@ Use Python >=3.10, PyTorch, and vLLM with general plugin support.
   ```
 - **AMD ROCm (RDNA 3 / 3.5 / 4, `rocm714`, Linux x86_64):**
   ```bash
-  pip install vllm-pqx --extra-index-url https://prismaquant.com/whl/rocm714
+  pip install vllm-pqx --extra-index-url https://prismaquant.org/whl/rocm714
   ```
 - **From a local checkout** (with a matching `pqx-ext` already installed):
   ```bash
@@ -59,14 +59,58 @@ The checkpoint declares `quant_method: "pqx"`, so no `--quantization` option is 
 - PQX v1.0 has no FP4 or MX weight format. NVFP4 (`nvfp4`) and `iu4` are activation
   formats of UTQ1 prefill.
 - Rotated native layers apply the Hadamard transforms on the specified sides.
-- Token embeddings support `mul1_ring`. The reader validates n-gram (PLE) sidecars in the
-  same ring format (`pqx_ngram_trellis`, with wire-reader compatibility for existing
-  `exl3_ngram_trellis` sidecar files). Serving them requires an explicit binding. A
-  `pqx-1.0` configuration can list several tables in `ngram_sidecars`.
+- Token embeddings support ring quantization. The reader validates n-gram (PLE)
+  sidecars (`pqx_ngram_trellis`, with wire-reader compatibility for existing
+  `exl3_ngram_trellis` sidecar files). Qwen4 (`Qwen4Exp` / `Qwen4Moe`) binds its PLE
+  sidecar automatically through `vllm_pqx:register`; other architectures require an
+  explicit binding. A `pqx-1.0` configuration can list several tables in
+  `ngram_sidecars`.
 - The plugin reports `get_min_capability() == 80`. MPS does not support `.double()`.
 - Unknown `must_understand` capability tokens fail closed. Call
   `config.verify_complete_consumption(model)` after loading to check model
   parameters against the checkpoint.
+
+## Qwen4 (`Qwen4Exp` / `Qwen4Moe`) serving
+
+`VLLM_PLUGINS=pqx` provides built-in plug-and-play serving for strict-native `pqx-1.0`
+Qwen4 (`Qwen4MoeForConditionalGeneration`, `Qwen4ExpForConditionalGeneration`, and
+`Qwen4ExpForCausalLM`) checkpoints on both NVIDIA CUDA and stock unpatched AMD ROCm
+builds — no external adapter package is required.
+
+On plugin registration (`vllm_pqx:register`), `vllm-pqx` automatically wires:
+- Gated DeltaNet (`linear_attn`) `A_log` / `dt_bias` auxiliary groups.
+- 4-way QSA stacked linear (`Qwen4ExpQSAQKVIndexerLinear`: `q_proj`, `k_proj`,
+  `v_proj`, `indexer.index_qk_proj`).
+- Packed hyper-connection raw weight tracking (`input_mix_weight_down` +
+  `block_inject_weight`).
+- Built-in PLE sidecar binding (`ngram_embedding.safetensors`) with companion
+  validation and async double-buffered gather/decode.
+- ROCm `qwen4_moe` / `qwen4_moe_text` config aliasing on stock `vllm-rocm` builds
+  that only register `qwen4_exp`.
+
+### Hardware-aware PLE & embedding tiering
+
+Placement is selected automatically from backend memory topology (`is_integrated`)
+and live post-body headroom:
+
+- **Unified memory (UMA, `is_integrated=True`, e.g., NVIDIA GB10 / AMD Strix Halo):**
+  keeps the PLE table and `embed_tokens` resident on device when headroom fits,
+  allowing CUDA/HIP graph capture (`FULL_AND_PIECEWISE`). Host spill tiers are never
+  used on UMA because host and device share one physical pool.
+- **Discrete VRAM (`is_integrated=False`, e.g., 16 GB GPUs such as Radeon RX 9070 XT):**
+  streams the PLE table from pinned host RAM (`pinned_host`) with async double-buffered
+  prefetch and offloads `embed_tokens` to pinned host RAM (`host_ram`) when VRAM
+  headroom is tight, so 16 GB cards serve quantized Qwen4-35B-A3B checkpoints out of
+  the box in eager mode (`--enforce-eager`). Roomier discrete GPUs keep `embed_tokens`
+  and/or PLE resident automatically when headroom allows.
+
+Optional environment overrides:
+- `PQX_PLE_MODE`: `auto` (default), `resident`, or `streaming`
+- `PQX_PLE_SOURCE`: `auto` (default), `device`, `pinned_ram`, `rdma`, or `file`
+- `PQX_EMBED_MODE`: `auto` (default), `resident`, or `host_ram`
+- `PQX_ALLOW_CUDAGRAPH`: `1` (default, requires all-resident PLE and `embed_tokens`) or `0`
+- `PQX_RDMA_ROOT` / `PQX_RDMA_SHA256`: optional RDMA RAMdisk mirror directory and
+  expected 64-hex SHA-256 digest for remote-RAM PLE streaming
 
 ## Stacked linear layers
 
