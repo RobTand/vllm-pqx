@@ -1,7 +1,8 @@
 """DeepSeek-V4.1: grouped output projection, fixed tensors, artifact names, routed boundaries and tiered Engram rows."""
 
 import json
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -242,19 +243,28 @@ def test_routed_boundaries(runtime, ext, tmp_path, token):           # G13 and t
 class Source:
     owner, rows, dim = "layers.0.engram.embed_tokens", 100, 4
 
-    def start(self, row_ids):
+    def start(self, row_ids, first_head=0):
+        self.heads = first_head, row_ids.size(1)
         return row_ids.clone()
 
     def finish(self, ticket, out):
         out.copy_(ticket[..., None].expand_as(out))
 
 
-def test_tiered_engram():
+@pytest.mark.parametrize("tp, rank", [(1, 0), (2, 0), (2, 1), (4, 3)])
+def test_tiered_engram(monkeypatch, tp, rank):
+    breaks = []
+    for name, attrs in {"vllm": {}, "vllm.compilation": {}, "vllm.distributed": {
+            "get_tensor_model_parallel_world_size": lambda: tp, "get_tensor_model_parallel_rank": lambda: rank},
+            "vllm.compilation.breakable_cudagraph": {"eager_break_during_capture": lambda fn: breaks.append(fn.__name__) or fn}}.items():
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+        vars(sys.modules[name]).update(attrs)
+
     class Engram(torch.nn.Module):
         def __init__(self, layout, index, *, prefix):
             super().__init__()
             self.embed_tokens = self._create_embedding(layout, index)
-            self.staged_rows = torch.zeros(8, 6, 4)
+            self.staged_rows = torch.zeros(8, self.embed_tokens.part_n_hash_cols, 4)
 
         def embed(self, hash_ids):
             return self._ready_rows(hash_ids.shape[0])
@@ -263,6 +273,10 @@ def test_tiered_engram():
     module = SimpleNamespace(Engram=Engram)
     source = Source()
     with dsv41.tiered_engram_layers(module, {source.owner: source}):
+        if tp == 4:
+            with pytest.raises(ValueError, match="6 hash heads for 4 ranks"):
+                module.Engram(layout, 0, prefix="model.layers.0.engram")
+            return
         layer = module.Engram(layout, 0, prefix="model.layers.0.engram")
         with pytest.raises(ValueError, match="no Engram source"):
             module.Engram(layout, 0, prefix="model.layers.7.engram")
@@ -275,7 +289,9 @@ def test_tiered_engram():
     layer.prepare_embeddings(ids)
     with pytest.raises(ValueError, match="unread request"):
         layer.prepare_embeddings(ids)
-    assert torch.equal(layer.embed(ids)[..., 0], ids.float())
+    part = 6 // tp
+    assert torch.equal(layer.embed(ids)[..., 0], ids[:, rank * part:(rank + 1) * part].float())
+    assert source.heads == (rank * part, part) and breaks == ["prepare_embeddings", "_publish"]
     layer.prepare_embeddings(ids)
     with pytest.raises(ValueError, match="no request for 2"):
         layer.embed(ids[:2])
