@@ -355,14 +355,21 @@ class StreamingNGramMixin:
             gathered = context.gather(1, gather_idx)
             valid = (src.unsqueeze(0) >= 0) & (in_seg >= shift)
             shifted.append(torch.where(valid, gathered, context.new_full((), self.eos_token_id)))
+        trusted = getattr(self.ngram_embedding, "_trusted_companions", None)
+        if trusted is not None and trusted[0].device == input_ids.device:
+            heads_offsets, heads_vocab_sizes, layer_mults = trusted
+        else:
+            heads_offsets = self.ngram_heads_offsets
+            heads_vocab_sizes = self.ngram_heads_vocab_sizes
+            layer_mults = self.layer_multipliers
         adj_cols = columns + (self.ngram_size - 1)
-        mixed = shifted[0] * self.layer_multipliers[0]
+        mixed = shifted[0] * layer_mults[0]
         for ngram in range(2, self.ngram_size + 1):
             start = (ngram - 2) * self.heads_per_ngram
             end = start + self.heads_per_ngram
-            mixed = torch.bitwise_xor(mixed, shifted[ngram - 1] * self.layer_multipliers[ngram - 1])
-            sizes = self.ngram_heads_vocab_sizes[start:end]
-            offsets = self.ngram_heads_offsets[start:end]
+            mixed = torch.bitwise_xor(mixed, shifted[ngram - 1] * layer_mults[ngram - 1])
+            sizes = heads_vocab_sizes[start:end]
+            offsets = heads_offsets[start:end]
             ids = torch.remainder(mixed.unsqueeze(-1), sizes) + offsets
             out[:, start:end].copy_(ids[request_indices, adj_cols])
         return out
@@ -381,10 +388,17 @@ class StreamingNGramMixin:
         if self._amd_ids_op is not None:  # Upstream amd: outside Inductor's FX graph, safe under HIP graph capture.
             self._amd_ids_op(flat, query_start_loc, ngram_context, out, self.layer_name)
         elif self._ple_ngram_ids is not None:
+            trusted = getattr(self.ngram_embedding, "_trusted_companions", None)
+            if trusted is not None and trusted[0].device == flat.device:
+                heads_offsets, heads_vocab_sizes, layer_mults = trusted
+            else:
+                heads_offsets = self.ngram_heads_offsets
+                heads_vocab_sizes = self.ngram_heads_vocab_sizes
+                layer_mults = self.layer_multipliers
             self._ple_ngram_ids(input_ids=flat, query_start_loc=query_start_loc, ngram_context=ngram_context,
-                                layer_multipliers=self.layer_multipliers,
-                                ngram_heads_vocab_sizes=self.ngram_heads_vocab_sizes,
-                                ngram_heads_offsets=self.ngram_heads_offsets, eos_token_id=self.eos_token_id,
+                                layer_multipliers=layer_mults,
+                                ngram_heads_vocab_sizes=heads_vocab_sizes,
+                                ngram_heads_offsets=heads_offsets, eos_token_id=self.eos_token_id,
                                 heads_per_ngram=self.heads_per_ngram, output=out)
         elif getattr(self, "positions_buffer", None) is not None and flat.device.type in ("cpu", "cuda"):
             self._compute_ngram_ids_buffered(flat, query_start_loc, ngram_context, out)
@@ -435,7 +449,9 @@ class StreamingNGramMixin:
         require(self.ngram_heads == table.spec.num_heads and self.ngram_size == table.spec.num_layers,
                 "PLE head/layer metadata mismatch")
         bound = table._bound_companions
-        require(bound is not None and len(bound) == 3, "PLE companions not bound before trusted UVA lookup")
+        trusted = table._trusted_companions
+        require(bound is not None and len(bound) == 3 and trusted is not None and len(trusted) == 3,
+                "PLE companions not bound before trusted UVA lookup")
         offsets, vocab_sizes, multipliers = (
             self.ngram_heads_offsets,
             self.ngram_heads_vocab_sizes,
@@ -450,9 +466,29 @@ class StreamingNGramMixin:
             and vocab_sizes.device == exec_dev and vocab_sizes.shape == (table.spec.num_heads,)
             and vocab_sizes.dtype == torch.int64
             and multipliers.device == exec_dev and multipliers.shape == (table.spec.num_layers,)
-            and multipliers.dtype == torch.int64,
+            and multipliers.dtype == torch.int64
+            and trusted[0].device == exec_dev and trusted[1].device == exec_dev and trusted[2].device == exec_dev,
             "PLE companion buffer metadata mismatch",
         )
+        compiling = torch.compiler.is_compiling()
+        capturing = False if compiling else (ops._capturing_device(exec_dev) or table._capturing(input_ids))
+        if not compiling and not capturing:
+            # Eager non-capturing paths check public companion values against private frozen snapshots (defending
+            # upstream/AMD ID producers against in-place mutation) and validate query_start_loc boundaries directly.
+            require(
+                torch.equal(offsets, trusted[0])
+                and torch.equal(vocab_sizes, trusted[1])
+                and torch.equal(multipliers, trusted[2]),
+                "PLE companion buffer values mutated after bind",
+            )
+            qsl_cpu = query_start_loc.detach().to(device="cpu", dtype=torch.int64)
+            num_tokens = int(input_ids.shape[0])
+            require(
+                int(qsl_cpu[0].item()) == 0
+                and int(qsl_cpu[-1].item()) == num_tokens
+                and (qsl_cpu.numel() <= 1 or bool((qsl_cpu[1:] >= qsl_cpu[:-1]).all().item())),
+                "invalid query_start_loc values: must start at 0, be non-decreasing, and end at num_tokens",
+            )
 
     def forward(self, *args):
         require(len(args) in (3, 4), "PLE embedding takes (input_ids, query_start_loc, ngram_context) after an "

@@ -244,6 +244,14 @@ def rank_backing_tiers(topology: HostTopology, *, safety_margin_bytes: int = 0) 
     return (*(m.tier_id for m in measured), *rest)
 
 
+def _pinned_alloc_bytes(nbytes: int) -> int:
+    """PyTorch's CachingHostAllocator rounds pin_memory=True slabs up to the next power of two (min 4 KiB):
+    e.g. 9.84 GiB -> 16 GiB, 19.37 GiB -> 32 GiB."""
+    if nbytes <= 0:
+        return 0
+    return max(4096, 1 << (nbytes - 1).bit_length())
+
+
 def select_ple_placement(topology: HostTopology, *, ple_bytes: int, body_bytes: int = 0, kv_bytes: int | None = None,
                          safety_margin_bytes: int = 1 << 30, mode: str | None = None, chunk_rows: int = 32768,
                          uma_bounce_budget_bytes: int = 16 << 20, row_bytes: int = 66,
@@ -282,15 +290,15 @@ def select_ple_placement(topology: HostTopology, *, ple_bytes: int, body_bytes: 
     rdma = topology.rdma_store
     rdma_ready = rdma is not None and rdma.reachable and rdma.mount_root is not None
     _check(source != "rdma" or rdma_ready, f"{PLE_SOURCE_ENV}=rdma needs a reachable RDMA store with a mount_root")
+    pinned_alloc_bytes = _pinned_alloc_bytes(ple_bytes)
     if source == "pinned_ram":
         _discrete(topology)
-        _check(topology.host_free_bytes - safety_margin_bytes >= ple_bytes,
+        _check(topology.host_free_bytes - safety_margin_bytes >= pinned_alloc_bytes,
                f"{PLE_SOURCE_ENV}=pinned_ram: host RAM {topology.host_free_bytes} B less the {safety_margin_bytes} B "
-               f"margin cannot hold the {ple_bytes} B PLE table")
+               f"margin cannot hold the {ple_bytes} B PLE table "
+               f"(pinned allocator requires {pinned_alloc_bytes} B power-of-2 slab)")
 
     def tier(transport):
-        if source == "auto":
-            return ladder[0]
         families = {"fd_pread": ("nvme", "nfs"), "pinned_host": ("pinned_host",), "rdma": ("rdma",)}[transport]
         return next((t for t in ladder if t.partition(":")[0] in families), families[-1])
 
@@ -319,9 +327,14 @@ def select_ple_placement(topology: HostTopology, *, ple_bytes: int, body_bytes: 
         return PlePlacementDecision("streaming", tier(transport), ladder, False, 0, False, rows, tight, reason,
                                     active_transport=transport, staging_budget_bytes=uma_bounce_budget_bytes,
                                     topology=topology, requested_source=source)
-    cache = topology.host_free_bytes > safety_margin_bytes and source not in ("file", "rdma")
-    size = min(ple_bytes, topology.host_free_bytes - safety_margin_bytes) if cache else 0
-    transport = pick_transport(cache and size >= ple_bytes)
+    host_avail = max(0, topology.host_free_bytes - safety_margin_bytes)
+    can_pin_whole = source not in ("file", "rdma") and host_avail >= pinned_alloc_bytes
+    cache = host_avail > 0 and source not in ("file", "rdma")
+    size = min(ple_bytes, host_avail) if cache else 0
+    transport = pick_transport(can_pin_whole)
+    if source == "auto" and cache and not can_pin_whole and transport != "pinned_host":
+        reason += (f"; pinned_host skipped (needs {pinned_alloc_bytes} B power-of-2 slab "
+                   f"for {ple_bytes} B PLE, host headroom {host_avail} B)")
     return PlePlacementDecision("streaming", tier(transport), ladder, cache, size, source != "file", chunk_rows, False,
                                 reason, active_transport=transport, staging_budget_bytes=None, topology=topology,
                                 requested_source=source)

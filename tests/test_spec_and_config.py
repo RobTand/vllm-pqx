@@ -2291,9 +2291,13 @@ def test_host_ram_embedding_torch_compile_fullgraph_and_swap_rejection(runtime, 
     # so real torch.compile(fullgraph=True) traces host_ram_embedding_forward with zero mocks of is_compiling.
     lib = torch.library.Library("vllm", "FRAGMENT")
 
-    def _cpu_uva_embed(ids: torch.Tensor, w_uva: torch.Tensor, binding_id: str = "") -> torch.Tensor:
-        if binding_id:
-            ops._verify_uva_binding(binding_id)
+    def _cpu_uva_embed(
+        ids: torch.Tensor,
+        w_uva: torch.Tensor,
+        binding_id: str = "",
+        weight: ops.Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        ops._verify_uva_call(binding_id, w_uva, weight)
         flat = ids.reshape(-1).resolve_neg().resolve_conj()
         v, d = w_uva.shape
         out = torch.zeros((flat.numel(), d), dtype=w_uva.dtype, device=ids.device)
@@ -2383,7 +2387,7 @@ def test_host_ram_embedding_torch_compile_fullgraph_and_swap_rejection(runtime, 
         assert len(captured_fms) == 1
         ops.invalidate_host_ram_uva_view(mod_inv, allow_frozen=True)
         with pytest.raises(ValueError, match="missing or invalidated"):
-            captured_fms[0][0](ids, entry_inv.view)
+            captured_fms[0][0](ids, entry_inv.view, mod_inv.weight)
         with pytest.raises(Exception, match="requires pre-bound UVA view|missing or invalidated"):
             compiled_inv(ids)
 
@@ -2399,6 +2403,50 @@ def test_host_ram_embedding_torch_compile_fullgraph_and_swap_rejection(runtime, 
         )
         with pytest.raises(Exception, match="storage changed"):
             compiled_pre(ids)
+
+        # 5. Compiled supplied-weight identity (shared-storage slice collision):
+        #    Bind buf[:8], compile host_ram_embedding_forward(ids, w, owner=owner), then pass buf[8:]
+        #    (identical shape/dtype/backing storage, distinct offset/data_ptr) -> MUST fail closed!
+        buf = torch.arange(16 * 16, dtype=torch.bfloat16).reshape(16, 16).contiguous()
+        slice_a = buf[:8]
+        slice_b = buf[8:]
+        assert slice_a.shape == slice_b.shape and slice_a.is_contiguous() and slice_b.is_contiguous()
+        slice_owner = torch.nn.Module()
+        key_a, st_a = ops._uva_cache_key(slice_a, torch.device("cpu"))
+        bid_a = f"uva:{next(ops._UVA_BINDING_COUNTER)}"
+        entry_a = ops._UvaCacheEntry(
+            key=key_a,
+            view=slice_a.detach().clone(),
+            detached=slice_a.detach(),
+            storage=st_a,
+            storage_cdata=getattr(st_a, "_cdata", None),
+            param_ref=ops.weakref.ref(slice_a),
+            owner_ref=ops.weakref.ref(slice_owner),
+            weight_attr=None,
+            binding_id=bid_a,
+            frozen=True,
+        )
+        slice_owner._pqx_uva_weight_cache = entry_a
+        ops._register_uva_binding(entry_a)
+        slice_graphs = []
+
+        def _slice_backend(gm, inputs):
+            slice_graphs.append(gm.graph)
+            return gm.forward
+
+        compiled_slice = torch.compile(
+            lambda x, w: ops.host_ram_embedding_forward(x, w, owner=slice_owner),
+            backend=_slice_backend,
+            fullgraph=True,
+        )
+        assert torch.equal(compiled_slice(ids, slice_a), slice_a.index_select(0, ids))
+        assert len(slice_graphs) == 1
+        with pytest.raises(ValueError, match="supplied weight does not match UVA binding"):
+            compiled_slice(ids, slice_b)
+        # Tampered w_uva pointer against valid binding_id also fails closed.
+        with pytest.raises(ValueError, match="UVA view pointer mismatch"):
+            ops._verify_uva_call(bid_a, slice_b.detach().clone(), slice_a)
+        ops.invalidate_host_ram_uva_view(slice_owner, allow_frozen=True)
     finally:
         torch._dynamo.reset()
         lib._destroy()
@@ -2639,6 +2687,49 @@ def test_verify_model_rejects_aliased_parameter_and_buffer_destinations(runtime,
     ):
         cfg_b.verify_complete_consumption(model_b)
 
+    # Cross-type alias: the SAME nn.Parameter registered as BOTH a parameter and a buffer fails closed!
+    x_dir = tmp_path / "alias_cross_type"
+    x_dir.mkdir()
+    cfg_x = configured(runtime, write(x_dir, dense() | {
+        "a.weight": ("BF16", [4], bytes(8)),
+        "b.weight": ("BF16", [4], bytes(8)),
+        "b.e_score_correction_bias": ("BF16", [4], bytes(8)),
+    }))
+    cfg_x.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
+    cfg_x._buffer_keys.add("b.e_score_correction_bias")
+    shared_cross = torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
+    model_x = torch.nn.Module()
+    model_x.a = torch.nn.Module()
+    model_x.b = torch.nn.Module()
+    model_x.a.register_parameter("weight", shared_cross)
+    model_x.b.register_parameter("weight", torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16)))
+    model_x.b.register_buffer("e_score_correction_bias", shared_cross)
+    with pytest.raises(ValueError, match="duplicate model destination b.e_score_correction_bias \\(aliases a.weight\\)"):
+        cfg_x.verify_complete_consumption(model_x)
+
+    # Two independent stacked destinations whose parameters alias the SAME nn.Parameter object fail closed!
+    s_dir = tmp_path / "alias_two_stacks"
+    s_dir.mkdir()
+    cfg_s = configured(runtime, write(s_dir, dense() | {
+        "s1.a.weight": ("BF16", [4], bytes(8)),
+        "s1.b.weight": ("BF16", [4], bytes(8)),
+        "s2.a.weight": ("BF16", [4], bytes(8)),
+        "s2.b.weight": ("BF16", [4], bytes(8)),
+    }))
+    cfg_s.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
+    cfg_s.register_stacked_raw("s1.fused.weight", ("s1.a.weight", "s1.b.weight"))
+    cfg_s.register_stacked_raw("s2.fused.weight", ("s2.a.weight", "s2.b.weight"))
+    shared_stack = torch.nn.Parameter(torch.zeros(8, dtype=torch.bfloat16))
+    model_s = torch.nn.Module()
+    model_s.s1 = torch.nn.Module()
+    model_s.s1.fused = torch.nn.Module()
+    model_s.s1.fused.register_parameter("weight", shared_stack)
+    model_s.s2 = torch.nn.Module()
+    model_s.s2.fused = torch.nn.Module()
+    model_s.s2.fused.register_parameter("weight", shared_stack)
+    with pytest.raises(ValueError, match="duplicate model destination s2.fused.weight \\(aliases s1.fused.weight\\)"):
+        cfg_s.verify_complete_consumption(model_s)
+
 
 def test_partial_exclusion_on_expert_group_fails_closed(runtime, tmp_path):
     # Case 1: expert 0 excluded & stripped, expert 1 present (unquantized) -> fails closed!
@@ -2663,6 +2754,18 @@ def test_partial_exclusion_on_expert_group_fails_closed(runtime, tmp_path):
     cfg2 = configured(runtime, r2)
     with pytest.raises(ValueError, match="partial exclusion on expert group"):
         cfg2.get_quant_method(runtime.experts(), "model.layers.0.mlp.experts")
+
+    # Case 2b: leaf-level exclude_leaves() (without excluded_components) excluding a subset of an expert group -> fails closed!
+    r2b = tmp_path / "exp_partial_leaf_only"
+    r2b.mkdir()
+    write(r2b, dense() | {
+        "model.layers.0.mlp.experts.0.gate_proj.weight": ("BF16", [4, 4], bytes(32)),
+        "model.layers.0.mlp.experts.1.gate_proj.weight": ("BF16", [4, 4], bytes(32)),
+    })
+    cfg2b = configured(runtime, r2b)
+    cfg2b.exclude_leaves(["model.layers.0.mlp.experts.0.gate_proj"], reason="partial_test")
+    with pytest.raises(ValueError, match="partial exclusion on expert group"):
+        cfg2b.get_quant_method(runtime.experts(), "model.layers.0.mlp.experts")
 
     # Case 3: whole parent component excluded & all expert leaves stripped -> unquantized fallback allowed.
     r3 = tmp_path / "exp_whole_excluded"

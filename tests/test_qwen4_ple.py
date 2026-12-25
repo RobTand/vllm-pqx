@@ -244,6 +244,19 @@ def test_uva_pinned_ple_discrete_bind_bounds_dedup_compile_and_teardown(runtime,
     source = tiering.PinnedRamRowSource.from_sidecar(sidecar, layout, discrete, pin_memory=False)
     source.table = _FakePinnedTable(source.table)
 
+    # Truncated, wrong-dtype, or non-pinned source.table MUST fail closed before UVA bind!
+    bad_trunc = tiering.PinnedRamRowSource.from_sidecar(sidecar, layout, discrete, pin_memory=False)
+    bad_trunc.table = _FakePinnedTable(bad_trunc.table[:1].contiguous())
+    with pytest.raises(ValueError, match="contiguous pinned CPU int16"):
+        ple.PqxPleRingEmbedding(layout, out_dtype=torch.bfloat16, ext=ext).bind_streaming_sidecar(
+            sidecar, placement=decision, device=dev0, row_source=bad_trunc,
+        )
+    bad_unpinned = tiering.PinnedRamRowSource.from_sidecar(sidecar, layout, discrete, pin_memory=False)
+    with pytest.raises(ValueError, match="contiguous pinned CPU int16"):
+        ple.PqxPleRingEmbedding(layout, out_dtype=torch.bfloat16, ext=ext).bind_streaming_sidecar(
+            sidecar, placement=decision, device=dev0, row_source=bad_unpinned,
+        )
+
     # Capture-time bind must fail closed before calling native UVA mapper.
     monkeypatch.setattr(ops, "_capturing_device", lambda dev: True)
     cap_tbl = ple.PqxPleRingEmbedding(layout, out_dtype=torch.bfloat16, ext=ext)
@@ -280,9 +293,8 @@ def test_uva_pinned_ple_discrete_bind_bounds_dedup_compile_and_teardown(runtime,
     monkeypatch.setattr(ops, "ensure_host_ram_uva_view", _fake_bind)
     monkeypatch.setattr(ops, "register_custom_ops", lambda: None)
 
-    def _cpu_uva_gather(ids, w_uva, binding_id=""):
-        if binding_id:
-            ops._verify_uva_binding(binding_id)
+    def _cpu_uva_gather(ids, w_uva, binding_id="", weight=None):
+        ops._verify_uva_call(binding_id, w_uva, weight)
         flat = ids.reshape(-1).resolve_neg().resolve_conj()
         v, d = w_uva.shape
         out = torch.zeros((flat.numel(), d), dtype=w_uva.dtype)
@@ -394,14 +406,74 @@ def test_uva_pinned_ple_discrete_bind_bounds_dedup_compile_and_teardown(runtime,
         torch._dynamo.reset()
         lib._destroy()
 
-    # 7. close() unregisters UVA binding, clears refs, releases pinned host table, and invokes _host_emptyCache()!
+    # 7. close() synchronizes UVA device BEFORE invalidating/freeing pinned table and calling _host_emptyCache() at refcount 0!
+    import weakref as _weakref
+
     bid = uva_tbl._uva_binding_id
     assert bid in ops._UVA_BINDING_REGISTRY
+    teardown_events = []
+    tbl_ref = _weakref.ref(source.table)
+    orig_inv = ops.invalidate_host_ram_uva_view
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda d=None: teardown_events.append(("sync", d)))
+
+    def _spy_inv(owner, *, allow_frozen=False):
+        teardown_events.append(("invalidate", allow_frozen))
+        return orig_inv(owner, allow_frozen=allow_frozen)
+
+    monkeypatch.setattr(ops, "invalidate_host_ram_uva_view", _spy_inv)
+    monkeypatch.setattr(
+        torch._C,
+        "_host_emptyCache",
+        lambda: (host_cache_clears.append(1), teardown_events.append(("host_emptyCache", tbl_ref() is None))),
+        raising=False,
+    )
     uva_tbl.close()
     assert bid not in ops._UVA_BINDING_REGISTRY
     assert uva_tbl.is_uva_pinned is False and uva_tbl.supports_cuda_graph is False
     assert source.table is None and len(host_cache_clears) == 1
+    assert teardown_events == [
+        ("sync", dev0),
+        ("invalidate", True),
+        ("host_emptyCache", True),  # Pinned table refcount hit 0 BEFORE _host_emptyCache()!
+    ]
     with pytest.raises(RuntimeError, match="closed"):
         uva_tbl.forward_trusted(ids_small)
     with pytest.raises(RuntimeError, match="closed"):
         uva_tbl(ids_small)
+
+    # 8. GC finalization without explicit close() ALSO syncs device, drops UVA refs to refcount 0, and frees slab!
+    gc_events = []
+
+    class _CpuBiasPle(ple.PqxPleRingEmbedding):
+        def _bind_companions(self, ple_embedding, dev):
+            return super()._bind_companions(ple_embedding, torch.device("cpu"))
+
+    def _make_gc_uva_table():
+        src_gc = tiering.PinnedRamRowSource.from_sidecar(sidecar, layout, discrete, pin_memory=False)
+        src_gc.table = _FakePinnedTable(src_gc.table)
+        t_ref = _weakref.ref(src_gc.table)
+        tbl_gc = _CpuBiasPle(layout, out_dtype=torch.bfloat16, ext=ext)
+        monkeypatch.setattr(ops, "register_custom_ops", lambda: None)
+        tbl_gc.bind_streaming_sidecar(sidecar, placement=decision, device=dev0, row_source=src_gc)
+        tbl_gc._owns_source = True
+        tbl_gc._state.owns_source = True
+        return tbl_gc, tbl_gc._uva_binding_id, t_ref
+
+    gc_tbl, gc_bid, gc_tbl_ref = _make_gc_uva_table()
+    assert gc_bid in ops._UVA_BINDING_REGISTRY and gc_tbl_ref() is not None
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda d=None: gc_events.append(("sync", d)))
+    monkeypatch.setattr(
+        torch._C,
+        "_host_emptyCache",
+        lambda: gc_events.append(("host_emptyCache", gc_tbl_ref() is None)),
+        raising=False,
+    )
+    del gc_tbl
+    gc.collect()
+    assert gc_bid not in ops._UVA_BINDING_REGISTRY
+    assert gc_events == [
+        ("sync", dev0),
+        ("host_emptyCache", True),  # Pinned table refcount hit 0 BEFORE _host_emptyCache() in GC finalizer!
+    ]
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)

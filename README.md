@@ -106,17 +106,22 @@ and live post-body headroom:
   allowing CUDA/HIP graph capture (`FULL_AND_PIECEWISE`). Host spill tiers are never
   used on UMA because host and device share one physical pool.
 - **Discrete VRAM (`is_integrated=False`, e.g., 16 GB GPUs such as Radeon RX 9070 XT):**
-  streams the PLE table from pinned host RAM (`pinned_host`) with async double-buffered
-  prefetch and offloads `embed_tokens` to pinned host RAM (`host_ram`) when VRAM
-  headroom is tight, so 16 GB cards serve quantized Qwen4-35B-A3B checkpoints out of
-  the box in eager mode (`--enforce-eager`). Roomier discrete GPUs keep `embed_tokens`
-  and/or PLE resident automatically when headroom allows.
+  binds the PLE table in pinned host RAM via zero-copy 64-bit UVA (`pinned_host`,
+  `0 B` table VRAM, CUDA/HIP graph capturable and `torch.compile`-clean) when host
+  RAM fits the power-of-2 pinned slab (`16 GiB` for K4, `32 GiB` for K8), and
+  offloads `embed_tokens` to pinned host RAM via zero-copy UVA (`host_ram`) when
+  VRAM headroom is tight—allowing 16 GB cards to serve quantized Qwen4-35B-A3B
+  checkpoints with CUDA/HIP graphs enabled. When host RAM cannot hold the full
+  pinned slab (or when `PQX_PLE_SOURCE=file|rdma` is requested), PLE falls back to
+  async double-buffered streaming (`fd_pread` / `rdma`) in eager mode
+  (`--enforce-eager`). Roomier discrete GPUs keep `embed_tokens` and/or PLE
+  resident automatically when VRAM headroom allows.
 
 Optional environment overrides:
 - `PQX_PLE_MODE`: `auto` (default), `resident`, or `streaming`
 - `PQX_PLE_SOURCE`: `auto` (default), `device`, `pinned_ram`, `rdma`, or `file`
 - `PQX_EMBED_MODE`: `auto` (default), `resident`, or `host_ram`
-- `PQX_ALLOW_CUDAGRAPH`: `1` (default, requires resident PLE; `embed_tokens` may be resident or pinned `host_ram` UVA) or `0`
+- `PQX_ALLOW_CUDAGRAPH`: `1` (default; admits resident PLE and discrete `pinned_host` UVA PLE, with resident or pinned `host_ram` UVA `embed_tokens`; `file`/`rdma`/UMA streaming require `--enforce-eager`) or `0`
 - `PQX_RDMA_ROOT` / `PQX_RDMA_SHA256`: optional RDMA RAMdisk mirror directory and
   expected 64-hex SHA-256 digest for remote-RAM PLE streaming
 

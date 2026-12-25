@@ -186,15 +186,54 @@ def _get_uva_embed_kernel():
     return _UVA_EMBED_KERNEL
 
 
-def _uva_embedding_fake(ids: Tensor, w_uva: Tensor, binding_id: str = "") -> Tensor:
+def _uva_embedding_fake(
+    ids: Tensor,
+    w_uva: Tensor,
+    binding_id: str = "",
+    weight: Optional[Tensor] = None,
+) -> Tensor:
     if binding_id:
-        _verify_uva_binding(binding_id)
+        entry = _verify_uva_binding(binding_id)
+        if weight is not None:
+            require(
+                weight.device.type == "cpu"
+                and tuple(weight.shape) == entry.key[1]
+                and weight.dtype == entry.key[2],
+                "host_ram embed_tokens supplied weight metadata mismatch",
+            )
     return ids.new_empty((*ids.shape, w_uva.shape[1]), dtype=w_uva.dtype)
 
 
-def pqx_uva_embedding(ids: Tensor, w_uva: Tensor, binding_id: str = "") -> Tensor:
-    if binding_id:
-        _verify_uva_binding(binding_id)
+def _verify_uva_call(binding_id: str, w_uva: Tensor, weight: Optional[Tensor] = None) -> None:
+    if not binding_id:
+        return
+    entry = _verify_uva_binding(binding_id)
+    require(
+        int(w_uva.data_ptr()) == int(entry.view.data_ptr())
+        and tuple(w_uva.shape) == tuple(entry.view.shape)
+        and w_uva.dtype == entry.view.dtype
+        and w_uva.device == entry.view.device,
+        "host_ram embed_tokens UVA view pointer mismatch against binding",
+    )
+    if weight is not None:
+        require(
+            not weight.is_meta and weight.device.type == "cpu",
+            "host_ram embed_tokens supplied weight must be a materialized CPU tensor",
+        )
+        cur_key, cur_storage = _uva_cache_key(weight, entry.key[6])
+        require(
+            _uva_cache_matches(entry, cur_key, cur_storage),
+            "host_ram embed_tokens supplied weight does not match UVA binding",
+        )
+
+
+def pqx_uva_embedding(
+    ids: Tensor,
+    w_uva: Tensor,
+    binding_id: str = "",
+    weight: Optional[Tensor] = None,
+) -> Tensor:
+    _verify_uva_call(binding_id, w_uva, weight)
     require(ids.is_cuda and w_uva.is_cuda,
             "pqx_uva_embedding requires accelerator ids and UVA-mapped weight tensor (no CPU-sync fallback)")
     require(ids.device == w_uva.device,
@@ -260,7 +299,7 @@ def _unregister_uva_binding(binding_id: str) -> None:
         _UVA_BINDING_REGISTRY.pop(binding_id, None)
 
 
-def _verify_uva_binding(binding_id: str) -> None:
+def _verify_uva_binding(binding_id: str) -> _UvaCacheEntry:
     with _UVA_CACHE_LOCK:
         ref = _UVA_BINDING_REGISTRY.get(binding_id)
         entry = ref() if ref is not None else None
@@ -298,6 +337,7 @@ def _verify_uva_binding(binding_id: str) -> None:
             _uva_cache_matches(entry, cur_key, cur_storage),
             "host_ram embed_tokens storage changed since UVA view binding",
         )
+    return entry
 
 
 def _make_canary_ids(rows, dev: torch.device) -> Tensor:
@@ -488,7 +528,7 @@ def host_ram_embedding_forward(ids: Tensor, weight: Tensor, *, owner=None) -> Te
                 f"host_ram embed_tokens compiled path requires ids on {c_key[6]}, got {ids.device}")
         require(tuple(weight.shape) == c_key[1] and weight.dtype == c_key[2],
                 "host_ram embed_tokens weight shape/dtype changed since UVA view binding")
-        return torch.ops.vllm.pqx_uva_embedding(ids, cached.view, cached.binding_id)
+        return torch.ops.vllm.pqx_uva_embedding(ids, cached.view, cached.binding_id, weight)
     require(not weight.is_meta and weight.device.type == "cpu" and weight.ndim == 2,
             "host_ram embed_tokens weight moved off CPU")
     dest = ids.device

@@ -220,7 +220,8 @@ def test_op_registration(runtime):
     _, fake_uva = runtime.custom["pqx_uva_embedding"]
     y_uva = fake_uva(meta(2, 3, dtype=torch.long), meta(1024, 128, dtype=torch.bfloat16))
     assert y_uva.shape == (2, 3, 128) and y_uva.dtype == torch.bfloat16 and y_uva.device.type == "meta"
-    y_uva_i16 = fake_uva(meta(2, 16, dtype=torch.long), meta(1024, 33, dtype=torch.int16))
+    y_uva_i16 = fake_uva(meta(2, 16, dtype=torch.long), meta(1024, 33, dtype=torch.int16), "",
+                         torch.empty((1024, 33), dtype=torch.int16, device="cpu"))
     assert y_uva_i16.shape == (2, 16, 33) and y_uva_i16.dtype == torch.int16 and y_uva_i16.device.type == "meta"
 
 

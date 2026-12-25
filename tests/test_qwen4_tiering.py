@@ -160,11 +160,36 @@ def test_uma_and_discrete_ple_placement(tmp_path):
         tiering.select_ple_placement(uma_tight, ple_bytes=ple_bytes, mode="streaming",
                                      row_bytes=130, uma_bounce_budget_bytes=259)
 
-    # 16 GB discrete GPU (e.g., RX 9070 XT): streams PLE from pinned_host when host RAM holds it.
+    # 16 GB discrete GPU (e.g., RX 9070 XT): streams PLE from pinned_host when host RAM holds its power-of-2 slab.
     rx16 = topo(False, 3 * GB, 42 * GB, device_total_bytes=16 * GB, nvme_roots=(Path("/nvme0"),))
     d16 = tiering.select_ple_placement(rx16, ple_bytes=ple_bytes, kv_bytes=2 * GB)
     assert (d16.mode, d16.backing_tier, d16.active_transport) == ("streaming", "pinned_host", "pinned_host")
     assert d16.use_pinned_host_cache and d16.pinned_host_cache_bytes == ple_bytes and d16.use_pinned_staging
+
+    # Power-of-2 CachingHostAllocator pricing: K4 (9.84 GiB -> 16 GiB slab) vs K8 (19.37 GiB -> 32 GiB slab).
+    k4_bytes = 160_003_584 * 66
+    k8_bytes = 160_003_584 * 130
+    assert tiering._pinned_alloc_bytes(k4_bytes) == 16 * GB
+    assert tiering._pinned_alloc_bytes(k8_bytes) == 32 * GB
+    assert tiering._pinned_alloc_bytes(16 * GB) == 16 * GB
+    assert tiering._pinned_alloc_bytes(100) == 4096
+    assert tiering._pinned_alloc_bytes(0) == 0
+
+    # A 26 GiB discrete host (25 GiB free after 1 GiB margin) admits K4 (16 GiB slab) but rejects K8 (32 GiB slab),
+    # falling back cleanly to file/nvme streaming in auto mode and refusing explicit pinned_ram fail-closed!
+    host_26g = topo(False, 3 * GB, 26 * GB, device_total_bytes=16 * GB, nvme_roots=(Path("/nvme0"),))
+    d_k4_26g = tiering.select_ple_placement(host_26g, ple_bytes=k4_bytes, kv_bytes=2 * GB)
+    assert d_k4_26g.active_transport == "pinned_host"
+    d_k8_26g = tiering.select_ple_placement(host_26g, ple_bytes=k8_bytes, kv_bytes=2 * GB)
+    assert d_k8_26g.active_transport == "fd_pread" and d_k8_26g.backing_tier == "nvme"
+    assert "power-of-2 slab" in d_k8_26g.reason
+    with pytest.raises(ValueError, match="power-of-2 slab"):
+        tiering.select_ple_placement(host_26g, ple_bytes=k8_bytes, kv_bytes=2 * GB, ple_source="pinned_ram")
+
+    # A 64 GiB discrete host (e.g. celestia with 60 GiB free) cleanly admits BOTH K4 (16 GiB) and K8 (32 GiB).
+    host_64g = topo(False, 3 * GB, 60 * GB, device_total_bytes=16 * GB, nvme_roots=(Path("/nvme0"),))
+    assert tiering.select_ple_placement(host_64g, ple_bytes=k4_bytes, kv_bytes=2 * GB).active_transport == "pinned_host"
+    assert tiering.select_ple_placement(host_64g, ple_bytes=k8_bytes, kv_bytes=2 * GB).active_transport == "pinned_host"
 
     # Explicit source overrides and fail-closed checks.
     assert tiering.select_ple_placement(rx16, ple_bytes=ple_bytes, ple_source="file").active_transport == "fd_pread"

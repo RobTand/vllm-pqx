@@ -207,12 +207,34 @@ def read_and_validate_ple_companions(sidecar_path, text_config=None) -> PleSidec
                             frozenset(tensors), digest, identity, text_config)
 
 
+class _UvaHolder:
+    """Mutable box holding UVA view/table/cache references shared between PqxPleRingEmbedding and _StreamingState.
+
+    Storing UVA references here (instead of directly in PqxPleRingEmbedding.__dict__) lets GC finalization
+    drop every reference to the pinned host table BEFORE PinnedRamRowSource.close() invokes _host_emptyCache().
+    """
+
+    __slots__ = ("view", "table", "cache")
+
+    def __init__(self):
+        self.view = None
+        self.table = None
+        self.cache = None
+
+    def clear(self):
+        self.cache = None
+        self.view = None
+        self.table = None
+
+
 class _StreamingState:
     """Standalone cleanup state owned by both the table and its GC finalizer (never holds a ref to self)."""
 
-    __slots__ = ("fd", "source", "owns_source", "stages", "events", "pending_handle", "uva_binding_id")
+    __slots__ = ("fd", "source", "owns_source", "stages", "events", "pending_handle",
+                 "uva_binding_id", "uva_device", "uva_holder")
 
-    def __init__(self, fd, source, owns_source, stages, *, uva_binding_id: str = ""):
+    def __init__(self, fd, source, owns_source, stages, *, uva_binding_id: str = "",
+                 uva_device=None, uva_holder=None):
         self.fd = fd
         self.source = source
         self.owns_source = owns_source
@@ -220,23 +242,35 @@ class _StreamingState:
         self.events = [None, None]
         self.pending_handle = None
         self.uva_binding_id = uva_binding_id
+        self.uva_device = uva_device
+        self.uva_holder = uva_holder
 
     def release(self):
-        """Drain any pending gather once while slabs and fd stay alive, then unregister UVA, close source, sync events and close fd."""
+        """Sync UVA streams, drop UVA binding/refs, drain pending gather, then close source, sync events and close fd."""
         err = None
         handle, self.pending_handle = self.pending_handle, None
         source, self.source = self.source, None
         fd, self.fd = self.fd, None
         events, self.events = self.events, [None, None]
         uva_binding_id, self.uva_binding_id = self.uva_binding_id, ""
+        uva_device, self.uva_device = self.uva_device, None
+        uva_holder, self.uva_holder = self.uva_holder, None
         try:
+            if uva_device is not None and uva_device.type == "cuda" and torch.cuda.is_available():
+                try:
+                    torch.cuda.synchronize(uva_device)
+                except BaseException as exc:
+                    err = exc
             if uva_binding_id:
                 ops._unregister_uva_binding(uva_binding_id)
+            if uva_holder is not None:
+                uva_holder.clear()
             if handle is not None and source is not None:
                 try:
                     source.wait_gather(handle)
                 except BaseException as exc:
-                    err = exc
+                    if err is None:
+                        err = exc
         finally:
             try:
                 if source is not None and self.owns_source:
@@ -302,10 +336,35 @@ class PqxPleRingEmbedding(nn.Module):
         self.register_buffer("head_bias", layout.adapter.head_bias.to(self.packed.device))
         self._decoder.head_bias = self.head_bias
         self._fd = self._row_source = self._finalizer = self._pending_prefetch = self._stage_buffers = None
-        self._uva_view = self._uva_table = self._bound_companions = None
+        self._uva_holder = _UvaHolder()
+        self._bound_companions = self._trusted_companions = None
         self._uva_binding_id = ""
         self._state, self.last_prefetch_used_cpu_hash = None, None
         self._stage_events, self._stage_slot, self._owns_source, self._fadvise_dontneed = [None, None], 0, False, False
+
+    @property
+    def _uva_view(self):
+        return self._uva_holder.view
+
+    @_uva_view.setter
+    def _uva_view(self, value):
+        self._uva_holder.view = value
+
+    @property
+    def _uva_table(self):
+        return self._uva_holder.table
+
+    @_uva_table.setter
+    def _uva_table(self, value):
+        self._uva_holder.table = value
+
+    @property
+    def _pqx_uva_weight_cache(self):
+        return self._uva_holder.cache
+
+    @_pqx_uva_weight_cache.setter
+    def _pqx_uva_weight_cache(self, value):
+        self._uva_holder.cache = value
 
     @property
     def active_transport(self):
@@ -401,6 +460,19 @@ class PqxPleRingEmbedding(nn.Module):
                 else:
                     cur.copy_(src)
             self._bound_companions = tuple(getattr(ple_embedding, name) for name in BUFFERS)
+            # Snapshot private cloned frozen copies after validating exact head bounds so in-place mutation of
+            # public companion buffers cannot silently redirect trusted UVA gathers out of bounds.
+            a = self.layout.adapter
+            require(
+                bool((a.head_vocab_sizes > 0).all().item())
+                and bool((a.head_offsets >= 0).all().item())
+                and bool((a.head_offsets <= self.spec.rows).all().item())
+                and bool((a.head_vocab_sizes <= (self.spec.rows - a.head_offsets)).all().item()),
+                "PLE companion head bounds exceed table rows",
+            )
+            self._trusted_companions = tuple(
+                getattr(a, suffix).to(device=dev, copy=True) for suffix in COMPANIONS[1:]
+            )
         src_bias = self.layout.adapter.head_bias
         if (self.head_bias.is_meta or self.head_bias.device != dev
                 or self.head_bias.shape != src_bias.shape or self.head_bias.dtype != src_bias.dtype):
@@ -483,6 +555,18 @@ class PqxPleRingEmbedding(nn.Module):
                 _discrete(topo)
                 require(isinstance(source, PinnedRamRowSource) and isinstance(source.table, torch.Tensor),
                         "UVA pinned PLE requires PinnedRamRowSource with materialized CPU table")
+                expected_shape = (s.rows, layout.row_bytes // 2)
+                require(
+                    not source.table.is_meta
+                    and source.table.device.type == "cpu"
+                    and source.table.dtype == torch.int16
+                    and tuple(source.table.shape) == expected_shape
+                    and source.table.is_contiguous()
+                    and not source.table.is_neg()
+                    and not source.table.is_conj()
+                    and source.table.is_pinned(),
+                    f"UVA pinned PLE source table must be contiguous pinned CPU int16 of shape {expected_shape}",
+                )
                 require(not ops._capturing_device(target),
                         "UVA pinned PLE must be bound and canary-verified outside graph capture")
                 ops.register_custom_ops()
@@ -516,7 +600,12 @@ class PqxPleRingEmbedding(nn.Module):
         if use_uva_pinned:
             os.close(fd)
             fd = None
-        state = _StreamingState(fd, source, row_source is None, stages, uva_binding_id=uva_binding_id)
+        state = _StreamingState(
+            fd, source, row_source is None, stages,
+            uva_binding_id=uva_binding_id,
+            uva_device=target if use_uva_pinned else None,
+            uva_holder=self._uva_holder if use_uva_pinned else None,
+        )
         self._state = state
         self._fd, self._row_source, self._owns_source = fd, source, row_source is None
         self._uva_view, self._uva_table, self._uva_binding_id = uva_view, uva_table, uva_binding_id
@@ -526,18 +615,28 @@ class PqxPleRingEmbedding(nn.Module):
         return self
 
     def close(self):
-        """Drain any prefetch, then release UVA binding, row source, slabs and fd. Safe to call more than once."""
+        """Sync UVA streams, drain any prefetch, then release UVA binding, row source, slabs and fd. Safe to repeat."""
         state = self._state
-        had_uva = self._uva_view is not None or self._uva_table is not None
+        uva_view = self._uva_view
+        had_uva = uva_view is not None or self._uva_table is not None
         if state is None and not had_uva:
             return
         finalizer = self._finalizer
         if finalizer is not None:
             finalizer.detach()
+        uva_dev = (state.uva_device if state is not None else None) or (
+            uva_view.device if uva_view is not None and uva_view.is_cuda else None
+        )
+        if uva_dev is not None and uva_dev.type == "cuda" and torch.cuda.is_available():
+            # Ensure every in-flight UVA read across all streams completes before invalidating/freeing pinned memory.
+            torch.cuda.synchronize(uva_dev)
+            if state is not None:
+                state.uva_device = None
         # Invalidate and release detached UVA references BEFORE state.release() so PinnedRamRowSource.close()
         # drops the final reference to the pinned table before calling torch._C._host_emptyCache().
         ops.invalidate_host_ram_uva_view(self, allow_frozen=True)
-        self._uva_view = self._uva_table = None
+        self._uva_holder.clear()
+        del uva_view
         self._uva_binding_id = ""
         self._state = self._finalizer = self._fd = self._row_source = self._pending_prefetch = None
         self._stage_buffers, self._stage_events, self._closed = None, [None, None], True
@@ -698,8 +797,8 @@ class PqxPleRingEmbedding(nn.Module):
 
     def _gather_uva(self, flat_ids):
         if torch.compiler.is_compiling():
-            return torch.ops.vllm.pqx_uva_embedding(flat_ids, self._uva_view, self._uva_binding_id)
-        return ops.pqx_uva_embedding(flat_ids, self._uva_view, self._uva_binding_id)
+            return torch.ops.vllm.pqx_uva_embedding(flat_ids, self._uva_view, self._uva_binding_id, self._uva_table)
+        return ops.pqx_uva_embedding(flat_ids, self._uva_view, self._uva_binding_id, self._uva_table)
 
     def _forward_uva(self, ngram_ids, *, trusted: bool):
         if self._closed:

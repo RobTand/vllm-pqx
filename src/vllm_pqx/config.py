@@ -739,13 +739,18 @@ class PqxConfig(QuantizationConfig):
                 seen_targets[dest_id] = key
                 obj = targets.get(target)
                 if obj is not None:
-                    obj_key = (buffer, id(obj))
+                    obj_key = id(obj)
                     prev_obj = seen_obj_ids.get(obj_key)
-                    if prev_obj is not None and not (key in self._stacked_raw and prev_obj[0] in self._stacked_raw):
+                    if prev_obj is not None and not (
+                        key in self._stacked_raw
+                        and prev_obj[0] in self._stacked_raw
+                        and target == prev_obj[1]
+                        and buffer == prev_obj[2]
+                    ):
                         raise ValueError(
                             f"duplicate model destination {target} (aliases {prev_obj[1]}) for {prev_obj[0]} and {key}"
                         )
-                    seen_obj_ids[obj_key] = (key, target)
+                    seen_obj_ids[obj_key] = (key, target, buffer)
                 if not buffer:
                     expected.add(target)
                 if target not in targets and (buffer or key in self._stacked_raw or not claimed):

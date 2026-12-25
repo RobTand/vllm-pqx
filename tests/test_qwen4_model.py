@@ -720,8 +720,11 @@ def test_qwen4_uva_ple_graph_gates_amd_bypass_and_trusted_input_validation(runti
     table._uva_binding_id = ""
     table.packed = torch.empty((0, layout.row_bytes // 2), dtype=torch.int16)
     orig_uva_op = ops.pqx_uva_embedding
-    monkeypatch.setattr(ops, "pqx_uva_embedding",
-                        lambda ids, w, bid="": w.index_select(0, ids.reshape(-1).long()).reshape(*ids.shape, w.shape[1]))
+    monkeypatch.setattr(
+        ops,
+        "pqx_uva_embedding",
+        lambda ids, w, bid="", weight=None: w.index_select(0, ids.reshape(-1).long()).reshape(*ids.shape, w.shape[1]),
+    )
 
     tokens = torch.tensor([4, 5, 1, 7, 8], dtype=torch.long)
     qsl = torch.tensor([0, 3, 5], dtype=torch.long)
@@ -731,14 +734,21 @@ def test_qwen4_uva_ple_graph_gates_amd_bypass_and_trusted_input_validation(runti
     assert torch.equal(got, want)
     assert amd_embed_calls == [], "AMD _amd_embed_op must NOT be called for UVA pinned-host PLE"
 
-    # Malformed context width, too-few context rows, empty qsl for non-empty tokens, lazy-neg inputs,
-    # and tampered companion buffers must ALL fail closed before gather!
+    # Malformed context width, too-few context rows, empty qsl for non-empty tokens, invalid qsl values,
+    # lazy-neg inputs, replaced companion buffers, and in-place mutated companion values must ALL fail closed!
     with pytest.raises(ValueError, match="invalid ngram_context shape"):
         ple_mod(tokens, qsl, torch.zeros((2, 1), dtype=torch.long))
     with pytest.raises(ValueError, match="invalid ngram_context shape"):
         ple_mod(tokens, qsl, torch.zeros((1, 2), dtype=torch.long))
     with pytest.raises(ValueError, match="invalid query_start_loc"):
         ple_mod(tokens, torch.tensor([0], dtype=torch.long), ctx)
+    for bad_qsl in (
+        torch.tensor([1, 3, 5], dtype=torch.long),
+        torch.tensor([0, 4, 2, 5], dtype=torch.long),
+        torch.tensor([0, 3, 4], dtype=torch.long),
+    ):
+        with pytest.raises(ValueError, match="invalid query_start_loc values"):
+            ple_mod(tokens, bad_qsl, torch.zeros((bad_qsl.numel() - 1, 2), dtype=torch.long))
     with pytest.raises(ValueError, match="lazy-negative"):
         ple_mod(torch._neg_view(-tokens), qsl, ctx)
     orig_offsets = ple_mod.ngram_heads_offsets
@@ -746,13 +756,21 @@ def test_qwen4_uva_ple_graph_gates_amd_bypass_and_trusted_input_validation(runti
     with pytest.raises(ValueError, match="companion buffers changed"):
         ple_mod(tokens, qsl, ctx)
     ple_mod.ngram_heads_offsets = orig_offsets
+    # In-place mutation of public companion buffer MUST fail closed on eager forward!
+    ple_mod.ngram_heads_offsets.add_(table.spec.rows)
+    try:
+        with pytest.raises(ValueError, match="companion buffer values mutated"):
+            ple_mod(tokens, qsl, ctx)
+    finally:
+        ple_mod.ngram_heads_offsets.sub_(table.spec.rows)
 
-    # Real torch.compile(fullgraph=True) on StreamingNGramMixin.forward with UVA pinned PLE produces 0 graph breaks!
+    # Real torch.compile(fullgraph=True) on StreamingNGramMixin.forward with UVA pinned PLE produces 0 graph breaks
+    # AND uses private frozen _trusted_companions so mutating public ngram_heads_offsets cannot inject OOB/zero rows!
     from vllm_pqx import ring
 
     lib = torch.library.Library("vllm", "FRAGMENT")
 
-    def _cpu_uva(ids, w_uva, binding_id=""):
+    def _cpu_uva(ids, w_uva, binding_id="", weight=None):
         return w_uva.index_select(0, ids.reshape(-1).long()).reshape(*ids.shape, w_uva.shape[1])
 
     def _cpu_dec(packed, head_bias, k, row_dim, out_dtype):
@@ -783,6 +801,13 @@ def test_qwen4_uva_ple_graph_gates_amd_bypass_and_trusted_input_validation(runti
         assert torch.equal(got_c, want)
         assert len(graphs) == 1
         assert amd_embed_calls == []
+        # Even if public ngram_heads_offsets is mutated in-place after compile, private frozen _trusted_companions
+        # keeps compiled hashing strictly in-bounds and exact!
+        ple_mod.ngram_heads_offsets.add_(table.spec.rows)
+        try:
+            assert torch.equal(compiled_ple(tokens, qsl, ctx), want)
+        finally:
+            ple_mod.ngram_heads_offsets.sub_(table.spec.rows)
     finally:
         table.ext = saved_ext
         torch._dynamo.reset()
