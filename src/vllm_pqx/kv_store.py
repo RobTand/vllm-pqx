@@ -12,6 +12,9 @@ proof of the storage tier, and transfers between the file and the KV pages past 
 
 The engine must run in its own process, as `vllm serve` does. With VLLM_ENABLE_V1_MULTIPROCESSING=0 the engine polls for
 the load without a pause and holds the interpreter lock, so the transfer threads almost stop. The connector refuses that.
+
+The store has no eviction; min_free_bytes is its only limit. DeepSeek V4.1 at 1,048,576 tokens takes 1.91 GB without
+windows. If vLLM stores every window block that it computes, 256 tokens are 17 files of 466,944 B, or 32.5 GB in all.
 """
 
 import contextlib
