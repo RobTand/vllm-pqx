@@ -24,6 +24,7 @@
     "mustUnderstandToken": {
       "type": "string",
       "enum": [
+        "moe_reference_boundaries",
         "per_expert_mixed_k",
         "split_gate_up_k",
         "urtq1",

@@ -1052,11 +1052,12 @@ def prepare_urtq1_linear(trellises, su, sv, k2, act, pool, *, names=(), rows, he
 
 
 def prepare_urtq1_moe(trellises, su, sv, codec, k2, rotation, g2l, h, i, topk, activation, limit, pool,
-                     *, names, rows, codecs, sidecar_sha256="", prefix="", tp_rank=0, tp_size=1, ep_rank=0, ep_size=1):
+                     *, names, rows, codecs, reference=False, sidecar_sha256="", prefix="", tp_rank=0, tp_size=1, ep_rank=0, ep_size=1):
     device = _urtq1_operands(trellises, su, sv, k2)
     require(g2l.device == device and g2l.dtype == torch.long and g2l.ndim == 1 and g2l.is_contiguous()
             and not g2l.is_neg() and g2l.data_ptr() % 16 == 0, "URTQ1 invalid expert map storage")
-    plan = get_urtq_ext(device).Urtq1MoePlan(trellises, su, sv, codec, k2, rotation, g2l, h, i, topk, activation, limit)
+    plan = get_urtq_ext(device).Urtq1MoePlan(trellises, su, sv, codec, k2, rotation, g2l, h, i, topk, activation, limit,
+                                             **({"reference": True} if reference else {}))
     roles = 2 if activation == "relu2_no_mul" else 3
     expected = _storage_sizes(itertools.chain(trellises, su, sv))
     live = _storage_sizes(plan.resident_tensors())
@@ -1075,7 +1076,7 @@ def prepare_urtq1_moe(trellises, su, sv, codec, k2, rotation, g2l, h, i, topk, a
         ep_rank=ep_rank,
         ep_size=ep_size,
         geometry=(
-            int(h), int(i), int(topk), str(activation), limit_bits,
+            int(h), int(i), int(topk), str(activation), limit_bits, bool(reference),
             tuple(int(c) for c in codec), tuple(int(r) for r in k2),
             tuple(int(r) for r in rotation), tuple(str(c) for c in codecs),
         ),

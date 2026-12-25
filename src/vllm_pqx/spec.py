@@ -101,6 +101,16 @@ def register_auxiliary_group(spec, *, registry=None):
     groups[spec.owner] = spec
 
 
+_MODEL_AUXILIARY = {}
+
+
+def register_model_auxiliary(model_type, build):
+    """build(text_config) yields the auxiliary groups of one model_type. A checkpoint of that model must hold every group."""
+    require(isinstance(model_type, str) and model_type and callable(build) and _MODEL_AUXILIARY.get(model_type, build) is build,
+            f"invalid or duplicate model auxiliary {model_type!r}")
+    _MODEL_AUXILIARY[model_type] = build
+
+
 @dataclass
 class LeafSpec:
     name: str
@@ -570,7 +580,7 @@ def _plain(leaf, parts, meta):
                      or (gu_shape[1] == dn_shape[2] and gu_shape[2] == 2 * dn_shape[1])),
                 f"{name} packed experts geometry mismatch")
         return
-    require("weight" in parts and parts.keys() <= {"weight", "bias", "e_score_correction_bias"},
+    require("weight" in parts and parts.keys() <= {"weight", "bias", "e_score_correction_bias", "bias_vl"},
             f"{name} unexpected tensors {parts.keys()}")
     dtype, shape = parts["weight"]
     require(dtype in FLOAT_DTYPES and shape, f"{name}.weight invalid dtype or shape")
@@ -734,7 +744,8 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
         raise ValueError(f"tensor_storage mismatch {storage.keys() ^ grouped.keys()}")
     required = {"pad_tensors"} if pads else set()
     auxiliary = _AUXILIARY_GROUPS.copy()
-    for group in auxiliary_groups or ():
+    build = _MODEL_AUXILIARY.get(cfg.get("model_type"))
+    for group in (*(auxiliary_groups or ()), *(build(cfg.get("text_config", cfg)) if build else ())):
         register_auxiliary_group(group, registry=auxiliary)
         require(group.owner in grouped, f"missing auxiliary owner {group.owner}")
     defaults = _leaf_defaults(q)

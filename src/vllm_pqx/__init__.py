@@ -8,6 +8,7 @@ def register():
     if _REGISTERED:
         return
     from vllm.model_executor.layers import quantization
+    from . import dsv41  # noqa: F401 - declares the fixed tensors of deepseek_v41 checkpoints
     from . import loader  # Registers --load-format pqx.
     from .config import PqxConfig
     from .qwen4_model import register_qwen4

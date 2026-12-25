@@ -191,6 +191,7 @@ Every compliant PQX reader **MUST** perform a `must_understand` preflight **befo
 | `"custom_rotation"` | Any leaf's effective `rotation` differs from its group default (`DEFAULT_TRELLIS_ROT` for trellis, including every `urtq1` leaf whose `kind` is `"none"`; `DEFAULT_NATIVE_ROT` for native). |
 | `"bf16_scales"` | Any leaf sets `scale_dtype == "bf16"` or stores `su`/`sv`/`suh`/`svh` in `BF16`. |
 | `"native_fp8_fp4"` | Any leaf has `quant_format: "fp8_e4m3"`. The token keeps its published name; v1.0 has no FP4 or MX weight format. |
+| `"moe_reference_boundaries"` | Routed experts keep the BF16 boundaries of the reference model: gate and up outputs are cast to BF16, the down role reads `BF16(w * act)`, each expert output is cast to BF16, and `w` is not applied again. |
 | `"per_expert_mixed_k"` | Experts in any MoE `(layer, projection)` cohort do not all share the same `bits_per_weight`. |
 | `"split_gate_up_k"` | Any gated URTQ1 MoE expert has `K_gate != K_up`. |
 | `"pad_tensors"` | Any shard contains explicit padding tensors (`__pqx_pad__.*`) or `shard_alignment.pad_tensors == true`. |

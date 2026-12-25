@@ -37,10 +37,12 @@ STRICT_RATES = STRICT_INT_RATES + STRICT_HALF_RATES
 PAD_TO = 128
 TILE = 16
 URTQ1_ACTIVATION_PRECISION_TOKEN = "per_leaf_activation_precision_v2"
+# Routed experts keep the BF16 boundaries of the reference model: down reads RN_BF16(w * act), and w is not applied again
+MOE_REFERENCE_TOKEN = "moe_reference_boundaries"
 RESERVED_MUST_UNDERSTAND_TOKENS = frozenset({
     "per_expert_mixed_k", "split_gate_up_k", "custom_rotation", "native_fp8_fp4",
     "bf16_scales", "pad_tensors", "urtq1",
-    "per_leaf_activation_precision", URTQ1_ACTIVATION_PRECISION_TOKEN,
+    "per_leaf_activation_precision", URTQ1_ACTIVATION_PRECISION_TOKEN, MOE_REFERENCE_TOKEN,
 })
 ACTIVATION_PRECISION_BITS = (4, 8, 16)
 DEFAULT_ACTIVATION_BITS = 16

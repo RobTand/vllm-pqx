@@ -9,7 +9,7 @@ from vllm.model_executor.utils import set_weight_attrs
 
 from . import ops
 from .runtime_contract import SLAB_ALIGNMENT as _MOE_SLAB_ALIGN, aligned_slab_slot
-from .spec_ext import QUANT_FORMAT_URTQ1, TILE, URTQ1_WEIGHT, require
+from .spec_ext import MOE_REFERENCE_TOKEN, QUANT_FORMAT_URTQ1, TILE, URTQ1_WEIGHT, require
 from .tp_spans import require_tp
 
 # Native MoE kernels implement tanh-approximate GELU (not exact erf GELU).
@@ -123,6 +123,8 @@ class PqxMoEMethod(FusedMoEMethodBase):
             raise NotImplementedError(f"{self.prefix} swiglu_limit requires silu activation")
         self.swiglu_limit = next(iter(limits.values()), None)
         self.act_limit = self.swiglu_limit or 0.0
+        self.reference = self.config is not None and MOE_REFERENCE_TOKEN in self.config.checkpoint.must_understand
+        require(not self.reference or self.act_name == "silu" and self.act_limit, f"{self.prefix} {MOE_REFERENCE_TOKEN} needs clamped silu")
         up = getattr(layer, "ckpt_up_proj_name", "up_proj" if self.gated else None)
         if self.gated != (up is not None) or self.gated != self.moe.is_act_and_mul:
             raise ValueError(f"{self.prefix} activation and up projection disagree")
@@ -398,7 +400,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
             trellises, su, sv, codecs, rates, rotations, g2l_tensor,
             self.hidden_size, self.inter_logical, self.topk,
             self._native_activation, self.act_limit, self._urtq_pool,
-            names=names, rows=rows, codecs=("urtq1",),
+            names=names, rows=rows, codecs=("urtq1",), reference=self.reference,
             sidecar_sha256=sidecar_sha256, prefix=self.prefix,
             tp_rank=0 if tp_rank is None else tp_rank,
             tp_size=1 if tp_size is None else tp_size,
@@ -409,7 +411,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
         ops.register_custom_ops()
         # vLLM also warms each capture bucket on its capture stream.
         warm_key = ("urtq1", self.hidden_size, self.inter_logical, self.local_num_experts, self.topk,
-                    self._native_activation, self.act_limit, self._params_dtype, ("urtq1",),
+                    self._native_activation, self.act_limit, self.reference, self._params_dtype, ("urtq1",),
                     device, ops.stream_id(device))
         seen = self.config._warm_moe_keys if self.config else None
         if seen is None or warm_key not in seen:

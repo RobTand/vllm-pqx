@@ -18,6 +18,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, 
 
 from . import ops, ring
 from .delegate import NativeDelegationRegistry, _stock_config, declared_activation_bits
+from .grouped_linear import PqxGroupedLinearMethod, group_leaves, is_grouped_linear
 from .linear import PqxLinearMethod
 from .native_dispatch import detect_hardware_profile, plan_native_dispatch
 from .release import LOAD_FORMAT, RELEASE_ENV, Release
@@ -981,6 +982,10 @@ class PqxConfig(QuantizationConfig):
             if method is not None and leaf.is_ring_embedding:
                 self._claimed_modules.add(prefix)
             return method
+        elif is_grouped_linear(layer):
+            group = group_leaves(leaves, prefix)
+            self._claimed_leaves.update(leaf.name for leaf in group)
+            return PqxGroupedLinearMethod(group, prefix=prefix, config=self)
         elif isinstance(layer, linear.LinearBase):
             names, stacked = _components(layer, prefix, self.packed_modules_mapping, leaves)
         else:
