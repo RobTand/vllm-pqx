@@ -44,6 +44,7 @@ class TieredTable(nn.Module):
 
     dp_size = 1
     cpu_offload = packed_fp4 = False
+    _packed = None                                                   # vLLM collapses the huge pages of a host table only
 
     def __init__(self, source, heads):
         from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
