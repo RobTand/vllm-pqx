@@ -1084,6 +1084,7 @@ class _PqxQwen4Model:
         allow = parse_allow_cudagraph(os.environ.get(ALLOW_CUDAGRAPH_ENV))
         ple_mode = parse_ple_mode(os.environ.get(PLE_MODE_ENV))
         embed_mode = parse_embed_mode(os.environ.get(EMBED_MODE_ENV))
+        require(embed_mode not in ("nvme", "rdma"), f"{EMBED_MODE_ENV}={embed_mode} is not available for Qwen4")
         ple_source = parse_ple_source(os.environ.get(PLE_SOURCE_ENV))
         check_ple_source(ple_mode, ple_source)
         parse_rdma_sha256(os.environ.get(RDMA_SHA256_ENV))  # Validated here; topology detection reads it again.

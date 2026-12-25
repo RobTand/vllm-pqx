@@ -6,7 +6,9 @@ import inspect
 import os
 import re
 import weakref
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
+from pathlib import Path
 from types import MappingProxyType
 
 import torch
@@ -19,12 +21,12 @@ from .delegate import NativeDelegationRegistry, _stock_config, declared_activati
 from .linear import PqxLinearMethod
 from .native_dispatch import detect_hardware_profile, plan_native_dispatch
 from .release import LOAD_FORMAT, RELEASE_ENV, Release
-from .tiering import (EMBED_MODE_ENV, detect_host_topology, parse_embed_mode,
-                            select_embed_placement)
+from .tiering import (EMBED_MODE_ENV, NVME_ROOT_ENV, RDMA_ROOT_ENV, EmbedPlacementDecision, detect_host_topology,
+                      parse_embed_mode, select_embed_placement, storage_of)
 from .spec import (component_names, in_component, load_and_validate_checkpoint, mapped_tensor_key,
                    register_auxiliary_group, validate_raw_quant_config)
 from .spec_ext import (URTQ1_WEIGHT, DEFAULT_ACTIVATION_BITS, LEAF_TRELLIS_FORMATS, NATIVE_FORMATS,
-                       PAD_TENSOR_PREFIXES, QUANT_FORMAT_URTQ1, QUANT_METHOD, TORCH_TO_WIRE_DTYPE,
+                       PAD_TENSOR_PREFIXES, PLE_SIDECAR_OWNER, QUANT_FORMAT_URTQ1, QUANT_METHOD, TORCH_TO_WIRE_DTYPE,
                        extract_leaf_suffix, is_pad_key, require, split_tensor_key)
 from .stacked_linear import urtq1_stack_leaves, lookup_stacked_linear
 
@@ -259,6 +261,95 @@ class _HostRamEmbeddingMethod:
         return ops.host_ram_embedding_forward(input_, layer.weight, owner=layer)
 
     apply = embedding
+
+
+class _StreamedEmbeddingMethod:
+    """Read the embed_tokens rows of each step from the file. No row stays between two steps, so a step can never use old
+    ones. In a breakable graph the read runs between the segments. A full graph is refused. With TP, vLLM passes ids of
+    this rank's vocabulary shard, then masks the other ranks' tokens and reduces."""
+
+    requires_device_loading = False
+
+    def __init__(self, table, between_segments=lambda read: read):
+        self.table, self.first, self._read = table, 0, between_segments(self._read)
+
+    def create_weights(self, layer, input_size_per_partition, output_partition_sizes, input_size, output_size,
+                       params_dtype, **extra_weight_attrs):
+        s = self.table.spec
+        require((layer.org_vocab_size, input_size) == (s.rows, s.dim) and params_dtype == torch.bfloat16,
+                f"streamed embed_tokens needs a bf16 table of [{layer.org_vocab_size}, {input_size}]")
+        weight = torch.nn.Parameter(torch.empty((0, input_size), dtype=params_dtype), requires_grad=False)
+
+        def loader(param, loaded, *args, **kwargs):
+            require(tuple(loaded.shape) == (s.rows, s.dim), "streamed embed_tokens shape")
+
+        weight.weight_loader = loader
+        layer.register_parameter("weight", weight)
+        layer.use_fused_embedding = False  # The fused lookup would read the empty weight.
+        self.first = layer.shard_indices.org_vocab_start_index if layer.tp_size > 1 else 0
+
+    def _read(self, ids, out):
+        self.table.refuse_capture()  # Before the copy to the host, which a capture cannot contain.
+        allowed = nullcontext
+        if ids.is_cuda:
+            from vllm.utils.gpu_sync_debug import gpu_sync_allowed as allowed
+        with allowed():
+            rows = ids.reshape(-1).cpu() + self.first
+        # A BF16 row is its own decoded form, so the file bytes go straight to the output.
+        self.table.finish(self.table.start(rows), out=out.view(len(rows), -1).view(torch.uint8))
+
+    def embedding(self, layer, input_):
+        out = input_.new_empty((*input_.shape, self.table.spec.dim), dtype=torch.bfloat16)
+        self._read(input_, out)  # A breakable graph replays this call with the same two addresses.
+        return out
+
+    apply = embedding
+
+
+# Up to this many rows, a read on the calling thread takes no longer than waking the reader pool (measured on GB10, 20 ms
+# after the last step, with a busy and with a sleeping caller). No layer runs before embed_tokens to hide the wait.
+EMBED_INLINE_ROWS = {"nvme": 4, "rdma": 1}
+
+
+def _embed_path(cfg, leaf, mode):
+    """The shard that holds embed_tokens, in the local or RDMA copy of the release that the environment names."""
+    key, = leaf.stored_tensors
+    name = cfg.checkpoint.key_files[key]
+    return name, os.path.join(os.environ.get(RDMA_ROOT_ENV if mode == "rdma" else NVME_ROOT_ENV) or cfg.release.root, name)
+
+
+def _streamed_embedding(cfg, leaf, prefix, mode):
+    """embed_tokens from a verified copy of its shard on the storage kind that mode names. Nothing else is accepted."""
+    from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+
+    from .row_tables import OpenTable, RowTable, TableSpec
+
+    require(cfg.release is not None, f"{EMBED_MODE_ENV}={mode} needs {RELEASE_ENV}")
+    (_, desc), = leaf.stored_tensors.items()
+    require(desc["dtype"] in ("BF16", "bfloat16") and len(desc["shape"]) == 2, f"{prefix}: {mode} needs one BF16 table")
+    name, path = _embed_path(cfg, leaf, mode)
+    rows, dim = desc["shape"]
+    device = torch.get_default_device()
+    try:
+        import pqx_ext as ext
+    except ImportError:
+        ext = None  # The reads then use Python threads, which RowTable refuses on a GPU.
+    table = OpenTable(path, TableSpec(leaf.raw_name, rows, dim, "bf16"), cfg.release.digest(name), mode)
+    return _StreamedEmbeddingMethod(RowTable(table, device=device, ext=ext, inline_rows=EMBED_INLINE_ROWS[mode]),
+                                     eager_break_during_capture)
+
+
+def _embed_can_stream(cfg, leaf):
+    """What auto needs before it may stream: a pinned release, one BF16 table, and an engine without full CUDA graphs."""
+    from vllm.config import get_current_vllm_config
+
+    desc = next(iter(leaf.stored_tensors.values()))
+    if cfg.release is None or len(leaf.stored_tensors) != 1 or desc["dtype"] not in ("BF16", "bfloat16"):
+        return False
+    vllm_config = get_current_vllm_config()
+    graphs, mode = vllm_config.compilation_config, vllm_config.compilation_config.cudagraph_mode
+    return bool(vllm_config.model_config.enforce_eager or mode is None or mode.name == "NONE"
+                or graphs.use_breakable_cudagraph and not mode.has_full_cudagraphs())
 
 
 def _current_tp_size() -> int:
@@ -832,8 +923,14 @@ class PqxConfig(QuantizationConfig):
                 raise NotImplementedError(f"{prefix} unsupported quantized input embedding")
             embed_mode = parse_embed_mode(os.environ.get(EMBED_MODE_ENV))
             if leaf.is_ring_embedding:
-                require(embed_mode != "host_ram", "ring token embeddings stay resident; host_ram refused")
+                require(embed_mode in ("auto", "resident"), f"ring token embeddings stay resident; {embed_mode} refused")
                 method = _ring_method(layer, leaf, self)
+            elif embed_mode in ("nvme", "rdma"):
+                require(not self._tied, f"{embed_mode} embed_tokens requires tie_word_embeddings=false")
+                method = _streamed_embedding(self, leaf, prefix, embed_mode)
+                self._embed_placement_decision = EmbedPlacementDecision(
+                    embed_mode, embed_mode, False, sum(int(td["n_bytes"]) for td in leaf.stored_tensors.values()),
+                    f"{EMBED_MODE_ENV}={embed_mode}")
             elif embed_mode == "host_ram":
                 require(not self._tied, "host_ram embed_tokens requires tie_word_embeddings=false")
                 embed_bytes = sum(int(td["n_bytes"]) for td in leaf.stored_tensors.values())
@@ -843,7 +940,7 @@ class PqxConfig(QuantizationConfig):
                     topo, embed_bytes=embed_bytes, mode="host_ram", is_ring_embedding=False,
                 )
                 method = _make_host_ram_embedding_method()
-            elif embed_mode == "auto" and not self._tied and not self.checkpoint.has_ngram_sidecar:
+            elif embed_mode == "auto" and not self._tied and PLE_SIDECAR_OWNER not in self.checkpoint.sidecar_files:
                 exec_dev = torch.get_default_device()
                 if exec_dev.type in ("cpu", "cuda"):
                     topo = detect_host_topology(device=exec_dev) if exec_dev.type == "cuda" else detect_host_topology()
@@ -861,6 +958,9 @@ class PqxConfig(QuantizationConfig):
                     )
                     body_bytes = (raw_body_bytes + tp_size - 1) // tp_size if raw_body_bytes else 0
                     kv_bytes = _estimate_auto_embed_kv_bytes(topo) if topo.is_uma is False else None
+                    streams = topo.is_uma is True and _embed_can_stream(self, leaf)
+                    if streams and storage_of(path := _embed_path(self, leaf, "nvme")[1]).kind == "nvme":
+                        topo = replace(topo, nvme_roots=(Path(path).parent,))
                     decision = select_embed_placement(
                         topo,
                         embed_bytes=embed_bytes,
@@ -868,9 +968,11 @@ class PqxConfig(QuantizationConfig):
                         kv_bytes=kv_bytes,
                         mode="auto",
                         is_ring_embedding=False,
+                        file_tiers=streams,
                     )
                     self._embed_placement_decision = decision
-                    method = _make_host_ram_embedding_method() if decision.mode == "host_ram" else None
+                    method = (_make_host_ram_embedding_method() if decision.mode == "host_ram" else
+                              _streamed_embedding(self, leaf, prefix, decision.mode) if decision.mode in ("nvme", "rdma") else None)
                 else:
                     method = None
             else:

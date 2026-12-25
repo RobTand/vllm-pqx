@@ -21,9 +21,8 @@ from .tiering import (
     _discrete,
     file_identity as _file_id,
 )
-from .spec_ext import read_header, require
+from .spec_ext import PLE_SIDECAR_OWNER, read_header, require
 
-PLE_SIDECAR_OWNER = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
 COMPANIONS = ("head_bias", "head_offsets", "head_vocab_sizes", "layer_multipliers")
 BUFFERS = ("ngram_heads_offsets", "ngram_heads_vocab_sizes", "layer_multipliers")
 BINDING = "qwen4_exp_ple"

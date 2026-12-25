@@ -26,6 +26,7 @@ COMPAT_PQX = "pqx-1.0"
 PAD_TENSOR_PREFIX = "__pqx_pad__."
 PAD_TENSOR_PREFIXES = (PAD_TENSOR_PREFIX,)
 SIDECAR_NGRAM = "ngram_embedding.safetensors"
+PLE_SIDECAR_OWNER = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"  # Qwen4
 MIN_ALIGN_BYTES, RECOMMENDED_ALIGN_BYTES = 4096, 16384
 ALLOWED_HEADER_ALIGNS = (MIN_ALIGN_BYTES, RECOMMENDED_ALIGN_BYTES, 65536)
 ALLOWED_TENSOR_ALIGNS = (128, *ALLOWED_HEADER_ALIGNS)
@@ -343,11 +344,12 @@ def _tensor_bounds(key, desc):
     return bounds
 
 
-def read_header(file):
+def read_header(file, size=None, widths=WIRE_WIDTH):
     """Return descriptors in physical order without reading any tensor data.
 
-    Check each descriptor in header order, then the contiguity of the spans in offset order."""
-    size = os.fstat(file.fileno()).st_size
+    Check each descriptor in header order, then the contiguity of the spans in offset order. size is the length of the
+    whole file when file holds only its header. widths names the accepted dtypes and their bytes."""
+    size = os.fstat(file.fileno()).st_size if size is None else size
     header, length = _read_header(file, size)
     metadata = header.pop("__metadata__", {})
     require(isinstance(metadata, dict) and all(isinstance(v, str) for v in metadata.values()), "invalid metadata")
@@ -360,7 +362,7 @@ def read_header(file):
                 and type(end := bounds[1]) is int and start >= 0 and end >= 0):
             raise ValueError(f"{key} offsets")
         dtype, shape = desc.get("dtype"), desc.get("shape")
-        if not (valid_shape(shape) and isinstance(dtype, str) and dtype in WIRE_WIDTH):
+        if not (valid_shape(shape) and isinstance(dtype, str) and dtype in widths):
             raise ValueError(f"{key} shape or dtype")
         rank = len(shape)
         if rank == 1:
@@ -373,7 +375,7 @@ def read_header(file):
             count = shape[0] * shape[1]
         else:
             count = math.prod(shape)
-        if end - start != count * WIRE_WIDTH[dtype]:
+        if end - start != count * widths[dtype]:
             raise ValueError(f"{key} non-contiguous offsets or byte width")
         spans.append((start, end, key, dtype, shape))
     spans.sort()  # Keys are unique, so the sort never compares dtype or shape.

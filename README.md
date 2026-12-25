@@ -120,7 +120,10 @@ and live post-body headroom:
 Optional environment overrides:
 - `PQX_PLE_MODE`: `auto` (default), `resident`, or `streaming`
 - `PQX_PLE_SOURCE`: `auto` (default), `device`, `pinned_ram`, `rdma`, or `file`
-- `PQX_EMBED_MODE`: `auto` (default), `resident`, or `host_ram`
+- `PQX_EMBED_MODE`: `auto` (default), `resident`, `host_ram`, `nvme`, or `rdma`. `nvme` and `rdma` read the rows of
+  a raw BF16 `embed_tokens` from its file in every step. They need a pinned release and run in eager mode or with
+  breakable CUDA graphs. On unified memory, `auto` selects `nvme` when all of that is true. Qwen4 keeps its own rules.
+- `PQX_NVME_ROOT`: optional directory of a local copy of the release for `nvme`
 - `PQX_ALLOW_CUDAGRAPH`: `1` (default; admits resident PLE and discrete `pinned_host` UVA PLE, with resident or pinned `host_ram` UVA `embed_tokens`; `file`/`rdma`/UMA streaming require `--enforce-eager`) or `0`
 - `PQX_RDMA_ROOT` / `PQX_RDMA_SHA256`: optional RDMA RAMdisk mirror directory and
   expected 64-hex SHA-256 digest for remote-RAM PLE streaming. The mount must carry NFS over RDMA. Without

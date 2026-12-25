@@ -1,0 +1,614 @@
+"""File-backed row tables: identity, exact reads, stale handles, cancellation, chunking and decode."""
+
+import hashlib
+import json
+import os
+import struct
+import threading
+from types import SimpleNamespace as NS
+
+import numpy as np
+import pytest
+import torch
+
+import _oracle
+from vllm_pqx import dsv41_tables, row_tables as rt, tiering
+
+DTYPE = {"BF16": 2, "F8_E4M3": 1, "F8_E8M0": 1, "I16": 2, "F16": 2, "I64": 8}
+
+
+def write(path, tensors, pad=0, metadata=None, edit=None):
+    """tensors: name -> (wire dtype, shape, bytes)."""
+    head, at = {"__metadata__": metadata or {"format": "pt"}}, 0
+    for name, (dtype, shape, raw) in tensors.items():
+        head[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [at, at + len(raw)]}
+        at += len(raw)
+    if edit:
+        edit(head)
+    raw = json.dumps(head).encode() + b" " * pad
+    path.write_bytes(struct.pack("<Q", len(raw)) + raw + b"".join(t[2] for t in tensors.values()))
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def raw_engram(tmp_path, owner="layers.1.engram.embed", rows=97, dim=64, seed=0, name="L1"):
+    g = torch.Generator().manual_seed(seed)
+    values = torch.randint(0, 127, (rows, dim), dtype=torch.uint8, generator=g)
+    scales = torch.randint(100, 140, (rows, dim // 32), dtype=torch.uint8, generator=g)
+    path = tmp_path / f"{name}.safetensors"
+    sha = write(path, {f"{owner}.weight": ("F8_E4M3", (rows, dim), values.numpy().tobytes()),
+                       "other": ("BF16", (3,), b"abcdef"),
+                       f"{owner}.scale": ("F8_E8M0", (rows, dim // 32), scales.numpy().tobytes())})
+    return path, sha, rt.TableSpec(owner, rows, dim, "e4m3_ue8m0"), values, scales
+
+
+def bf16(tmp_path, rows=50, dim=16):
+    data = torch.randn(rows, dim, generator=torch.Generator().manual_seed(1)).to(torch.bfloat16)
+    path = tmp_path / "embed.safetensors"
+    sha = write(path, {"embed.weight": ("BF16", (rows, dim), data.view(torch.uint8).numpy().tobytes())}, pad=5)
+    return path, sha, rt.TableSpec("embed", rows, dim, "bf16"), data
+
+
+def here(path):
+    """The storage that really holds the test's files."""
+    return tiering.storage_of(path).kind
+
+
+def opened(path, spec, sha, **kwargs):
+    return rt.RowTable(rt.OpenTable(path, spec, sha, here(path)), **kwargs)
+
+
+class Native:
+    """pqx_ext's start and wait pair. Reads land only while the gate is open, and a handle is good for one wait."""
+
+    def __init__(self):
+        self.jobs, self.fail, self.landed, self.inline, self.gate = {}, set(), [], [], threading.Event()
+        self.gate.set()
+
+    def ngram_gather_start_cpu(self, fd, base, width, ids, first, rows, out, inline_runs=0):
+        assert out.device.type == ids.device.type == "cpu"
+        assert out.is_contiguous() and out.size(1) * out.element_size() == width and out.size(0) == len(ids)
+        if not len(ids):
+            return 0
+        key, wanted = len(self.jobs) + 1, ids.tolist()
+        self.inline.append(len(ids) <= inline_runs)
+
+        def work():
+            assert self.gate.wait(30)
+            view = memoryview(out.numpy()).cast("B")
+            for i, row in enumerate(wanted):
+                view[i * width:(i + 1) * width] = os.pread(fd, width, base + row * width)
+            self.landed.append(key)
+
+        self.jobs[key] = threading.Thread(target=work)
+        self.jobs[key].start()
+        return key
+
+    def ngram_gather_wait_cpu(self, key):
+        self.jobs.pop(key).join() if key in self.jobs else pytest.fail(f"handle {key} was waited for twice")
+        self.jobs[f"done {key}"] = None  # Keeps the numbers unique.
+        if key in self.fail:
+            raise RuntimeError(f"pread failed {key}")
+
+
+@pytest.mark.parametrize("ext", (None, "native"))
+@pytest.mark.parametrize("budget", (2 * 66, 7 * 2 * 66, 1 << 20))
+def test_two_plane_rows_are_exact_in_caller_order(tmp_path, ext, budget):
+    path, sha, spec, values, scales = raw_engram(tmp_path)
+    table = opened(path, spec, sha, budget_bytes=budget, ext=Native() if ext else None)
+    ids = torch.randint(0, spec.rows, (40, 3), generator=torch.Generator().manual_seed(2))
+    ids[1] = ids[0]  # duplicates keep their places
+    packed = table.finish(table.start(ids))
+    flat = ids.reshape(-1)
+    assert torch.equal(packed, torch.cat((values[flat], scales[flat]), 1))
+    want = [_oracle.engram_row(values[i].tolist(), scales[i].tolist()) for i in flat.tolist()]
+    assert table.decode(packed).tolist() == want  # Four significant bits: BF16 is exact.
+    assert table.staging_bytes <= budget
+    fixed = torch.zeros_like(packed)
+    address = fixed.data_ptr()
+    table.finish(table.start(ids.flip(0)), out=fixed)
+    assert fixed.data_ptr() == address and torch.equal(fixed, packed.view(40, 3, -1).flip(0).reshape(120, -1))
+    assert table.finish(table.start(ids[:0])).shape == (0, spec.row_bytes)
+    table.close()
+
+
+def test_every_value_and_scale_byte_decodes_as_defined(tmp_path):
+    path, sha, spec, *_ = raw_engram(tmp_path)
+    table = opened(path, spec, sha)
+    codes = torch.tensor([c for c in range(256) if c & 127 != 127] + [0] * 2, dtype=torch.uint8).view(4, 64)
+    for scale in (0, 1, 7, 100, 127, 200, 246):  # 448 * 2^119 is the largest product below 2^128.
+        packed = torch.cat((codes, torch.full((4, 2), scale, dtype=torch.uint8)), 1)
+        want = [_oracle.engram_row(row.tolist(), [scale] * 2) for row in codes]
+        assert table.decode(packed, torch.float32).tolist() == want, scale
+        assert scale in (1, 7) or table.decode(packed).tolist() == want, scale  # Below 2^-126, BF16 drops bits.
+    zero = torch.cat((codes, torch.zeros((4, 2), dtype=torch.uint8)), 1)
+    assert not table.decode(zero).any()  # Stock vLLM gives 0 for exponent byte 0, not 2^-127.
+    table.close()
+
+
+@pytest.mark.parametrize("ext", (None, "native"))
+def test_a_scale_that_is_not_finite_is_refused_before_publication(tmp_path, ext):
+    g = torch.Generator().manual_seed(5)
+    values, scales = torch.randint(0, 127, (9, 64), dtype=torch.uint8, generator=g), torch.full((9, 2), 120, dtype=torch.uint8)
+    scales[7, 1] = 255
+    path = tmp_path / "bad.safetensors"
+    sha = write(path, {"t.weight": ("F8_E4M3", (9, 64), values.numpy().tobytes()), "t.scale": ("F8_E8M0", (9, 2), scales.numpy().tobytes())})
+    table = opened(path, rt.TableSpec("t", 9, 64, "e4m3_ue8m0"), sha, budget_bytes=2 * 2 * 66, ext=Native() if ext else None)
+    out = torch.full((9, 66), 3, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="scale that is not finite"):
+        table.finish(table.start(torch.arange(9)), out=out)
+    assert (out == 3).all()
+    assert torch.equal(table.finish(table.start(torch.arange(7)))[:, :64], values[:7])  # The table still works.
+    table.close()
+
+
+def test_payload_change_with_equal_shape_is_refused(tmp_path):
+    path, sha, spec, *_ = raw_engram(tmp_path)
+    blob = bytearray(path.read_bytes())
+    blob[-1] ^= 1
+    path.write_bytes(blob)
+    with pytest.raises(ValueError, match="sha256 differs"):
+        rt.OpenTable(path, spec, sha, here(path))
+    with pytest.raises(ValueError, match="trusted sha256 is required"):
+        rt.OpenTable(path, spec, None, here(path))
+
+
+def test_header_is_parsed_from_the_hashed_buffer(tmp_path, monkeypatch):
+    """A file swapped between two reads cannot supply a header that the digest does not cover."""
+    path, sha, spec, *_ = raw_engram(tmp_path)
+    good, reads = path.read_bytes(), []
+    real = os.pread
+
+    def pread(fd, n, offset):
+        reads.append((offset, n))
+        return real(fd, n, offset)
+
+    monkeypatch.setattr(os, "pread", pread)
+    table = rt.OpenTable(path, spec, sha, here(path))
+    header = 8 + struct.unpack("<Q", good[:8])[0]
+    assert [r for r in reads if r[0] < header] == [(0, 8), (8, header - 8)]  # read once, then hashed and parsed
+    table.close()
+
+
+@pytest.mark.parametrize("change, match", (
+    ({"rows": 96}, "expected F8_E4M3"), ({"dim": 32}, "expected F8_E4M3"), ({"owner": "layers.14.engram.embed"}, "expected"),
+    ({"codec": "bf16"}, "expected BF16"), ({"codec": "x"}, "unknown codec")))
+def test_a_table_accepts_only_its_own_declared_layout(tmp_path, change, match):
+    path, sha, spec, *_ = raw_engram(tmp_path)
+    fields = {f: getattr(spec, f) for f in ("owner", "rows", "dim", "codec")} | change
+    with pytest.raises(ValueError, match=match):
+        rt.OpenTable(path, rt.TableSpec(**fields), sha, here(path))
+
+
+def test_stale_foreign_and_repeated_ops_are_refused(tmp_path):
+    a = opened(*[(x := raw_engram(tmp_path, name="a"))[i] for i in (0, 2, 1)])
+    b = opened(*[(y := raw_engram(tmp_path, name="b", seed=1))[i] for i in (0, 2, 1)])
+    ids = torch.arange(5)
+    op_a, op_b = a.start(ids), b.start(ids)
+    with pytest.raises(ValueError, match="stale, foreign or completed"):
+        a.finish(op_b)
+    assert torch.equal(a.finish(op_a)[:, :64], x[3][:5]) and torch.equal(b.finish(op_b)[:, :64], y[3][:5])
+    for bad in (op_a, None, object()):
+        with pytest.raises(ValueError, match="stale, foreign or completed"):
+            a.finish(bad)
+    late = a.start(ids)
+    a.cancel(late)
+    with pytest.raises(ValueError, match="stale"):
+        a.finish(late)
+    with pytest.raises(ValueError, match="out of range"):
+        a.start(torch.tensor([97]))
+    with pytest.raises(ValueError, match="out of range"):
+        a.start(torch.tensor([-1]))
+    a.close(), b.close()
+    with pytest.raises(ValueError, match="closed"):
+        a.start(ids)
+
+
+def blocked(call):
+    """Run call on another thread and show that it cannot end before the reads do."""
+    result = []
+    thread = threading.Thread(target=lambda: result.append(call()))
+    thread.start()
+    thread.join(0.05)
+    assert not result and thread.is_alive()
+    return lambda: (thread.join(30), result)[1]
+
+
+@pytest.mark.parametrize("how", ("cancel", "close", "next step"))
+def test_late_reads_end_before_the_slabs_are_used_again(tmp_path, how):
+    """A step that failed between start and finish leaves a read in flight."""
+    path, sha, spec, values, _ = raw_engram(tmp_path)
+    native = Native()
+    table = opened(path, spec, sha, budget_bytes=4 * 66 * 2, ext=native)
+    native.gate.clear()
+    late, fd = table.start(torch.arange(8)), table._io.table.fd
+    finish = blocked({"cancel": lambda: table.cancel(late), "close": table.close, "next step": lambda: table.start(torch.arange(20, 28))}[how])
+    assert native.landed == [] and os.fstat(fd)
+    native.gate.set()
+    op, = finish()
+    assert sorted(native.landed)[:4] == [1, 2, 3, 4]  # Two slabs of two planes.
+    if how == "close":
+        with pytest.raises(OSError):
+            os.fstat(fd)
+        return
+    with pytest.raises(ValueError, match="stale"):
+        table.finish(late)
+    assert torch.equal(table.finish(op or table.start(torch.arange(20, 28)))[:, :64], values[20:28])
+    table.close()
+
+
+def test_a_failed_plane_read_raises_after_every_plane_landed(tmp_path):
+    path, sha, spec, values, _ = raw_engram(tmp_path)
+    native = Native()
+    table = opened(path, spec, sha, ext=native)
+    op = table.start(torch.arange(4))
+    native.fail.add(1)  # The first of the two planes.
+    with pytest.raises(RuntimeError, match="pread failed 1"):
+        table.finish(op)
+    assert sorted(native.landed) == [1, 2] and table._io.op is None
+    assert torch.equal(table.finish(table.start(torch.arange(4)))[:, :64], values[:4])
+    cancelled = table.start(torch.arange(4))
+    native.fail.update(range(1, 100))
+    with pytest.raises(RuntimeError, match="pread failed"):  # A drain reports its error and still frees the table.
+        table.cancel(cancelled)
+    native.fail.clear()
+    assert torch.equal(table.finish(table.start(torch.arange(4)))[:, :64], values[:4])
+    table.close()
+
+
+def test_a_launch_that_fails_after_the_first_plane_keeps_no_read(tmp_path):
+    path, sha, spec, values, _ = raw_engram(tmp_path)
+    native, real = Native(), Native.ngram_gather_start_cpu
+    table = opened(path, spec, sha, ext=native)
+    native.ngram_gather_start_cpu = lambda *a, **k: real(native, *a, **k) if not native.jobs else (_ for _ in ()).throw(OSError("no memory"))
+    with pytest.raises(OSError, match="no memory"):
+        table.start(torch.arange(4))
+    assert native.landed == [1] and table._io.op is None
+    del native.ngram_gather_start_cpu
+    assert torch.equal(table.finish(table.start(torch.arange(4)))[:, :64], values[:4])
+    table.close()
+
+
+def test_an_interrupted_wait_retires_the_table(tmp_path):
+    """After an interrupt nobody knows if the last read has ended, so its memory is never used again."""
+    path, sha, spec, *_ = raw_engram(tmp_path)
+    native = Native()
+    table = opened(path, spec, sha, ext=native)
+    op, fd = table.start(torch.arange(4)), table._io.table.fd
+    native.ngram_gather_wait_cpu = lambda key: (_ for _ in ()).throw(KeyboardInterrupt)
+    with pytest.raises(KeyboardInterrupt):
+        table.finish(op)
+    with pytest.raises(ValueError, match="closed"):
+        table.start(torch.arange(4))
+    assert table._io in rt._RETIRED
+    table.close()
+    os.fstat(fd)  # A late read still finds its own file behind the descriptor.
+    rt._RETIRED.remove(table._io)
+
+
+def test_a_failed_copy_is_fenced_before_the_slab_is_free(tmp_path, monkeypatch):
+    """The second plane cannot be copied, while the copy of the first one may still run on the device."""
+    path, sha, spec, *_ = raw_engram(tmp_path)
+    table, fenced = opened(path, spec, sha), []
+    monkeypatch.setattr(rt._Io, "fence", lambda io, slab, device: fenced.append((slab, io.op is not None)))
+    op = table.start(torch.arange(4))
+    table._io.slabs[0][1] = NS(size=lambda axis: 2, __getitem__=None)
+    monkeypatch.setattr(rt.TableSpec, "check_scales", lambda *a: None)
+    with pytest.raises(TypeError):
+        table.finish(op)
+    assert fenced == [(0, True)] and table._io.op is None
+
+
+def test_small_reads_of_an_unhidden_table_run_inline(tmp_path):
+    path, sha, spec, data = bf16(tmp_path)
+    native = Native()
+    table = opened(path, spec, sha, ext=native, inline_rows=3)
+    for ids in ([5], [9, 2, 9, 4], [1, 2, 3, 4], [[7]]):
+        flat = torch.tensor(ids).reshape(-1)
+        assert torch.equal(table.decode(table.finish(table.start(torch.tensor(ids)))), data[flat])
+        out = torch.zeros(len(flat), spec.row_bytes, dtype=torch.uint8)
+        table.finish(table.start(torch.tensor(ids)), out=out)
+        assert torch.equal(table.decode(out), data[flat])
+    assert native.inline == [True] * 4 + [False] * 2 + [True] * 2
+    reads, real = [], native.ngram_gather_start_cpu
+    native.ngram_gather_start_cpu = lambda fd, base, width, ids, *a, **k: reads.append(ids.tolist()) or real(fd, base, width, ids, *a, **k)
+    out = torch.zeros(3, spec.row_bytes, dtype=torch.uint8)
+    assert table.finish(table.start(torch.tensor([9, 2, 9])), out=out) is out and torch.equal(table.decode(out), data[[9, 2, 9]])
+    assert reads == [[9, 2, 9]]  # A small read keeps the caller's order and needs no sort.
+    op = table.start(torch.tensor([1, 5]))
+    os.utime(path, ns=(1, 1))
+    with pytest.raises(ValueError, match="changed after its digest"):
+        table.finish(op, out=out[:2])
+    assert torch.equal(table.decode(out), data[[9, 2, 9]])  # Nothing was published.
+    table.close()
+    old = Native()
+    old.ngram_gather_start_cpu = lambda fd, base, width, ids, first, rows, out: 0
+    with pytest.raises(ValueError, match="install a newer one"):
+        opened(path, spec, sha, ext=old, inline_rows=3)
+
+
+def test_host_memory_stays_on_the_host_under_another_default_device(tmp_path):
+    """vLLM builds a model under the target device."""
+    path, sha, spec, data = bf16(tmp_path)
+    with torch.device("meta"):
+        table = opened(path, spec, sha, ext=Native(), inline_rows=1)
+        assert {p.device.type for slab in table._io.slabs for p in slab} == {"cpu"}
+    assert torch.equal(table.decode(table.finish(table.start(torch.tensor([3])))), data[[3]])
+    table.close()
+
+
+def test_a_changed_file_is_refused_at_the_next_step(tmp_path):
+    path, sha, spec, *_ = raw_engram(tmp_path)
+    table = opened(path, spec, sha)
+    op = table.start(torch.arange(3))
+    os.utime(path, ns=(1, 1))
+    with pytest.raises(ValueError, match="changed after its digest"):
+        table.finish(op)
+    with pytest.raises(ValueError, match="changed after its digest"):
+        table.start(torch.arange(3))
+    table.close()
+
+
+def test_garbage_collection_waits_for_reads_in_flight(tmp_path):
+    path, sha, spec, *_ = raw_engram(tmp_path)
+    native = Native()
+    table = opened(path, spec, sha, ext=native)
+    fd = table._io.table.fd
+    native.gate.clear()
+    table.start(torch.arange(3))
+    threading.Timer(0.05, native.gate.set).start()
+    del table
+    import gc
+    gc.collect()
+    assert sorted(native.landed) == [1, 2]
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+def test_capture_refuses_reads_and_allows_decode(tmp_path):
+    path, sha, spec, data = bf16(tmp_path)
+    state = NS(capturing=False)
+    table = opened(path, spec, sha, capturing=lambda: state.capturing)
+    op = table.start(torch.tensor([[3, 1]], dtype=torch.int32))
+    state.capturing = True
+    with pytest.raises(RuntimeError, match="inside a graph capture"):
+        table.finish(op)
+    with pytest.raises(RuntimeError, match="inside a graph capture"):
+        table.start(torch.arange(2))
+    state.capturing = False
+    packed = table.finish(op)
+    state.capturing = True
+    assert torch.equal(table.decode(packed), data[[3, 1]])
+    table.close()
+
+
+def test_start_all_cancels_the_others_when_one_launch_fails(tmp_path):
+    path, sha, spec, data = bf16(tmp_path)
+    epath, esha, espec, values, _ = raw_engram(tmp_path)
+    tables = {"embed": opened(path, spec, sha), "L1": opened(epath, espec, esha)}
+    with pytest.raises(ValueError, match="out of range"):
+        rt.start_all(tables, {"embed": torch.arange(4), "L1": torch.tensor([10 ** 6])})
+    ops = rt.start_all(tables, {"embed": torch.arange(4), "L1": torch.arange(4)})
+    assert torch.equal(tables["L1"].finish(ops["L1"])[:, :64], values[:4])  # any consumption order
+    assert torch.equal(tables["embed"].decode(tables["embed"].finish(ops["embed"])), data[:4])
+    [t.close() for t in tables.values()]
+
+
+def small_config():
+    vectors = {"engram_max_ngram_size": 4, "engram_n_heads": 2, "engram_vocab_size": 100, "engram_layer_ids": [1, 14],
+               "engram_compressed_vocab_size": 50, "engram_head_dim": 32, "vocab_size": 60, "hidden_size": 16}
+    primes = [101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157]
+    return vectors | {"engram_num_embeddings": [sum(primes[:6]), sum(primes[6:])]}
+
+
+def test_declared_tables_are_independent():
+    specs = dsv41_tables.table_specs(small_config(), engram_k=None)
+    assert [(k, s.owner, s.codec) for k, s in specs.items()] == [
+        ("embed", "embed", "bf16"), ("L1", "layers.1.engram.embed", "e4m3_ue8m0"), ("L14", "layers.14.engram.embed", "e4m3_ue8m0")]
+    assert specs["L1"].rows == 660 and specs["L14"].rows == 864 and specs["L1"].row_bytes == 33
+    ring = dsv41_tables.table_specs(small_config(), engram_k=4)
+    assert ring["L14"].owner == "layers.14.engram.embed_tokens"
+    assert ring["L1"].row_bytes == 2 * (1 + 32 * 4 // 16) and ring["L1"].companions != ring["L14"].companions
+    bad = small_config() | {"engram_num_embeddings": [660, 865]}
+    with pytest.raises(ValueError, match="layer 14"):
+        dsv41_tables.table_specs(bad, engram_k=None)
+
+
+def test_released_geometry_and_row_bytes():
+    """The released config: row counts, row bytes and the shared increasing prime sequence."""
+    config = {"engram_max_ngram_size": 4, "engram_n_heads": 8, "engram_vocab_size": 16_000_000, "engram_layer_ids": [1, 14],
+              "engram_compressed_vocab_size": 99_092, "engram_head_dim": 256, "vocab_size": 129_280, "hidden_size": 5120,
+              "engram_num_embeddings": [384_006_168, 384_016_682]}
+    raw, ring = (dsv41_tables.table_specs(config, engram_k=k) for k in (None, 4))
+    assert (raw["embed"].rows, raw["embed"].row_bytes) == (129_280, 10_240)
+    assert [(raw[t].rows, raw[t].row_bytes, ring[t].row_bytes, raw[t].heads) for t in ("L1", "L14")] == [
+        (384_006_168, 264, 130, 24), (384_016_682, 264, 130, 24)]
+    v = dsv41_tables.engram_vectors(config)
+    assert max(v[1][0]) < min(v[14][0]) and all(m % 2 for layer in v.values() for m in layer[2])
+
+
+def oracle(history, vectors, pad):
+    """The published definition in Python integers for one position: history is newest first, -1 blocks."""
+    sizes, offsets, mult = vectors
+    seen, tokens = False, []
+    for t in history:
+        seen = seen or t == -1
+        tokens.append(pad if seen else t)
+    rolling, out, per = tokens[0] * mult[0], [], len(sizes) // (len(mult) - 1)
+    for order in range(1, len(mult)):
+        rolling ^= tokens[order] * mult[order]
+        out += [rolling % sizes[(order - 1) * per + h] + offsets[(order - 1) * per + h] for h in range(per)]
+    return out
+
+
+def test_hash_matches_the_definition_and_keeps_tokens_older_than_a_pad():
+    config = small_config()
+    pad = 7
+    g = torch.Generator().manual_seed(3)
+    window = torch.randint(0, 50, (200, 4), generator=g)
+    window[::5, 1] = pad  # a real pad token inside the window does not block what is older
+    window[::7, 2] = dsv41_tables.BLOCKED
+    window[::11, 0] = dsv41_tables.BLOCKED  # a masked token itself
+    for layer, vectors in dsv41_tables.engram_vectors(config).items():
+        got = dsv41_tables.engram_rows(window, vectors, pad)
+        assert got.tolist() == [oracle(row, vectors, pad) for row in window.tolist()], layer
+        assert int(got.min()) >= 0 and int(got.max()) < sum(vectors[0])
+    vectors = dsv41_tables.engram_vectors(config)[1]
+    a, b = torch.tensor([[5, pad, 9, 3]]), torch.tensor([[5, pad, 8, 3]])
+    assert not torch.equal(dsv41_tables.engram_rows(a, vectors, pad), dsv41_tables.engram_rows(b, vectors, pad))
+
+
+def ring_file(tmp_path, spec, shards=1, metadata=None, edit=None, drop=(), change=None):
+    """A sidecar with finite scales and random trellis bits: every bit pattern of a trellis is a valid code."""
+    g, width, owner = torch.Generator().manual_seed(11), spec.row_bytes // 2, spec.owner
+    rows = torch.randint(-32768, 32768, (spec.rows, width), dtype=torch.int16, generator=g)
+    rows[:, 0] = (torch.rand(spec.rows, generator=g) * 0.2 + 0.01).half().view(torch.int16)
+    if change:
+        change(rows)
+    per = -(-spec.rows // shards)
+    names = [f"{owner}.trellis"] if shards == 1 else [f"{owner}.shard_{i}.trellis" for i in range(shards)]
+    tensors = {n: ("I16", tuple(p.shape), p.numpy().tobytes()) for n, p in zip(names, rows.split(per))}
+    bias = (torch.randn(spec.heads, spec.dim, generator=g) * 0.1).half()
+    tensors[f"{owner}.head_bias"] = ("F16", (spec.heads, spec.dim), bias.numpy().tobytes())
+    for name, values in spec.companions.items():
+        tensors[f"{owner}.{name}"] = ("I64", (len(values),), struct.pack(f"<{len(values)}q", *values))
+    meta = {"format": "pqx_ngram_trellis", "version": "1", "codebook": "mul1", "source": "", "K": str(spec.k), "row_dim": str(spec.dim),
+            "rows": str(spec.rows), "shard_rows": str(per)} | (metadata or {})
+    path = tmp_path / "ring.safetensors"
+    return path, write(path, {k: v for k, v in tensors.items() if k not in drop}, metadata=meta, edit=edit), rows, bias
+
+
+def ring_spec(layer="L14", **changes):
+    spec = dsv41_tables.table_specs(small_config(), engram_k=4)[layer]
+    return rt.TableSpec(**{f: getattr(spec, f) for f in ("owner", "rows", "dim", "codec", "heads", "k", "companions")} | changes)
+
+
+def by_oracle(rows, bias, heads, k):
+    """[tokens, heads] table rows of each hash head in stream order, from the bytes that went into the file."""
+    return torch.from_numpy(np.stack([_oracle.ring_row(rows[r].numpy(), k, bias[h].numpy()) for r, h in heads]))
+
+
+def dequant(packed, k, heads, aux, out, rotate):
+    """pqx_ext.ngram_dequant on the CPU: row i uses row i % len(aux) of the bias."""
+    assert heads is None and rotate is False and packed.dtype == torch.int16
+    out.copy_(by_oracle(packed, aux, [(i, i % len(aux)) for i in range(len(packed))], k))
+
+
+@pytest.mark.parametrize("shards", (1, 3))
+@pytest.mark.parametrize("ranks", (1, 2))
+def test_a_ring_sidecar_serves_the_heads_of_each_rank(tmp_path, shards, ranks):
+    spec = ring_spec()
+    path, sha, rows, bias = ring_file(tmp_path, spec, shards)
+    table = opened(path, spec, sha)
+    table.ext = NS(ngram_dequant=dequant)
+    offsets, sizes = spec.companions["head_offsets"], spec.companions["head_vocab_sizes"]
+    g = torch.Generator().manual_seed(4)
+    ids = torch.stack([o + torch.randint(0, n, (5,), generator=g) for o, n in zip(offsets, sizes)], 1)
+    ids[3] = ids[1]
+    source, per = dsv41_tables.FileRowSource(table, 14), spec.heads // ranks
+    parts = []
+    for rank in range(ranks):
+        first = rank * per
+        out = torch.empty((5, per, spec.dim), dtype=torch.bfloat16)
+        source.finish(source.start(ids[:, first:first + per], first), out)
+        parts.append(out)
+    want = by_oracle(rows, bias, [(r, h) for row in ids.tolist() for h, r in enumerate(row)], 4).to(torch.bfloat16)
+    assert torch.isfinite(want).all() and torch.equal(torch.cat(parts, 1).view(-1, spec.dim), want)
+    if ranks == 2:
+        with pytest.raises(ValueError, match="do not belong to the hash heads 0:3"):
+            source.start(ids[:, 3:])  # Rank 1 without its head offset would get the bias of rank 0.
+        with pytest.raises(ValueError, match="no hash heads 4:7"):
+            source.start(ids[:, 3:], 4)
+    table.close()
+
+
+def test_the_ring_header_must_declare_this_table(tmp_path):
+    spec = ring_spec()
+    owner = spec.owner
+
+    def refused(match, spec=spec, **kwargs):
+        path, sha, *_ = ring_file(tmp_path, ring_spec(), **kwargs)
+        with pytest.raises(ValueError, match=match):
+            opened(path, spec, sha)
+
+    for key, value, match in (("format", "other", "PLE format"), ("version", "2", "PLE version"), ("codebook", "none", "PLE codebook"),
+                              ("source", "/model", "PLE source"), ("K", "3", "shape"), ("rows", "863", "shape"), ("row_dim", "48", "head dim")):
+        refused(match, metadata={key: value})
+    refused("shard sequence", shards=3, metadata={"shard_rows": "287"})
+    refused("shape", shards=3, metadata={"shard_rows": "289"})
+    refused("companion", drop=(f"{owner}.head_bias",))
+
+    def overlap(head):
+        head[f"{owner}.head_offsets"]["data_offsets"] = head[f"{owner}.head_vocab_sizes"]["data_offsets"]
+
+    refused("non-contiguous", edit=overlap)
+    refused("non-contiguous", edit=lambda head: head[f"{owner}.trellis"].update(data_offsets=[0, 8]))
+    refused("declares another table", spec=ring_spec(owner="layers.1.engram.embed_tokens"))
+    refused("declares another table", spec=ring_spec(rows=863))
+    other = dsv41_tables.table_specs(small_config(), engram_k=4)["L1"]
+    refused("config-derived", spec=ring_spec(companions=other.companions))
+    refused("layer_multipliers", spec=ring_spec(companions=spec.companions | {"layer_multipliers": (1, 3, 5)}))
+
+
+@pytest.mark.parametrize("bits", (0x7C00, 0x7E00, 0xFC00))
+def test_a_ring_scale_that_is_not_finite_is_refused(tmp_path, bits):
+    spec = ring_spec()
+    path, sha, rows, _ = ring_file(tmp_path, spec, change=lambda rows: rows[5].__setitem__(0, bits - 65536 if bits >= 32768 else bits))
+    table = opened(path, spec, sha)
+    with pytest.raises(ValueError, match="scale that is not finite"):
+        table.finish(table.start(torch.tensor([4, 5])))
+    assert torch.equal(table.finish(table.start(torch.tensor([4, 6]))).view(torch.int16), rows[[4, 6]])
+    table.close()
+
+
+def test_raw_planes_may_not_overlap(tmp_path):
+    path, _, spec, values, scales = raw_engram(tmp_path)
+    sha = write(path, {f"{spec.owner}.weight": ("F8_E4M3", (97, 64), values.numpy().tobytes()),
+                       f"{spec.owner}.scale": ("F8_E8M0", (97, 2), scales.numpy().tobytes())},
+                edit=lambda head: head[f"{spec.owner}.scale"].update(data_offsets=[0, 194]))
+    with pytest.raises(ValueError, match="non-contiguous"):
+        opened(path, spec, sha)
+
+
+def test_tables_open_together_and_serve_the_vllm_layer(tmp_path):
+    (p1, s1, spec1, v1, e1), (p2, s2, spec2, _) = raw_engram(tmp_path), bf16(tmp_path)
+    spec1 = rt.TableSpec(spec1.owner, spec1.rows, spec1.dim, spec1.codec, heads=3)
+    specs, files, digests = {"L1": spec1, "embed": spec2}, {"L1": p1, "embed": p2}, {"L1": s1, "embed": s2}
+    tables = dsv41_tables.open_tables(specs, files, digests, tier=here(p1), budget_bytes=4096)
+    assert sum(t.staging_bytes for t in tables.values()) <= 4096
+    source = dsv41_tables.FileRowSource(tables["L1"], 1)
+    assert (source.owner, source.rows, source.dim) == ("layers.1.engram.embed_tokens", 97, 64)
+    ids = torch.randint(0, 97, (5, 3), dtype=torch.int32, generator=torch.Generator().manual_seed(6))
+    ids[2] = -1
+    out = torch.full((5, 3, 64), 7.0, dtype=torch.bfloat16)
+    address = out.data_ptr()
+    source.finish(source.start(ids), out)
+    want = [[[0.0] * 64 if r < 0 else _oracle.engram_row(v1[r].tolist(), e1[r].tolist()) for r in row] for row in ids.tolist()]
+    assert out.tolist() == want and out.data_ptr() == address
+    [t.close() for t in tables.values()]
+
+
+@pytest.mark.parametrize("fault", ("digest", "budget", "tier"))
+def test_a_table_that_fails_to_open_leaves_no_descriptor(tmp_path, monkeypatch, fault):
+    (p1, s1, spec1, *_), (p2, s2, spec2, _) = raw_engram(tmp_path), bf16(tmp_path)
+    fds, real = [], rt.open_fd
+    monkeypatch.setattr(rt, "open_fd", lambda *a: fds.append(real(*a)) or fds[-1])
+    digests, budget, tier = {"L1": s1, "embed": "0" * 64 if fault == "digest" else s2}, 70 if fault == "budget" else 4096, here(p1)
+    match = {"digest": "sha256 differs", "budget": "below two rows", "tier": f"tier rdma is required, but the file is served by {tier}"}[fault]
+    with pytest.raises(ValueError, match=match):
+        dsv41_tables.open_tables({"L1": spec1, "embed": spec2}, {"L1": p1, "embed": p2}, digests,
+                                 tier="rdma" if fault == "tier" else tier, budget_bytes=budget)
+    assert len(fds) == 2
+    for fd in fds:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+
+def test_reads_leave_a_bounded_page_cache(tmp_path, monkeypatch):
+    path, sha, spec, values, _ = raw_engram(tmp_path)
+    table = opened(path, spec, sha, page_cache_bytes=10 * 4 * 4096)
+    drops = []
+    monkeypatch.setattr(rt, "fadvise", lambda fd, offset, length, advice: drops.append(advice))
+    for _ in range(3):
+        assert torch.equal(table.finish(table.start(torch.arange(8)))[:, :64], values[:8])
+    assert drops == ["POSIX_FADV_DONTNEED"]  # 8 rows of two planes count 32 pages: the second gather passes 40.
+    table.close()

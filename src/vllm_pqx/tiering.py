@@ -16,12 +16,13 @@ from typing import Literal, Protocol
 PLE_MODE_ENV = "PQX_PLE_MODE"
 MODES = ("auto", "resident", "streaming")
 EMBED_MODE_ENV = "PQX_EMBED_MODE"
-EMBED_MODES = ("auto", "resident", "host_ram")
+EMBED_MODES = ("auto", "resident", "host_ram", "nvme", "rdma")
 PLE_SOURCE_ENV = "PQX_PLE_SOURCE"
 PLE_SOURCES = ("auto", "file", "pinned_ram", "rdma", "device")
 STREAMING_SOURCES = {"file": "fd_pread", "pinned_ram": "pinned_host", "rdma": "rdma"}  # Source -> transport.
 ALLOW_CUDAGRAPH_ENV = "PQX_ALLOW_CUDAGRAPH"
 RDMA_ROOT_ENV = "PQX_RDMA_ROOT"
+NVME_ROOT_ENV = "PQX_NVME_ROOT"  # Directory of a local copy of the release. Default: the checkpoint itself.
 RDMA_SHA256_ENV = "PQX_RDMA_SHA256"
 # The order without measurements. Row gathers over NFS-RDMA are slower than local NVMe, so RDMA leads only when tier_metrics
 # say so.
@@ -65,7 +66,7 @@ def check_ple_source(mode, source):
            f"{PLE_SOURCE_ENV}=device needs resident PLE, not streaming")
 
 
-def parse_embed_mode(raw) -> Literal["auto", "resident", "host_ram"]:
+def parse_embed_mode(raw) -> Literal["auto", "resident", "host_ram", "nvme", "rdma"]:
     return _choice(EMBED_MODE_ENV, EMBED_MODES, raw)
 
 
@@ -356,19 +357,36 @@ class EmbedPlacementDecision:
 
 def select_embed_placement(topology: HostTopology, *, embed_bytes: int, body_bytes: int = 0, kv_bytes: int | None = None,
                            safety_margin_bytes: int = 1 << 30, mode: str | None = None,
-                           is_ring_embedding: bool = False, already_resident: bool = False) -> EmbedPlacementDecision:
-    """Offload a raw embed_tokens table to host RAM only on discrete VRAM. A UMA host copy frees nothing."""
+                           is_ring_embedding: bool = False, already_resident: bool = False,
+                           file_tiers: bool = False) -> EmbedPlacementDecision:
+    """Offload a raw embed_tokens table to host RAM only on discrete VRAM: a UMA host copy frees nothing. nvme and rdma
+    keep the table in its file and read each step's rows, on any memory type. On unified memory, auto streams from local
+    NVMe when the caller can stream (file_tiers), and from RDMA only when the pool cannot hold the table."""
     mode = parse_embed_mode(os.environ.get(EMBED_MODE_ENV) if mode is None else mode)
     _check(all(map(_bytes, (embed_bytes, body_bytes, safety_margin_bytes))) and (kv_bytes is None or _bytes(kv_bytes))
            and type(already_resident) is bool, "invalid embed placement inputs")
 
+    ladder = rank_backing_tiers(topology, safety_margin_bytes=safety_margin_bytes)
+    files = [t for t in ladder if t.partition(":")[0] in ("nvme", "rdma")]
+
     def decide(chosen, reason):
         host = chosen == "host_ram"
-        return EmbedPlacementDecision(chosen, "pinned_host" if host else "device", host, embed_bytes, reason)
+        tier = next((t for t in files if t.partition(":")[0] == chosen), "pinned_host" if host else "device")
+        return EmbedPlacementDecision(chosen, tier, host, embed_bytes, reason)
 
+    if mode in ("nvme", "rdma"):
+        _check(not is_ring_embedding, f"ring token embeddings stay resident; {mode} refused")
+        _check(any(t.partition(":")[0] == mode for t in files), f"{EMBED_MODE_ENV}={mode}: no {mode} tier on this host")
+        return decide(mode, f"{EMBED_MODE_ENV}={mode}")
     if topology.is_uma is not False:
         _check(mode != "host_ram",
                "host_ram embed_tokens offload requires discrete VRAM; unified or unknown memory refused")
+        short = (topology.is_uma is True and kv_bytes is not None and not already_resident and not is_ring_embedding
+                 and topology.device_free_bytes - body_bytes - kv_bytes - safety_margin_bytes < embed_bytes)
+        streams = file_tiers and topology.is_uma is True and not already_resident and not is_ring_embedding
+        if mode == "auto" and streams and files and (short or files[0].startswith("nvme")):
+            return decide(files[0].partition(":")[0], "auto: unified pool cannot hold embed_tokens; rows stream" if short else
+                          "auto: rows stream from local NVMe on unified memory")
         return decide("resident", "unified or unknown memory: a host copy frees nothing")
     if is_ring_embedding:
         _check(mode != "host_ram", "ring token embeddings stay resident; host_ram refused")
