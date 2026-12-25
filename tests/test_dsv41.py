@@ -41,6 +41,18 @@ def artifact(root, data=None, leaves=None, *, text=TEXT, config=None, **kwargs):
     return checkpoint(root, data, leaves, config=dict(model_type="deepseek_v41", text_config=text, tie_word_embeddings=False, **(config or {})), **kwargs)
 
 
+class GroupedLinear(ReferenceLinear):
+    """The grouped plan of pqx_ext: leaf i reads columns [i K, (i + 1) K) of x."""
+
+    def __init__(self, *args, grouped=False):
+        super().__init__(*args)
+        assert grouped and 1 <= len(self.views) <= 4
+
+    def result(self, x):
+        return torch.cat([((part.float() * u.float()) @ code) * v.float()
+                          for part, (_, u, v), code in zip(x.chunk(len(self.views), 1), self.views, self.codes)], dim=1)
+
+
 @pytest.fixture
 def ext(monkeypatch):
     made = SimpleNamespace(moe=[])
@@ -49,7 +61,7 @@ def ext(monkeypatch):
         made.moe.append(kwargs)
         return ReferenceMoe(*args)
 
-    module = SimpleNamespace(URTQ1_ABI_VERSION=1, Urtq1LinearPlan=ReferenceLinear, Urtq1MoePlan=moe)
+    module = SimpleNamespace(URTQ1_ABI_VERSION=1, Urtq1LinearPlan=GroupedLinear, Urtq1MoePlan=moe)
     monkeypatch.setattr(ops, "get_urtq_ext", lambda device: module)
     monkeypatch.setattr(ops, "urtq1_capture_bounds", lambda: ((1, 2), 8))
     return made
@@ -100,7 +112,7 @@ def test_each_group_reads_its_own_heads(runtime, ext, tmp_path, rows):
         parts.append(got)
         assert {k for k in cfg.written_keys} == data.keys()          # a rank reads and checks the groups that it discards
         held = {g for g in range(GROUPS) if any(True for _ in getattr(layer, f"g{g}").buffers())}
-        assert held == set(range(rank * heads, (rank + 1) * heads))
+        assert held == set(range(rank * heads, (rank + 1) * heads)) and len(layer._pqx_urtq1_plans) == GROUPS // size // 4
         with pytest.raises(RuntimeError, match="one input per group"):
             method.apply(layer, o[:, 0])
     assert torch.equal(parts[0], want.to(torch.bfloat16)) and torch.equal(torch.cat(parts[1:], 1), parts[0])

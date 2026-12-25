@@ -1014,14 +1014,14 @@ def require_a16_role(prefix, role, leaves):
                 f"{prefix} {role} run A16 activations, but {leaf.name} declares {leaf.activation_format or leaf.activation_bits}")
 
 
-def prepare_urtq1_linear(trellises, su, sv, k2, act, pool, *, names=(), rows, head=False,
+def prepare_urtq1_linear(trellises, su, sv, k2, act, pool, *, names=(), rows, head=False, grouped=False,
                         sidecar_sha256="", prefix="", tp_rank=0, tp_size=1):
     device = _urtq1_operands(trellises, su, sv, k2)
     require(1 <= len(k2) <= 4 and all(rate in URTQ1_K2 for rate in k2) and len({u.numel() for u in su}) == 1
             and (not head or len(k2) == 1) and len(act) == len(k2), "URTQ1 invalid linear plan geometry")
     require(not head or act[0] == "bf16", f"{prefix} URTQ1 head needs A16 activations")
     ext = get_urtq_ext(device)
-    plan = ext.Urtq1LinearPlan(trellises, su, sv, k2, act)
+    plan = ext.Urtq1LinearPlan(trellises, su, sv, k2, act, **({"grouped": True} if grouped else {}))
     executed = tuple(plan.activation_formats())  # of each leaf: the declared format, or bf16 when this GPU has no kernel for it
     require(len(executed) == len(act), "URTQ1 invalid plan activation modes")
     for want, have in zip(act, executed):
@@ -1031,7 +1031,7 @@ def prepare_urtq1_linear(trellises, su, sv, k2, act, pool, *, names=(), rows, he
             "URTQ1 invalid linear plan info")
     expected = _storage_sizes(itertools.chain(trellises, su, sv))
     require(_storage_sizes(plan.resident_tensors()) == expected, "URTQ1 linear resident planes disagree with the ABI")
-    k = su[0].numel()
+    k = su[0].numel() * (len(su) if grouped else 1)                   # a grouped plan reads one input per leaf
     n = sum(v.numel() for v in sv)
     plan_id = _urtq1_plan_key(
         "linear",
@@ -1040,7 +1040,7 @@ def prepare_urtq1_linear(trellises, su, sv, k2, act, pool, *, names=(), rows, he
         prefix=prefix,
         tp_rank=tp_rank,
         tp_size=tp_size,
-        geometry=(k, n, bool(head), tuple(int(r) for r in k2), tuple(v.numel() for v in sv), executed),
+        geometry=(k, n, bool(head), bool(grouped), tuple(int(r) for r in k2), tuple(v.numel() for v in sv), executed),
         tensors=tuple(itertools.chain(trellises, su, sv)),
     )
     handle = _Urtq1Handle(plan, pool, device, k, n, plan_id=plan_id, rows=rows, selected=n if head else None)
