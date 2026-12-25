@@ -30,6 +30,8 @@ def test_storage_kind_comes_from_the_mount_table(tmp_path, monkeypatch):
     (sysfs / "class/block").mkdir(parents=True)
     (sysfs / "devices/pci/nvme/nvme0n1/nvme0n1p2").mkdir(parents=True)
     os.symlink("../../devices/pci/nvme/nvme0n1/nvme0n1p2", sysfs / "class/block/nvme0n1p2")
+    (sysfs / "devices/pci/nvme/nvme1n1").mkdir(parents=True)
+    os.symlink("../../devices/pci/nvme/nvme1n1", sysfs / "class/block/nvme1n1")
     (sysfs / "class/block/dm-3/slaves").mkdir(parents=True)
     os.symlink("../../nvme0n1p2", sysfs / "class/block/dm-3/slaves/nvme0n1p2")
 
