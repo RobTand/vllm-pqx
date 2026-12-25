@@ -355,13 +355,7 @@ class StreamingNGramMixin:
             gathered = context.gather(1, gather_idx)
             valid = (src.unsqueeze(0) >= 0) & (in_seg >= shift)
             shifted.append(torch.where(valid, gathered, context.new_full((), self.eos_token_id)))
-        trusted = getattr(self.ngram_embedding, "_trusted_companions", None)
-        if trusted is not None and trusted[0].device == input_ids.device:
-            heads_offsets, heads_vocab_sizes, layer_mults = trusted
-        else:
-            heads_offsets = self.ngram_heads_offsets
-            heads_vocab_sizes = self.ngram_heads_vocab_sizes
-            layer_mults = self.layer_multipliers
+        heads_offsets, heads_vocab_sizes, layer_mults = self._companion_tensors(input_ids.device)
         adj_cols = columns + (self.ngram_size - 1)
         mixed = shifted[0] * layer_mults[0]
         for ngram in range(2, self.ngram_size + 1):
@@ -374,8 +368,51 @@ class StreamingNGramMixin:
             out[:, start:end].copy_(ids[request_indices, adj_cols])
         return out
 
+    def _companion_tensors(self, device):
+        trusted = getattr(self.ngram_embedding, "_trusted_companions", None)
+        if trusted is not None and trusted[0].device == device:
+            return trusted
+        return self.ngram_heads_offsets, self.ngram_heads_vocab_sizes, self.layer_multipliers
+
+    def _call_opaque_ple_ngram_ids(self, flat, query_start_loc, ngram_context, output=None):
+        """Invoke upstream ple_ngram_ids through Dynamo-opaque torch.ops.vllm.pqx_ple_ngram_ids with frozen companions."""
+        heads_offsets, heads_vocab_sizes, layer_mults = self._companion_tensors(flat.device)
+        if torch.compiler.is_compiling():
+            res = torch.ops.vllm.pqx_ple_ngram_ids(
+                flat,
+                query_start_loc,
+                ngram_context,
+                layer_mults,
+                heads_vocab_sizes,
+                heads_offsets,
+                int(self.eos_token_id),
+                int(self.heads_per_ngram),
+            )
+            if output is not None:
+                output.copy_(res)
+                return output
+            return res
+        return ops._run_ple_ngram_ids(
+            flat,
+            query_start_loc,
+            ngram_context,
+            layer_mults,
+            heads_vocab_sizes,
+            heads_offsets,
+            int(self.eos_token_id),
+            int(self.heads_per_ngram),
+            output=output,
+        )
+
     def _compute_ngram_ids(self, input_ids, query_start_loc, ngram_context, output=None):
-        if self._upstream_ids:  # nvidia or older amd: the upstream method, unchanged.
+        if self._upstream_ids:  # nvidia or older amd
+            flat = input_ids.reshape(-1)
+            if flat.is_cuda:
+                has_vllm_op = getattr(self, "_has_vllm_ple_ngram_ids", None)
+                if has_vllm_op is None:
+                    has_vllm_op = ops._resolve_vllm_ple_ngram_ids(required=False) is not None
+                if has_vllm_op:
+                    return self._call_opaque_ple_ngram_ids(flat, query_start_loc, ngram_context, output=output)
             if output is None:
                 return self.compute_ngram_ids(input_ids, query_start_loc, ngram_context)
             if self._upstream_ids_has_output:
@@ -388,13 +425,9 @@ class StreamingNGramMixin:
         if self._amd_ids_op is not None:  # Upstream amd: outside Inductor's FX graph, safe under HIP graph capture.
             self._amd_ids_op(flat, query_start_loc, ngram_context, out, self.layer_name)
         elif self._ple_ngram_ids is not None:
-            trusted = getattr(self.ngram_embedding, "_trusted_companions", None)
-            if trusted is not None and trusted[0].device == flat.device:
-                heads_offsets, heads_vocab_sizes, layer_mults = trusted
-            else:
-                heads_offsets = self.ngram_heads_offsets
-                heads_vocab_sizes = self.ngram_heads_vocab_sizes
-                layer_mults = self.layer_multipliers
+            if flat.is_cuda and getattr(self, "_ple_ngram_ids_is_vllm", False):
+                return self._call_opaque_ple_ngram_ids(flat, query_start_loc, ngram_context, output=output)
+            heads_offsets, heads_vocab_sizes, layer_mults = self._companion_tensors(flat.device)
             self._ple_ngram_ids(input_ids=flat, query_start_loc=query_start_loc, ngram_context=ngram_context,
                                 layer_multipliers=layer_mults,
                                 ngram_heads_vocab_sizes=heads_vocab_sizes,
@@ -643,6 +676,11 @@ def install_pqx_ple_embedding(quant_config, layout, *, tp_size=None, ep_size=1, 
                 self.max_num_reqs = max_num_reqs
                 self._amd_ids_op, self._amd_embed_op = (None, None) if layer_name is None else _amd_ple_ops()
                 self._ple_ngram_ids = getattr(ple_layer, "ple_ngram_ids", None)
+                resolved_ple_ids = ops._resolve_vllm_ple_ngram_ids(required=False)
+                self._has_vllm_ple_ngram_ids = resolved_ple_ids is not None
+                self._ple_ngram_ids_is_vllm = (
+                    self._ple_ngram_ids is not None and self._ple_ngram_ids is resolved_ple_ids
+                )
                 self.embedding_dim, self.head_dim = int(embedding_dim), s.row_dim
                 self.ngram_size, self.heads_per_ngram = int(config.ngram_size), int(config.heads_per_ngram)
                 self.ngram_heads, self.split_ngram_parts = s.num_heads, len(s.shard_names)

@@ -260,6 +260,43 @@ class _HostRamEmbeddingMethod:
     apply = embedding
 
 
+def _current_tp_size() -> int:
+    try:
+        from vllm.distributed import get_tensor_model_parallel_world_size
+
+        tp = get_tensor_model_parallel_world_size()
+        if type(tp) is int and tp > 1:
+            return tp
+    except Exception:
+        pass
+    return 1
+
+
+def _estimate_auto_embed_kv_bytes(topology) -> int:
+    """Estimate KV + unreserved-utilization headroom for non-Qwen4 PQX_EMBED_MODE=auto placement."""
+    min_kv = 1 << 30
+    cache_cfg = None
+    try:
+        from vllm.config import get_current_vllm_config
+
+        vllm_cfg = get_current_vllm_config()
+        cache_cfg = getattr(vllm_cfg, "cache_config", None)
+    except Exception:
+        cache_cfg = None
+    if cache_cfg is not None:
+        raw_kv = getattr(cache_cfg, "kv_cache_memory_bytes", None)
+        if type(raw_kv) is int and raw_kv > 0:
+            return raw_kv
+        util = getattr(cache_cfg, "gpu_memory_utilization", None)
+        total = getattr(topology, "device_total_bytes", None)
+        if (isinstance(util, (int, float)) and not isinstance(util, bool)
+                and 0.0 < util <= 1.0 and type(total) is int and total > 0):
+            requested = int(util * total)
+            unreserved = max(0, min(topology.device_free_bytes, total) - requested)
+            return min_kv + unreserved
+    return min_kv
+
+
 def _make_host_ram_embedding_method():
     from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 
@@ -299,6 +336,7 @@ class PqxConfig(QuantizationConfig):
         self._warm_moe_keys = set()
         self._expert_index = None
         self._hardware_profile = None
+        self._embed_placement_decision = None
         self._checked = self._tied = False
 
     @staticmethod
@@ -791,9 +829,40 @@ class PqxConfig(QuantizationConfig):
                 embed_bytes = sum(int(td["n_bytes"]) for td in leaf.stored_tensors.values())
                 exec_dev = torch.get_default_device()
                 topo = detect_host_topology(device=exec_dev) if exec_dev.type == "cuda" else detect_host_topology()
-                select_embed_placement(topo, embed_bytes=embed_bytes, mode="host_ram",
-                                       is_ring_embedding=False)
+                self._embed_placement_decision = select_embed_placement(
+                    topo, embed_bytes=embed_bytes, mode="host_ram", is_ring_embedding=False,
+                )
                 method = _make_host_ram_embedding_method()
+            elif embed_mode == "auto" and not self._tied and not self.checkpoint.has_ngram_sidecar:
+                exec_dev = torch.get_default_device()
+                if exec_dev.type in ("cpu", "cuda"):
+                    topo = detect_host_topology(device=exec_dev) if exec_dev.type == "cuda" else detect_host_topology()
+                    tp_size = _current_tp_size() if topo.is_uma is False else 1
+                    raw_embed_bytes = sum(int(td["n_bytes"]) for td in leaf.stored_tensors.values())
+                    embed_bytes = (raw_embed_bytes + tp_size - 1) // tp_size
+                    raw_body_bytes = (
+                        sum(
+                            int(td["n_bytes"])
+                            for name, lv in leaves.items()
+                            if lv is not leaf and not lv.is_ple_sidecar and name not in self._excluded_leaves
+                            for td in lv.stored_tensors.values()
+                        )
+                        if topo.is_uma is False else 0
+                    )
+                    body_bytes = (raw_body_bytes + tp_size - 1) // tp_size if raw_body_bytes else 0
+                    kv_bytes = _estimate_auto_embed_kv_bytes(topo) if topo.is_uma is False else None
+                    decision = select_embed_placement(
+                        topo,
+                        embed_bytes=embed_bytes,
+                        body_bytes=body_bytes,
+                        kv_bytes=kv_bytes,
+                        mode="auto",
+                        is_ring_embedding=False,
+                    )
+                    self._embed_placement_decision = decision
+                    method = _make_host_ram_embedding_method() if decision.mode == "host_ram" else None
+                else:
+                    method = None
             else:
                 method = None
             self._claimed_leaves.add(prefix)

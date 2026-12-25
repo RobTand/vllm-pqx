@@ -2820,3 +2820,114 @@ def test_partial_exclusion_on_expert_group_fails_closed(runtime, tmp_path):
     cfg3 = configured(runtime, r3)
     method = cfg3.get_quant_method(runtime.experts(), "model.vision_tower.layers.0.mlp.experts")
     assert method[0] == "plain"
+
+
+def test_config_embed_mode_auto_placement_discrete_vs_uma_and_tied(runtime, tmp_path, monkeypatch):
+    """Non-Qwen4 PQX_EMBED_MODE=auto offloads embed_tokens to UVA host_ram on tight discrete GPUs
+    while staying resident on UMA, roomy discrete GPUs, TP-sharded roomy ranks, tied heads, and explicit resident."""
+    import vllm_pqx.config as cfg_mod
+    from vllm_pqx.qwen4_tiering import HostTopology
+
+    GB = 1 << 30
+    emb_key = "model.embed_tokens.weight"
+    head_key = "lm_head.weight"
+    untied_dir = tmp_path / "untied_muse"
+    untied_dir.mkdir()
+    write(
+        untied_dir,
+        dense() | {
+            emb_key: ("BF16", [8, 16], bytes(8 * 16 * 2)),
+            head_key: ("BF16", [8, 16], bytes(8 * 16 * 2)),
+        },
+        config={"tie_word_embeddings": False},
+    )
+
+    def _make_cfg(embed_bytes=int(2.505 * GB), body_bytes=int(7.749 * GB)):
+        cfg = configured(runtime, untied_dir)
+        cfg.checkpoint.leaves["model.embed_tokens"].stored_tensors[emb_key]["n_bytes"] = embed_bytes
+        cfg.checkpoint.leaves[NAME].stored_tensors[NAME + ".ext.trellis"]["n_bytes"] = body_bytes
+        return cfg
+
+    monkeypatch.delenv("PQX_EMBED_MODE", raising=False)
+    monkeypatch.setattr(cfg_mod, "_current_tp_size", lambda: 1)
+    runtime.module("vllm.config", get_current_vllm_config=lambda: SimpleNamespace(
+        cache_config=SimpleNamespace(kv_cache_memory_bytes=None, gpu_memory_utilization=0.90),
+    ))
+
+    # 1. Tight 10 GB discrete GPU (e.g., RTX 3080 serving Muse Glimmer t0-10gb) -> auto chooses host_ram!
+    topo_10g = HostTopology(False, int(9.5 * GB), 32 * GB, device_total_bytes=10 * GB)
+    monkeypatch.setattr(cfg_mod, "detect_host_topology", lambda: topo_10g)
+    for env_val in (None, "auto"):
+        if env_val is None:
+            monkeypatch.delenv("PQX_EMBED_MODE", raising=False)
+        else:
+            monkeypatch.setenv("PQX_EMBED_MODE", env_val)
+        cfg = _make_cfg()
+        method = cfg.get_quant_method(runtime.embedding(), "model.embed_tokens")
+        assert method is not None and method.requires_device_loading is False
+        assert cfg._embed_placement_decision is not None and cfg._embed_placement_decision.mode == "host_ram"
+
+    # 2. 16 GB discrete GPU respects gpu_memory_utilization: 0.90 stays resident, 0.65 offloads to host_ram.
+    topo_16g = HostTopology(False, int(15.8 * GB), 32 * GB, device_total_bytes=16 * GB)
+    monkeypatch.setattr(cfg_mod, "detect_host_topology", lambda: topo_16g)
+    cfg_16g_hi = _make_cfg()
+    assert cfg_16g_hi.get_quant_method(runtime.embedding(), "model.embed_tokens") is None
+    assert cfg_16g_hi._embed_placement_decision.mode == "resident"
+
+    runtime.module("vllm.config", get_current_vllm_config=lambda: SimpleNamespace(
+        cache_config=SimpleNamespace(kv_cache_memory_bytes=None, gpu_memory_utilization=0.65),
+    ))
+    cfg_16g_lo = _make_cfg()
+    method_16g_lo = cfg_16g_lo.get_quant_method(runtime.embedding(), "model.embed_tokens")
+    assert method_16g_lo is not None and cfg_16g_lo._embed_placement_decision.mode == "host_ram"
+
+    # Explicit kv_cache_memory_bytes overrides gpu_memory_utilization estimate.
+    runtime.module("vllm.config", get_current_vllm_config=lambda: SimpleNamespace(
+        cache_config=SimpleNamespace(kv_cache_memory_bytes=2 * GB, gpu_memory_utilization=0.65),
+    ))
+    cfg_16g_kv = _make_cfg()
+    assert cfg_16g_kv.get_quant_method(runtime.embedding(), "model.embed_tokens") is None
+    assert cfg_16g_kv._embed_placement_decision.mode == "resident"
+
+    # 3. Roomy 24 GB discrete GPU -> stays resident.
+    topo_24g = HostTopology(False, 23 * GB, 64 * GB, device_total_bytes=24 * GB)
+    monkeypatch.setattr(cfg_mod, "detect_host_topology", lambda: topo_24g)
+    cfg_24g = _make_cfg()
+    assert cfg_24g.get_quant_method(runtime.embedding(), "model.embed_tokens") is None
+    assert cfg_24g._embed_placement_decision.mode == "resident"
+
+    # 4. UMA 128 GB (e.g., GB10) and unknown/CPU topology -> stay resident.
+    for topo in (
+        HostTopology(True, 100 * GB, 100 * GB, device_total_bytes=128 * GB),
+        HostTopology(None, 0, 64 * GB),
+    ):
+        monkeypatch.setattr(cfg_mod, "detect_host_topology", lambda _t=topo: _t)
+        cfg_u = _make_cfg()
+        assert cfg_u.get_quant_method(runtime.embedding(), "model.embed_tokens") is None
+        assert cfg_u._embed_placement_decision.mode == "resident"
+
+    # 5. TP=2 on tight 10 GB discrete GPU shards body + embed -> stays resident.
+    monkeypatch.setattr(cfg_mod, "detect_host_topology", lambda: topo_10g)
+    monkeypatch.setattr(cfg_mod, "_current_tp_size", lambda: 2)
+    cfg_tp2 = _make_cfg()
+    assert cfg_tp2.get_quant_method(runtime.embedding(), "model.embed_tokens") is None
+    assert cfg_tp2._embed_placement_decision.mode == "resident"
+    monkeypatch.setattr(cfg_mod, "_current_tp_size", lambda: 1)
+
+    # 6. Explicit PQX_EMBED_MODE=resident override stays resident even on tight 10 GB discrete GPU.
+    monkeypatch.setenv("PQX_EMBED_MODE", "resident")
+    cfg_res = _make_cfg()
+    assert cfg_res.get_quant_method(runtime.embedding(), "model.embed_tokens") is None
+    assert cfg_res._embed_placement_decision is None
+
+    # 7. Tied embedding on tight 10 GB discrete GPU stays resident under auto without raising.
+    monkeypatch.setenv("PQX_EMBED_MODE", "auto")
+    tied_dir = tmp_path / "tied_muse"
+    tied_dir.mkdir()
+    write(tied_dir, dense() | {emb_key: ("BF16", [8, 16], bytes(8 * 16 * 2))},
+          config={"tie_word_embeddings": True})
+    tied_cfg = configured(runtime, tied_dir)
+    tied_cfg.checkpoint.leaves["model.embed_tokens"].stored_tensors[emb_key]["n_bytes"] = int(2.505 * GB)
+    tied_cfg.checkpoint.leaves[NAME].stored_tensors[NAME + ".ext.trellis"]["n_bytes"] = int(7.749 * GB)
+    assert tied_cfg.get_quant_method(runtime.embedding(), "model.embed_tokens") is None
+    assert tied_cfg._embed_placement_decision is None

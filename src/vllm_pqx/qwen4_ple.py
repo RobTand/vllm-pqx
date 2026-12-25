@@ -383,6 +383,8 @@ class PqxPleRingEmbedding(nn.Module):
         return self._bound and not self._closed and (self._fd is None or self._uva_view is not None)
 
     def _capturing(self, t):
+        if torch.compiler.is_compiling():
+            return False
         fn = self._is_capturing_fn
         return bool(fn(t)) if fn is not None else t.is_cuda and torch.cuda.is_current_stream_capturing()
 
@@ -773,6 +775,8 @@ class PqxPleRingEmbedding(nn.Module):
                     if ev is not None:
                         ev.synchronize()
             require(file.tell() == layout.shard_offsets[-1][2], "PLE read extent")
+        if target.is_cuda:
+            ops.register_custom_ops()
         self._bind_companions(ple_embedding, target.device)
         if config is not None:
             config.mark_sidecar_bound(owner, layout.tensor_keys)
@@ -849,11 +853,12 @@ class PqxPleRingEmbedding(nn.Module):
             raise RuntimeError("streaming PLE is closed")
         require(self._bound and ngram_ids.device == self.packed.device, "PLE table unavailable on this device")
         self._check_ids(ngram_ids)
-        capturing = self._capturing(ngram_ids)
-        if capturing or ngram_ids.numel() <= ring.DEDUP_MIN_TOKENS * self.spec.num_heads:
+        compiling = torch.compiler.is_compiling()
+        capturing = False if compiling else self._capturing(ngram_ids)
+        if compiling or capturing or ngram_ids.numel() <= ring.DEDUP_MIN_TOKENS * self.spec.num_heads:
             # Fixed shape: one row per (token, head). heads=None lets the kernel use row % num_heads, so no check
-            # reads the device. Under capture the IDs come from the upstream hash, in range by construction.
-            if not capturing:
+            # reads the device. Under compile/capture the IDs come from the upstream hash, in range by construction.
+            if not compiling and not capturing:
                 require(((ngram_ids >= 0) & (ngram_ids < self.spec.rows)).all(), "PLE ID out of range")
             rows = self.packed.index_select(0, ngram_ids.reshape(-1).long())
             return self._decode(rows, None).view(*ngram_ids.shape, self.spec.row_dim)

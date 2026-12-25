@@ -814,3 +814,164 @@ def test_qwen4_uva_ple_graph_gates_amd_bypass_and_trusted_input_validation(runti
         lib._destroy()
 
     model.close()
+
+
+def test_streaming_ngram_upstream_ids_opaque_custom_op_compile_and_companion_immunity(runtime, monkeypatch, tmp_path):
+    """Upstream NVIDIA ple_ngram_ids routed through Dynamo-opaque torch.ops.vllm.pqx_ple_ngram_ids compiles
+    with 0 graph breaks (even when the underlying kernel calls @functools.cache) and uses frozen _trusted_companions."""
+    import functools
+    from vllm_pqx import ops, ring
+
+    monkeypatch.setattr(spec, "_AUXILIARY_GROUPS", {})
+    monkeypatch.setattr(stacked_linear, "_REGISTRY", {})
+    qm.build_qwen4_model_classes.cache_clear()
+    qm.register_gdn_auxiliary_groups(text_config=SMALL_TEXT_CONFIG)
+    qm.register_qwen4_stacked_linears()
+    qm.register_qwen4_sidecar()
+
+    ckpt_dir = tmp_path / "ckpt_nvidia_opaque"
+    write_native_qwen4_checkpoint(ckpt_dir, text_config=SMALL_TEXT_CONFIG, include_visual=False, include_mtp=False)
+
+    ext = fake_ngram_ext()
+    _install_fake_qwen4_backend(runtime, backend="nvidia", fused_ple_kv=True)
+    runtime.module("vllm.platforms", current_platform=SimpleNamespace(
+        is_rocm=lambda: False, is_cuda=lambda: True, is_cuda_alike=lambda: True,
+    ))
+    cond_cls, _ = qm.build_qwen4_model_classes()
+
+    qcfg = runtime.config.from_config(json.loads((ckpt_dir / "config.json").read_text())["quantization_config"])
+    qcfg.packed_modules_mapping.update({
+        "in_proj_ba": ["in_proj_b", "in_proj_a"],
+        "kv_proj": ["key_proj", "value_proj"],
+    })
+    qcfg.maybe_update_config(str(ckpt_dir))
+    qcfg.apply_vllm_mapper(cond_cls.hf_to_vllm_mapper)
+    vcfg = SimpleNamespace(
+        quant_config=qcfg,
+        parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1,
+                                        enable_expert_parallel=False, use_sequence_parallel_moe=False),
+        model_config=SimpleNamespace(model=str(ckpt_dir), enforce_eager=True,
+                                     hf_config=SimpleNamespace(),
+                                     hf_text_config=SimpleNamespace(**SMALL_TEXT_CONFIG), max_model_len=256,
+                                     multimodal_config=SimpleNamespace(language_model_only=True)),
+        cache_config=SimpleNamespace(kv_cache_memory_bytes=None, gpu_memory_utilization=0.9),
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        lora_config=None,
+        speculative_config=None,
+    )
+
+    layout = ple.read_and_validate_ple_companions(ckpt_dir / "ngram_embedding.safetensors", SMALL_TEXT_CONFIG)
+    resident = ple.PqxPleRingEmbedding(layout, out_dtype=torch.bfloat16, ext=ext)
+    resident.load_from_sidecar(ckpt_dir / "ngram_embedding.safetensors", text_config=SMALL_TEXT_CONFIG)
+
+    @functools.cache
+    def _untraceable_pdl_probe() -> bool:
+        return True
+
+    received_offsets = []
+
+    def _fake_upstream_ple_ngram_ids(*, input_ids, query_start_loc, ngram_context, layer_multipliers,
+                                     ngram_heads_vocab_sizes, ngram_heads_offsets, eos_token_id,
+                                     heads_per_ngram, output):
+        # Mirrors upstream vllm.models.qwen4_exp.common.ops.ple._ple_ngram_ids calling @functools.cache
+        # current_platform.is_arch_support_pdl(), which crashes TorchDynamo unless isolated behind pqx_ple_ngram_ids.
+        assert _untraceable_pdl_probe() is True
+        received_offsets.append(ngram_heads_offsets)
+        # Compute n-gram IDs strictly from the supplied companion tensors (proving mutated public buffers are ignored).
+        base_ids = resident.ngram_ids_cpu(input_ids, query_start_loc, ngram_context, eos_token=eos_token_id)
+        # Apply delta between supplied offsets and resident canonical offsets so any mutation would visibly corrupt IDs.
+        canonical_offsets = torch.as_tensor(layout.adapter.head_offsets, dtype=torch.int64)
+        output.copy_(base_ids + (ngram_heads_offsets - canonical_offsets))
+        return output
+
+    monkeypatch.setattr(ops, "_VLLM_PLE_NGRAM_IDS", _fake_upstream_ple_ngram_ids)
+
+    model = cond_cls(vllm_config=vcfg)
+    model._pqx_ple_topology = tiering.HostTopology(True, 96 * GB, 96 * GB, device_total_bytes=128 * GB)
+    ple_mod = model.language_model.model.layers[1].ple.ple_embedding
+    assert ple_mod._upstream_ids is True and ple_mod._has_vllm_ple_ngram_ids is True
+    ple_mod.ngram_embedding.ext = ext
+    model.load_weights(_read_shard_weights(ckpt_dir / MODEL))
+    table = ple_mod.ngram_embedding
+
+    # Switch table into simulated UVA pinned-host state on CPU and route _compute_ngram_ids through the opaque path.
+    table._uva_view = resident.packed.clone()
+    table._uva_table = resident.packed
+    table._uva_binding_id = ""
+    table.packed = torch.empty((0, layout.row_bytes // 2), dtype=torch.int16)
+    monkeypatch.setattr(
+        ple_mod, "_compute_ngram_ids",
+        lambda input_ids, qsl, ctx, output=None: ple_mod._call_opaque_ple_ngram_ids(
+            input_ids.reshape(-1), qsl, ctx, output=output,
+        ),
+    )
+
+    tokens = torch.tensor([4, 5, 1, 7, 8], dtype=torch.long)
+    qsl = torch.tensor([0, 3, 5], dtype=torch.long)
+    ctx = torch.tensor([[2, 3], [6, 7]], dtype=torch.long)
+    want = resident(table.ngram_ids_cpu(tokens, qsl, ctx, eos_token=ple_mod.eos_token_id)).flatten(-2)
+
+    lib = torch.library.Library("vllm", "FRAGMENT")
+
+    def _cpu_uva(ids, w_uva, binding_id="", weight=None):
+        return w_uva.index_select(0, ids.reshape(-1).long()).reshape(*ids.shape, w_uva.shape[1])
+
+    def _cpu_dec(packed, head_bias, k, row_dim, out_dtype):
+        return ring._decode(packed, k, None, head_bias, row_dim, False, out_dtype, ext.ngram_dequant,
+                            validate_heads=False)
+
+    def _reg_op(name, fn, mutates_args, fake_impl):
+        lib.define(name + torch.library.infer_schema(fn, mutates_args=mutates_args))
+        if name == "pqx_uva_embedding":
+            impl = _cpu_uva
+        elif name == "pqx_ple_decode":
+            impl = _cpu_dec
+        else:
+            impl = fn
+        lib.impl(name, impl, "CPU")
+        lib._register_fake(name, fake_impl)
+
+    monkeypatch.setattr(ops, "_REGISTERED", False)
+    runtime.module("vllm.utils.torch_utils", direct_register_custom_op=_reg_op)
+    ops.register_custom_ops()
+
+    # Eager call via opaque helper + UVA path matches resident exactly and passes private _trusted_companions.
+    monkeypatch.setattr(ops, "pqx_uva_embedding", _cpu_uva)
+    assert torch.equal(ple_mod(tokens, qsl, ctx), want)
+    assert received_offsets[-1] is table._trusted_companions[0]
+
+    saved_ext = table.ext
+    table.ext = None
+    try:
+        graphs = []
+
+        def _cap_backend(gm, inputs):
+            graphs.append(gm.graph)
+            return gm.forward
+
+        compiled_ple = torch.compile(lambda a, b, c: ple_mod(a, b, c), backend=_cap_backend, fullgraph=True)
+        got_c = compiled_ple(tokens, qsl, ctx)
+        assert torch.equal(got_c, want)
+        assert len(graphs) == 1
+        op_names = {str(n.target) for n in graphs[0].nodes if n.op == "call_function"}
+        assert any("pqx_ple_ngram_ids" in name for name in op_names), op_names
+        assert any("pqx_uva_embedding" in name for name in op_names), op_names
+        assert any("pqx_ple_decode" in name for name in op_names), op_names
+
+        # Mutate public ngram_heads_offsets in-place: eager fails closed, compiled stays bit-exact via private snapshot!
+        ple_mod.ngram_heads_offsets.add_(table.spec.rows)
+        try:
+            with pytest.raises(ValueError, match="companion buffer values mutated"):
+                ple_mod(tokens, qsl, ctx)
+            received_offsets.clear()
+            got_after_mut = compiled_ple(tokens, qsl, ctx)
+            assert torch.equal(got_after_mut, want)
+            assert len(received_offsets) == 1 and received_offsets[0] is table._trusted_companions[0]
+        finally:
+            ple_mod.ngram_heads_offsets.sub_(table.spec.rows)
+    finally:
+        table.ext = saved_ext
+        torch._dynamo.reset()
+        lib._destroy()
+
+    model.close()

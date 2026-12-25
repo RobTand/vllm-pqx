@@ -133,6 +133,119 @@ def pqx_ple_decode(packed: Tensor, head_bias: Tensor, k: int, row_dim: int, out_
     return _ring_decode(packed, k, None, head_bias, row_dim, False, out_dtype, None, validate_heads=False)
 
 
+_VLLM_PLE_NGRAM_IDS = None
+
+
+def _resolve_vllm_ple_ngram_ids(*, required: bool = True):
+    """Locate upstream vLLM's ple_ngram_ids kernel (common/nvidia/amd) once and cache the callable."""
+    global _VLLM_PLE_NGRAM_IDS
+    if _VLLM_PLE_NGRAM_IDS is None:
+        fn = None
+        try:
+            from vllm.models.qwen4_exp.common.ops.ple import ple_ngram_ids as fn
+        except ImportError:
+            pass
+        if not callable(fn):
+            try:
+                from vllm.models.qwen4_exp.nvidia.ngram_embedding import ple_ngram_ids as fn
+            except ImportError:
+                pass
+        if not callable(fn):
+            try:
+                from vllm.models.qwen4_exp.nvidia.ple_layer import ple_ngram_ids as fn
+            except ImportError:
+                pass
+        if not callable(fn):
+            try:
+                from vllm.models.qwen4_exp.amd.ple_layer import ple_ngram_ids as fn
+            except ImportError:
+                pass
+        if callable(fn):
+            _VLLM_PLE_NGRAM_IDS = fn
+    if required:
+        require(callable(_VLLM_PLE_NGRAM_IDS), "vllm qwen4_exp ple_ngram_ids kernel is unavailable")
+    return _VLLM_PLE_NGRAM_IDS
+
+
+def _ple_ngram_ids_fake(
+    input_ids: Tensor,
+    query_start_loc: Tensor,
+    ngram_context: Tensor,
+    layer_multipliers: Tensor,
+    ngram_heads_vocab_sizes: Tensor,
+    ngram_heads_offsets: Tensor,
+    eos_token_id: int,
+    heads_per_ngram: int,
+) -> Tensor:
+    return input_ids.new_empty(
+        (input_ids.reshape(-1).shape[0], ngram_heads_offsets.shape[0]),
+        dtype=torch.int64,
+    )
+
+
+def _run_ple_ngram_ids(
+    input_ids: Tensor,
+    query_start_loc: Tensor,
+    ngram_context: Tensor,
+    layer_multipliers: Tensor,
+    ngram_heads_vocab_sizes: Tensor,
+    ngram_heads_offsets: Tensor,
+    eos_token_id: int,
+    heads_per_ngram: int,
+    *,
+    output: Optional[Tensor] = None,
+) -> Tensor:
+    flat = input_ids.reshape(-1)
+    num_heads = int(ngram_heads_offsets.shape[0])
+    require(
+        heads_per_ngram > 0 and ngram_context.ndim == 2 and ngram_context.shape[1] * heads_per_ngram == num_heads,
+        "pqx_ple_ngram_ids head count mismatch",
+    )
+    out = flat.new_empty((flat.shape[0], num_heads), dtype=torch.int64) if output is None else output
+    require(
+        out.shape == (flat.shape[0], num_heads) and out.dtype == torch.int64,
+        "pqx_ple_ngram_ids invalid output buffer",
+    )
+    if flat.shape[0] == 0:
+        return out
+    fn = _resolve_vllm_ple_ngram_ids()
+    res = fn(
+        input_ids=flat,
+        query_start_loc=query_start_loc,
+        ngram_context=ngram_context,
+        layer_multipliers=layer_multipliers,
+        ngram_heads_vocab_sizes=ngram_heads_vocab_sizes,
+        ngram_heads_offsets=ngram_heads_offsets,
+        eos_token_id=eos_token_id,
+        heads_per_ngram=heads_per_ngram,
+        output=out,
+    )
+    return out if res is None else res
+
+
+def pqx_ple_ngram_ids(
+    input_ids: Tensor,
+    query_start_loc: Tensor,
+    ngram_context: Tensor,
+    layer_multipliers: Tensor,
+    ngram_heads_vocab_sizes: Tensor,
+    ngram_heads_offsets: Tensor,
+    eos_token_id: int,
+    heads_per_ngram: int,
+) -> Tensor:
+    """Dynamo-opaque custom op wrapping upstream vLLM's ple_ngram_ids Triton kernel with explicit companion tensors."""
+    return _run_ple_ngram_ids(
+        input_ids,
+        query_start_loc,
+        ngram_context,
+        layer_multipliers,
+        ngram_heads_vocab_sizes,
+        ngram_heads_offsets,
+        eos_token_id,
+        heads_per_ngram,
+    )
+
+
 _UVA_EMBED_KERNEL = None
 
 
@@ -1191,6 +1304,7 @@ def register_custom_ops():
         (pqx_native_fp_linear_fwd, _native_fp_linear_fake),
         (pqx_ring_embedding, embedding),
         (pqx_ple_decode, _ple_decode_fake),
+        (pqx_ple_ngram_ids, _ple_ngram_ids_fake),
         (pqx_uva_embedding, _uva_embedding_fake),
     ):
         direct_register_custom_op(fn.__name__, fn, mutates_args=[], fake_impl=fake)

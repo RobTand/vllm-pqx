@@ -196,6 +196,7 @@ def test_op_registration(runtime):
         "pqx_native_fp_linear_fwd",
         "pqx_ring_embedding",
         "pqx_ple_decode",
+        "pqx_ple_ngram_ids",
         "pqx_uva_embedding",
     }
 
@@ -216,6 +217,14 @@ def test_op_registration(runtime):
     _, fake_ple = runtime.custom["pqx_ple_decode"]
     y_ple = fake_ple(meta(8, 33, dtype=torch.int16), meta(16, 128, dtype=torch.half), 4, 128, torch.bfloat16)
     assert y_ple.shape == (8, 128) and y_ple.dtype == torch.bfloat16 and y_ple.device.type == "meta"
+
+    _, fake_ple_ids = runtime.custom["pqx_ple_ngram_ids"]
+    y_ple_ids = fake_ple_ids(
+        meta(5, dtype=torch.int64), meta(3, dtype=torch.int64), meta(2, 2, dtype=torch.int64),
+        meta(3, dtype=torch.int64), meta(16, dtype=torch.int64), meta(16, dtype=torch.int64),
+        1, 8,
+    )
+    assert y_ple_ids.shape == (5, 16) and y_ple_ids.dtype == torch.int64 and y_ple_ids.device.type == "meta"
 
     _, fake_uva = runtime.custom["pqx_uva_embedding"]
     y_uva = fake_uva(meta(2, 3, dtype=torch.long), meta(1024, 128, dtype=torch.bfloat16))
@@ -701,3 +710,64 @@ def test_urtq1_plan_registry_gc_reentrancy_no_deadlock():
         assert len(reg) == 1
     assert "live-key" in reg
     assert "dead-0" not in reg
+
+
+def test_pqx_ple_ngram_ids_fake_empty_and_validation(monkeypatch):
+    from vllm_pqx import ops
+
+    mults = torch.tensor([3, 5, 7], dtype=torch.int64)
+    vocabs = torch.tensor([11, 13, 17, 19], dtype=torch.int64)
+    offsets = torch.tensor([0, 11, 24, 41], dtype=torch.int64)
+    qsl = torch.tensor([0, 2, 5], dtype=torch.int64)
+    ctx = torch.tensor([[1, 2], [3, 4]], dtype=torch.int64)
+
+    fake_1d = ops._ple_ngram_ids_fake(torch.tensor([1, 2, 3, 4, 5]), qsl, ctx, mults, vocabs, offsets, 0, 2)
+    assert fake_1d.shape == (5, 4) and fake_1d.dtype == torch.int64
+    fake_2d = ops._ple_ngram_ids_fake(torch.zeros((2, 3), dtype=torch.int32), qsl, ctx, mults, vocabs, offsets, 0, 2)
+    assert fake_2d.shape == (6, 4) and fake_2d.dtype == torch.int64
+
+    calls = []
+
+    def _kernel_returning_tensor(**kw):
+        calls.append(kw)
+        kw["output"].fill_(7)
+        return kw["output"]
+
+    def _kernel_returning_none(**kw):
+        calls.append(kw)
+        kw["output"].fill_(9)
+        return None
+
+    monkeypatch.setattr(ops, "_VLLM_PLE_NGRAM_IDS", _kernel_returning_tensor)
+    empty_out = ops.pqx_ple_ngram_ids(
+        torch.empty((0,), dtype=torch.int64), torch.tensor([0], dtype=torch.int64),
+        torch.empty((0, 2), dtype=torch.int64), mults, vocabs, offsets, 0, 2,
+    )
+    assert empty_out.shape == (0, 4) and empty_out.dtype == torch.int64 and calls == []
+
+    res_t = ops.pqx_ple_ngram_ids(torch.tensor([1, 2, 3, 4, 5]), qsl, ctx, mults, vocabs, offsets, 0, 2)
+    assert res_t.shape == (5, 4) and res_t.dtype == torch.int64 and (res_t == 7).all()
+    assert len(calls) == 1 and calls[-1]["ngram_heads_offsets"] is offsets
+
+    monkeypatch.setattr(ops, "_VLLM_PLE_NGRAM_IDS", _kernel_returning_none)
+    buf = torch.empty((5, 4), dtype=torch.int64)
+    res_n = ops._run_ple_ngram_ids(
+        torch.tensor([1, 2, 3, 4, 5]), qsl, ctx, mults, vocabs, offsets, 0, 2, output=buf,
+    )
+    assert res_n is buf and (buf == 9).all()
+
+    with pytest.raises(ValueError, match="head count mismatch"):
+        ops.pqx_ple_ngram_ids(torch.tensor([1, 2]), qsl, torch.zeros((2, 1), dtype=torch.int64),
+                              mults, vocabs, offsets, 0, 2)
+    with pytest.raises(ValueError, match="head count mismatch"):
+        ops.pqx_ple_ngram_ids(torch.tensor([1, 2]), qsl, ctx, mults, vocabs, offsets, 0, 0)
+    with pytest.raises(ValueError, match="invalid output buffer"):
+        ops._run_ple_ngram_ids(
+            torch.tensor([1, 2, 3, 4, 5]), qsl, ctx, mults, vocabs, offsets, 0, 2,
+            output=torch.empty((5, 3), dtype=torch.int64),
+        )
+    with pytest.raises(ValueError, match="invalid output buffer"):
+        ops._run_ple_ngram_ids(
+            torch.tensor([1, 2, 3, 4, 5]), qsl, ctx, mults, vocabs, offsets, 0, 2,
+            output=torch.empty((5, 4), dtype=torch.int32),
+        )
