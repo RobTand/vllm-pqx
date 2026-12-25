@@ -166,8 +166,7 @@ def test_released_geometry():
     assert len(found) == 82 and found["layers.39"]["hc_ffn_fn"].shape == (24, 20480) and found["layers.0.attn"]["attn_sink"].shape == (64,)
 
 
-# The Phase 3 gaps G1 to G13 against this tree
-def test_two_engram_tables_and_components(runtime, tmp_path):        # G1 G2 G3 G4
+def test_two_engram_tables_and_components(runtime, tmp_path):
     names = ["layers.0.engram.table_a", "layers.0.engram.table_b"]
     tables = [ple_table(name) for name in names]
     data = groups() | fixed()
@@ -191,7 +190,7 @@ def test_two_engram_tables_and_components(runtime, tmp_path):        # G1 G2 G3 
         cfg.maybe_update_config(str(root))
 
 
-def test_head_needs_an_explicit_untied_config(tmp_path):              # G6: the artifact names the head lm_head
+def test_head_needs_an_explicit_untied_config(tmp_path):  # The artifact names the head lm_head.
     data = groups() | fixed() | payload("lm_head", 16, 32, 6) | floats("embed.weight", 32, 16)
     leaves = {f"{WO_A}.g{g}": descriptor(rate) for g, rate in enumerate(RATES)} | {"lm_head": descriptor(6)}
     spec.load_and_validate_checkpoint(artifact(tmp_path, data, leaves))
@@ -203,7 +202,7 @@ def test_head_needs_an_explicit_untied_config(tmp_path):              # G6: the 
         spec.load_and_validate_checkpoint(root)
 
 
-def test_vision_router_bias(tmp_path):                               # G9
+def test_vision_router_bias(tmp_path):
     gate = "layers.0.ffn.gate."
     data = groups() | fixed() | floats(gate + "weight", 4, 16) | floats(gate + "e_score_correction_bias", 4, tag="F32") | floats(gate + "bias_vl", 4, tag="F32")
     assert "layers.0.ffn.gate" in spec.load_and_validate_checkpoint(artifact(tmp_path, data)).leaves
@@ -304,7 +303,7 @@ def expert_sum(stored, x, ids, weights, token):
 
 
 @pytest.mark.parametrize("token", [None, REFERENCE, PARTIAL])
-def test_mixed_rate_experts_keep_the_declared_boundaries(moe, token):  # G13 and the audit item A2
+def test_mixed_rate_experts_keep_the_declared_boundaries(moe, token):
     cfg, layer, stored = moe(token)
     method = fill(cfg, layer, stored)
     plan = method._urtq_handle.plan
