@@ -18,6 +18,8 @@ from . import ops, ring
 from .delegate import NativeDelegationRegistry, _stock_config, declared_activation_bits
 from .linear import PqxLinearMethod
 from .native_dispatch import detect_hardware_profile, plan_native_dispatch
+from .qwen4_tiering import (EMBED_MODE_ENV, detect_host_topology, parse_embed_mode,
+                            select_embed_placement)
 from .spec import (component_names, in_component, load_and_validate_checkpoint, register_auxiliary_group,
                    validate_raw_quant_config)
 from .spec_ext import (UTQ1_WEIGHT, DEFAULT_ACTIVATION_BITS, LEAF_TRELLIS_FORMATS, NATIVE_FORMATS,
@@ -172,6 +174,63 @@ def _ring_method(layer, leaf, config):
     return ring.make_ring_embedding_method(spec, on_load=lambda k: config._record_shard(leaf, k, f"{leaf.name}.{k}"))
 
 
+class _HostRamEmbeddingMethod:
+    """Keep an unquantized VocabParallelEmbedding table in pinned Host RAM on discrete GPUs (0 B VRAM),
+    gathered directly on CUDA/ROCm via zero-copy UVA Triton kernel (CUDA/HIP-Graph capturable, no CPU-sync fallback)."""
+
+    requires_device_loading = False
+
+    def create_weights(self, layer, input_size_per_partition, output_partition_sizes,
+                       input_size, output_size, params_dtype, **extra_weight_attrs):
+        from vllm.model_executor.utils import set_weight_attrs
+
+        exec_dev = torch.get_default_device()
+        require(exec_dev.type in ("cpu", "cuda"),
+                "host_ram embed_tokens requires cpu or cuda execution device; meta unsupported")
+        want_pin = exec_dev.type == "cuda" and torch.cuda.is_available()
+        weight = torch.nn.Parameter(
+            torch.empty((sum(output_partition_sizes), input_size_per_partition),
+                        dtype=params_dtype, device="cpu", pin_memory=want_pin),
+            requires_grad=False,
+        )
+        set_weight_attrs(weight, {"input_dim": 1, "output_dim": 0})
+        set_weight_attrs(weight, extra_weight_attrs)
+        layer.register_parameter("weight", weight)
+        # Ensure TP>1 always routes through get_masked_input_and_mask + quant_method.embedding
+        # rather than passing CPU self.weight to vLLM's fused CUDA vocab_parallel_embedding op.
+        if hasattr(layer, "use_fused_embedding"):
+            layer.use_fused_embedding = False
+        ops.register_custom_ops()
+
+    def process_weights_after_loading(self, layer):
+        w = layer.weight
+        require(not w.is_meta and w.device.type == "cpu" and w.is_contiguous(),
+                "host_ram embed_tokens weight must remain contiguous on CPU")
+        if hasattr(layer, "use_fused_embedding"):
+            layer.use_fused_embedding = False
+        if torch.cuda.is_available():
+            if not w.is_pinned():
+                pinned = torch.empty(w.shape, dtype=w.dtype, device="cpu", pin_memory=True)
+                pinned.copy_(w.data)
+                w.data = pinned
+            dev = torch.device("cuda", torch.cuda.current_device())
+            ops.ensure_host_ram_uva_view(layer, layer.weight, dev)
+
+    def embedding(self, layer, input_):
+        return ops.host_ram_embedding_forward(input_, layer.weight, owner=layer)
+
+    apply = embedding
+
+
+def _make_host_ram_embedding_method():
+    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+
+    class PqxHostRamEmbedding(_HostRamEmbeddingMethod, QuantizeMethodBase):
+        pass
+
+    return PqxHostRamEmbedding()
+
+
 class PqxConfig(QuantizationConfig):
     def __init__(self, raw_qcfg):
         super().__init__()
@@ -184,6 +243,7 @@ class PqxConfig(QuantizationConfig):
         self.written_keys = {}
         self._raw_leaves = {}
         self._excluded_leaves = {}
+        self._excluded_components = ()
         self._excluded_keys = set()
         self._excluded_written = set()
         self._stacked_raw = {}
@@ -293,6 +353,7 @@ class PqxConfig(QuantizationConfig):
         self.checkpoint, self.raw_qcfg = ck, ck.raw_qcfg
         self._tied = ck.tie_word_embeddings
         # A stripped checkpoint has no leaf below an excluded component; a full one keeps them out of consumption.
+        self._excluded_components = tuple(ck.excluded_components)
         for component in ck.excluded_components:
             self.exclude_components((component,), reason=f"excluded_component:{component}", allow_missing=True)
 
@@ -303,6 +364,11 @@ class PqxConfig(QuantizationConfig):
             leaves = self.checkpoint.leaves
             self.checkpoint.apply_rename_mapper(mapper)
             self._excluded_leaves = {leaves[n].name: reason for n, reason in self._excluded_leaves.items()}
+            if self._excluded_components:
+                mapped_comp = mapper.apply_dict({f"{c}.__component__": c for c in self._excluded_components})
+                self._excluded_components = tuple(dict.fromkeys(
+                    k.removesuffix(".__component__") for k in mapped_comp if k.endswith(".__component__")
+                ))
             self._claimed_leaves = {leaves[n].name for n in self._claimed_leaves}
             if self._claimed_modules:
                 mapped_mods = mapper.apply_dict({f"{m}.weight": m for m in self._claimed_modules})
@@ -535,6 +601,7 @@ class PqxConfig(QuantizationConfig):
             names |= matched
         if names:
             self.exclude_leaves(sorted(names), reason=reason)
+        self._excluded_components = tuple(dict.fromkeys((*self._excluded_components, *components)))
         return tuple(sorted(names))
 
     def _destinations(self, raw_keys, *, buffers):
@@ -609,8 +676,11 @@ class PqxConfig(QuantizationConfig):
         def mapped_key(leaf, key, targets):
             if key in self._stacked_raw:
                 return self._stacked_raw[key]
-            raw = self._ext_key_map.get(key, key)
-            direct = leaf.name + "." + extract_leaf_suffix(leaf.raw_name, raw)
+            if leaf.mapped_key is not None and len(leaf.stored_tensors) == 1:
+                direct = leaf.mapped_key
+            else:
+                raw = self._ext_key_map.get(key, key)
+                direct = leaf.name + "." + extract_leaf_suffix(leaf.raw_name, raw)
             if direct not in targets:
                 for prefix, mapper in child_mappers:
                     if direct.startswith(prefix):
@@ -637,6 +707,11 @@ class PqxConfig(QuantizationConfig):
                  if not any(p in expected or p.rpartition(".")[0] in self._claimed_modules for p in names)]
         require(not extra, f"uninitialized model parameters missing from checkpoint {sorted(extra)}")
 
+    def _is_stripped_excluded(self, prefix):
+        return (bool(self._excluded_components)
+                and prefix not in self._excluded_leaves
+                and any(in_component(prefix, c) for c in self._excluded_components))
+
     def get_quant_method(self, layer, prefix):
         if self.checkpoint is None:
             raise ValueError("PQX needs a local snapshot to verify physical shard headers")
@@ -648,12 +723,25 @@ class PqxConfig(QuantizationConfig):
         elif isinstance(layer, VocabParallelEmbedding):
             leaf = leaves.get(prefix)
             if leaf is None:
+                if self._is_stripped_excluded(prefix):
+                    return None
                 raise ValueError(f"{prefix} missing checkpoint embedding leaf")
             if leaf.quant_format in LEAF_TRELLIS_FORMATS or leaf.quant_format in NATIVE_FORMATS:
                 raise NotImplementedError(f"{prefix} unsupported quantized input embedding")
-            method = _ring_method(layer, leaf, self) if leaf.is_ring_embedding else None
+            embed_mode = parse_embed_mode(os.environ.get(EMBED_MODE_ENV))
+            if leaf.is_ring_embedding:
+                require(embed_mode != "host_ram", "ring token embeddings stay resident; host_ram refused")
+                method = _ring_method(layer, leaf, self)
+            elif embed_mode == "host_ram":
+                require(not self._tied, "host_ram embed_tokens requires tie_word_embeddings=false")
+                embed_bytes = sum(int(td["n_bytes"]) for td in leaf.stored_tensors.values())
+                select_embed_placement(detect_host_topology(), embed_bytes=embed_bytes, mode="host_ram",
+                                       is_ring_embedding=False)
+                method = _make_host_ram_embedding_method()
+            else:
+                method = None
             self._claimed_leaves.add(prefix)
-            if method is not None:
+            if method is not None and leaf.is_ring_embedding:
                 self._claimed_modules.add(prefix)
             return method
         elif isinstance(layer, linear.LinearBase):
@@ -664,6 +752,8 @@ class PqxConfig(QuantizationConfig):
             return None
         missing = [n for n in names if n not in leaves]
         if missing:
+            if all(self._is_stripped_excluded(n) for n in missing):
+                return None if head else linear.UnquantizedLinearMethod()
             raise ValueError(f"{prefix} missing checkpoint leaves {missing}")
         components = [leaves[n] for n in names]
         if any(s.is_ring_embedding for s in components):
@@ -715,6 +805,9 @@ class PqxConfig(QuantizationConfig):
             return None
         group = self._expert_group(prefix)
         if not group:
+            if self._is_stripped_excluded(prefix):
+                from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
+                return UnquantizedFusedMoEMethod(layer.moe_config)
             raise ValueError(f"{prefix} missing checkpoint expert leaves")
         if any(s.is_ring_embedding for s in group.values()):
             raise NotImplementedError(f"{prefix} ring embedding cannot serve an expert")

@@ -16,7 +16,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from . import spec, stacked_linear
+from . import ops, spec, stacked_linear
 from .qwen4_ple import (
     BINDING,
     BUFFERS,
@@ -666,18 +666,24 @@ def _host_ram_embedding(embed, *, copy=True, target_device=None, device_provider
         if copy:
             host.copy_(param.data)
         param.data = host
+    if hasattr(embed, "use_fused_embedding"):
+        embed.use_fused_embedding = False
+    ops.register_custom_ops()
+    if exec_dev.type == "cuda":
+        ops.ensure_host_ram_uva_view(embed, embed.weight, exec_dev)
 
     def forward(input_ids):
-        # A device input_ids costs one synchronizing copy; eager mode only.
         w = embed.weight
         require(not w.is_meta and w.device.type == "cpu", "host_ram embed_tokens weight moved off CPU")
         dest = torch.device(embed._pqx_exec_device_fn() if embed._pqx_exec_device_fn is not None
                             else embed._pqx_host_ram_target)
         require(dest.type in ("cpu", "cuda"), "host_ram embed_tokens invalid execution device")
+        if dest.type == "cpu":
+            return F.embedding(input_ids, w)
         if input_ids.device.type == "cuda":
             require(input_ids.device == dest, "host_ram embed_tokens input_ids device mismatch")
-        rows = F.embedding(input_ids.to("cpu"), w)
-        return rows if dest.type == "cpu" else rows.to(dest, non_blocking=w.is_pinned())
+            return ops.host_ram_embedding_forward(input_ids, w, owner=embed)
+        return ops.host_ram_embedding_forward(input_ids.to(dest), w, owner=embed)
 
     embed._pqx_host_ram_target = exec_dev
     embed._pqx_exec_device_fn = device_provider
@@ -917,8 +923,6 @@ class _PqxQwen4Model:
             require(ple_mode != "streaming", f"{PLE_MODE_ENV}=streaming cannot run under CUDA graphs; set enforce_eager")
             require(ple_source not in STREAMING_SOURCES,
                     f"{PLE_SOURCE_ENV}={ple_source} streams PLE, which cannot run under CUDA graphs; set enforce_eager")
-            require(embed_mode != "host_ram",
-                    f"{EMBED_MODE_ENV}=host_ram cannot run under CUDA graphs; set enforce_eager")
         root = Path(mc.model)
         mtp_bytes = _prepare_native_qwen4_config(cfg, root, mc, speculative_config=spec_cfg)
         path = root / SIDECAR_NGRAM
@@ -950,7 +954,7 @@ class _PqxQwen4Model:
         if override_ple is not None:
             ple_mode = parse_ple_mode(override_ple)
             if not eager:
-                require(allow and ple_mode != "streaming" and embed_mode != "host_ram",
+                require(allow and ple_mode != "streaming",
                         f"{PLE_MODE_ENV}={ple_mode} cannot run under CUDA graphs; set enforce_eager")
         register_hc_stacked_raw(cfg)
         owner = cfg._raw_leaves[PLE_SIDECAR_OWNER].name
@@ -1023,9 +1027,10 @@ class _PqxQwen4Model:
             decision = select_ple_placement(ple_topology, ple_bytes=ple_bytes, body_bytes=mtp_bytes, kv_bytes=kv_bytes,
                                             row_bytes=table.layout.row_bytes, mode=ple_mode,
                                             ple_source=ple_source)
-        require(eager or (allow and decision.mode == embed_decision.mode == "resident"),
-                f"CUDA graph capture needs resident PLE and embed_tokens, not {decision.mode} PLE and "
-                f"{embed_decision.mode} embed_tokens ({decision.reason}; {embed_decision.reason}); set enforce_eager")
+        require(eager or (allow and decision.mode == "resident" and embed_decision.mode in ("resident", "host_ram")),
+                f"CUDA graph capture needs resident PLE (embed_tokens may be resident or host_ram UVA), not "
+                f"{decision.mode} PLE and {embed_decision.mode} embed_tokens "
+                f"({decision.reason}; {embed_decision.reason}); set enforce_eager")
         if embed_decision.mode == "host_ram":
             moved_from_gpu = embed.weight.device.type == "cuda"
             _host_ram_embedding(embed, copy=True, target_device=table.head_bias.device,

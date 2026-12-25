@@ -1989,3 +1989,146 @@ def test_legacy_weights_mapper_refuses_substrings(runtime, tmp_path):
         cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), name)
     with pytest.raises(ValueError, match="ambiguous substring weight mapping for encoder.proj"):
         cfg.get_checkpoint_weight_mapper()
+
+
+def test_stripped_excluded_component_mapped_skipped_and_unknown_still_fails(runtime, tmp_path):
+    root = write(tmp_path, dense(), changes=dict(excluded_components=["model.vision_tower", "mtp"]))
+    cfg = configured(runtime, root)
+    cfg.apply_vllm_mapper(runtime.mapper({"model.vision_tower.": "vision_encoder."}))
+    assert isinstance(
+        cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), "vision_encoder.blocks.0.qkv_proj"),
+        runtime.linear.UnquantizedLinearMethod,
+    )
+    assert cfg.get_quant_method(runtime.embedding(), "vision_encoder.patch_embed") is None
+    exp_layer = runtime.experts()
+    assert cfg.get_quant_method(exp_layer, "mtp.layers.0.experts") == ("plain", exp_layer.moe_config)
+    with pytest.raises(ValueError, match="missing checkpoint leaves"):
+        cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), "model.layers.99.q_proj")
+    cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
+    cfg.verify_complete_consumption()
+
+
+def test_generic_host_ram_embedding_discrete_vs_uma(runtime, tmp_path, monkeypatch):
+    import torch
+    import vllm_pqx.config as cfg_mod
+    from vllm_pqx.qwen4_tiering import HostTopology
+
+    emb_key = "model.embed_tokens.weight"
+    root = write(tmp_path, dense() | {emb_key: ("BF16", [8, 16], bytes(8 * 16 * 2))})
+    cfg = configured(runtime, root)
+    monkeypatch.setenv("PQX_EMBED_MODE", "host_ram")
+
+    # UMA and unknown topology must fail closed
+    for is_uma in (True, None):
+        monkeypatch.setattr(cfg_mod, "detect_host_topology",
+                            lambda _u=is_uma: HostTopology(_u, 8 << 30, 64 << 30))
+        with pytest.raises(ValueError, match="discrete VRAM"):
+            cfg.get_quant_method(runtime.embedding(), "model.embed_tokens")
+
+    # Discrete GPU succeeds: creates CPU parameter and gathers exact rows
+    monkeypatch.setattr(cfg_mod, "detect_host_topology",
+                        lambda: HostTopology(False, 8 << 30, 64 << 30))
+    layer = runtime.embedding()
+    method = cfg.get_quant_method(layer, "model.embed_tokens")
+    assert method is not None and method.requires_device_loading is False
+    method.create_weights(layer, 16, [8], 16, 8, torch.bfloat16)
+    assert layer.weight.device.type == "cpu" and tuple(layer.weight.shape) == (8, 16)
+    expected = torch.arange(8 * 16, dtype=torch.bfloat16).reshape(8, 16)
+    layer.weight.data.copy_(expected)
+    method.process_weights_after_loading(layer)
+    idx = torch.tensor([5, 2, 0], dtype=torch.long)
+    out = method.embedding(layer, idx)
+    assert torch.equal(out, expected[idx])
+    cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
+    cfg.verify_complete_consumption()
+
+    # Tied embeddings must fail closed for host_ram
+    tied_root = tmp_path / "tied"
+    tied_root.mkdir()
+    write(tied_root, dense() | {emb_key: ("BF16", [8, 16], bytes(8 * 16 * 2))},
+          config={"tie_word_embeddings": True})
+    tied_cfg = configured(runtime, tied_root)
+    with pytest.raises(ValueError, match="tie_word_embeddings=false"):
+        tied_cfg.get_quant_method(runtime.embedding(), "model.embed_tokens")
+
+
+def test_utq1_workspace_pool_pickle_roundtrip():
+    import pickle
+    from vllm_pqx.ops import Utq1WorkspacePool
+
+    pool = Utq1WorkspacePool()
+    pool.record("utq1", "native")
+    restored = pickle.loads(pickle.dumps(pool))
+    assert restored.bytes_by_device == {}
+    assert restored.dispatch == {}
+    restored.record("utq1", "native")
+    assert restored.dispatch == {"utq1": {"native": 1, "fallback": 0, "plain": 0}}
+
+
+def test_host_ram_embedding_cuda_fails_closed_without_pinned_uva(monkeypatch):
+    import sys
+    import types
+    import torch
+    from vllm_pqx import ops
+
+    w_unpinned = torch.zeros((8, 16), dtype=torch.bfloat16, device="cpu")
+
+    class _FakeCudaTensor:
+        device = torch.device("cuda", 0)
+        is_cuda = True
+        dtype = torch.long
+        shape = (2,)
+
+    with pytest.raises(ValueError, match="pinned host memory"):
+        ops.host_ram_embedding_forward(_FakeCudaTensor(), w_unpinned)
+
+    called = {}
+
+    class _FakeStorage:
+        def data_ptr(self):
+            return 0x12340000
+
+    class _FakePinnedWeight:
+        is_meta = False
+        device = torch.device("cpu")
+        ndim = 2
+        shape = (8, 16)
+        dtype = torch.bfloat16
+
+        def is_pinned(self):
+            return True
+
+        def is_contiguous(self):
+            return True
+
+        def is_neg(self):
+            return False
+
+        def is_conj(self):
+            return False
+
+        def untyped_storage(self):
+            return _FakeStorage()
+
+    class _FakeUvaView:
+        is_cuda = True
+        device = torch.device("cuda", 0)
+        shape = (8, 16)
+        dtype = torch.bfloat16
+
+    fake_view = _FakeUvaView()
+    fake_vllm_torch_utils = types.SimpleNamespace(get_accelerator_view_from_cpu_tensor=lambda w: fake_view)
+    monkeypatch.setitem(sys.modules, "vllm.utils.torch_utils", fake_vllm_torch_utils)
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: ops.contextlib.nullcontext())
+
+    def _fake_uva(ids, w_uva):
+        called.update(ids=ids, w_uva=w_uva)
+        return "uva_ok"
+
+    monkeypatch.setattr(ops, "pqx_uva_embedding", _fake_uva)
+    fake_ids = _FakeCudaTensor()
+    owner = types.SimpleNamespace()
+    assert ops.host_ram_embedding_forward(fake_ids, _FakePinnedWeight(), owner=owner) == "uva_ok"
+    assert called == {"ids": fake_ids, "w_uva": fake_view}
+    assert hasattr(owner, "_pqx_uva_weight_cache")
+

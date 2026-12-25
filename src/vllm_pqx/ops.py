@@ -116,6 +116,126 @@ def pqx_ring_embedding(ids: Tensor, trellis: Tensor, signs: Tensor,
     return _embedding_forward(trellis, signs, ids, hidden, k, params_dtype, None)
 
 
+_UVA_EMBED_KERNEL = None
+
+
+def _get_uva_embed_kernel():
+    global _UVA_EMBED_KERNEL
+    if _UVA_EMBED_KERNEL is None:
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _uva_embed_gather_kernel(
+            ids_ptr,
+            w_uva_ptr,
+            out_ptr,
+            V,
+            D: tl.constexpr,
+            BLOCK_D: tl.constexpr,
+        ):
+            row = tl.program_id(0).to(tl.int64)
+            col_block = tl.program_id(1).to(tl.int64)
+            tok_id = tl.load(ids_ptr + row).to(tl.int64)
+            offs = col_block * BLOCK_D + tl.arange(0, BLOCK_D).to(tl.int64)
+            in_bounds = (tok_id >= 0) & (tok_id < V)
+            mask = (offs < D) & in_bounds
+            val = tl.load(w_uva_ptr + tok_id * D + offs, mask=mask, other=0)
+            tl.store(out_ptr + row * D + offs, val, mask=(offs < D))
+
+        _UVA_EMBED_KERNEL = _uva_embed_gather_kernel
+    return _UVA_EMBED_KERNEL
+
+
+def _uva_embedding_fake(ids: Tensor, w_uva: Tensor) -> Tensor:
+    return ids.new_empty((*ids.shape, w_uva.shape[1]), dtype=w_uva.dtype)
+
+
+def pqx_uva_embedding(ids: Tensor, w_uva: Tensor) -> Tensor:
+    require(ids.is_cuda and w_uva.is_cuda,
+            "pqx_uva_embedding requires accelerator ids and UVA-mapped weight tensor (no CPU-sync fallback)")
+    require(ids.device == w_uva.device,
+            f"pqx_uva_embedding device mismatch: ids={ids.device} vs w_uva={w_uva.device}")
+    require(ids.dtype in (torch.int32, torch.int64), f"pqx_uva_embedding unsupported ids dtype {ids.dtype}")
+    require(w_uva.ndim == 2 and w_uva.is_contiguous() and not w_uva.is_neg() and not w_uva.is_conj(),
+            "pqx_uva_embedding requires contiguous 2D UVA weight tensor")
+    require(w_uva.dtype in (torch.bfloat16, torch.float16, torch.float32),
+            f"pqx_uva_embedding unsupported weight dtype {w_uva.dtype}")
+    vocab_size, hidden_size = int(w_uva.shape[0]), int(w_uva.shape[1])
+    require(vocab_size > 0 and hidden_size > 0, "pqx_uva_embedding invalid UVA weight shape")
+    orig_shape = ids.shape
+    flat = ids.reshape(-1)
+    if not flat.is_contiguous():
+        flat = flat.contiguous()
+    n = flat.numel()
+    out = torch.empty((n, hidden_size), dtype=w_uva.dtype, device=ids.device)
+    if n > 0:
+        kernel = _get_uva_embed_kernel()
+        block_d = 1024
+        grid = (n, (hidden_size + block_d - 1) // block_d)
+        with torch.cuda.device(ids.device):
+            kernel[grid](flat, w_uva, out, vocab_size, D=hidden_size, BLOCK_D=block_d, num_warps=8)
+    return out.reshape(*orig_shape, hidden_size)
+
+
+def ensure_host_ram_uva_view(owner, weight: Tensor, target_device: torch.device) -> Tensor:
+    """Validate pinned CPU weight and obtain/cache a device-mapped UVA tensor view via vLLM's native
+    CUDA/ROCm helper (retains owning CPU tensor so CUDA/HIP Graph replay pointers stay valid)."""
+    require(not weight.is_meta and weight.device.type == "cpu" and weight.ndim == 2,
+            "host_ram embed_tokens weight must be a materialized 2D CPU tensor")
+    require(weight.is_contiguous() and not weight.is_neg() and not weight.is_conj(),
+            "host_ram embed_tokens weight must be contiguous with non-negative strides")
+    require(weight.is_pinned(),
+            "host_ram embed_tokens on accelerator requires pinned host memory for zero-copy UVA gather")
+    dev = torch.device(target_device)
+    require(dev.type == "cuda", f"host_ram embed_tokens UVA view requires cuda/hip device, got {dev}")
+    if dev.index is None:
+        dev = torch.device("cuda", torch.cuda.current_device())
+    key = (weight.untyped_storage().data_ptr(), tuple(weight.shape), weight.dtype, dev)
+    if owner is not None:
+        cached = getattr(owner, "_pqx_uva_weight_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+    from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+
+    with torch.cuda.device(dev):
+        view = get_accelerator_view_from_cpu_tensor(weight)
+    require(view.is_cuda and view.device == dev and view.shape == weight.shape and view.dtype == weight.dtype,
+            "host_ram embed_tokens UVA view device/shape/dtype mismatch")
+    # Load-time canary gather (row 0 and last row): proves UVA mapping resolves to exact pinned CPU bytes
+    # on CUDA and ROCm before first forward / CUDA Graph capture, catching invalid host registration early.
+    if (isinstance(weight, torch.Tensor) and isinstance(view, torch.Tensor)
+            and weight.shape[0] > 0 and not _capturing(view)):
+        canary_rows = [0, weight.shape[0] - 1] if weight.shape[0] > 1 else [0]
+        canary_ids = torch.tensor(canary_rows, dtype=torch.int64, device=dev)
+        got = pqx_uva_embedding(canary_ids, view).cpu().contiguous().view(torch.uint8)
+        expected = weight.index_select(0, torch.tensor(canary_rows, dtype=torch.int64, device="cpu")).contiguous().view(torch.uint8)
+        require(torch.equal(got, expected),
+                "host_ram embed_tokens UVA canary mismatch against CPU weight (invalid pinned-host UVA mapping)")
+    if owner is not None:
+        # Plain attribute (not Parameter/Buffer) so resident_tensors() never double-counts host RAM as VRAM.
+        owner._pqx_uva_weight_cache = (key, view, weight)
+    return view
+
+
+def host_ram_embedding_forward(ids: Tensor, weight: Tensor, *, owner=None) -> Tensor:
+    """Gather rows from a pinned Host-RAM embedding table: zero-copy UVA Triton kernel on CUDA/ROCm
+    (0 B VRAM, CUDA/HIP-Graph capturable, torch.compile-clean, no CPU-sync fallback), or direct F.embedding on CPU."""
+    if torch.compiler.is_compiling():
+        cached = getattr(owner, "_pqx_uva_weight_cache", None) if owner is not None else None
+        require(cached is not None and cached[2] is weight,
+                "host_ram embed_tokens requires pre-bound UVA view before torch.compile")
+        return torch.ops.vllm.pqx_uva_embedding(ids, cached[1])
+    require(not weight.is_meta and weight.device.type == "cpu" and weight.ndim == 2,
+            "host_ram embed_tokens weight moved off CPU")
+    dest = ids.device
+    if dest.type == "cpu":
+        return torch.nn.functional.embedding(ids, weight)
+    require(dest.type == "cuda", f"host_ram embed_tokens unsupported device {dest}")
+    w_uva = ensure_host_ram_uva_view(owner, weight, dest)
+    return pqx_uva_embedding(ids, w_uva)
+
+
 def moe_swiglu_limit(limit):
     """Return limit as the float32 clamp: 0.0 (no clamp) or finite and positive."""
     if type(limit) not in (int, float) or not math.isfinite(limit) or limit < 0.0:
@@ -302,6 +422,14 @@ class Utq1WorkspacePool:
         self._lock = threading.Lock()
         self.dispatch = {}
         self._suppress = threading.local()
+
+    def __getstate__(self):
+        # Process-local CUDA scratch buffers, locks, and thread-local counters
+        # must not be serialized when vLLM spawns an EngineCore subprocess.
+        return {}
+
+    def __setstate__(self, state):
+        self.__init__()
 
     @contextlib.contextmanager
     def suppress_dispatch(self):
@@ -660,10 +788,11 @@ def _storage_sizes(tensors):
     return {key: size for key, size, _ in _resident_storages(tensors)}
 
 
-def resident_tensors(mod, *, recurse=True):
+def resident_tensors(mod, *, recurse=True, device=None):
     """Return one owning tensor per live storage across mod (and submodules when recurse=True).
 
     Workspace is a separate scope. Shared backing storage across submodules is deduplicated once.
+    When ``device`` is provided (e.g. ``"cuda"`` or ``"cpu"``), filters to storages on that device.
     """
     modules = mod.modules() if recurse else (mod,)
     tensors = itertools.chain.from_iterable(
@@ -675,7 +804,25 @@ def resident_tensors(mod, *, recurse=True):
         )
         for sub in modules
     )
-    return tuple(t for _, _, t in _resident_storages(tensors))
+    want = torch.device(device) if device is not None else None
+    out = []
+    for _, _, t in _resident_storages(tensors):
+        if want is not None:
+            if t.device.type != want.type:
+                continue
+            if want.index is not None and t.device.index != want.index:
+                continue
+        out.append(t)
+    return tuple(out)
+
+
+def resident_bytes_by_device(mod, *, recurse=True) -> dict[str, int]:
+    """Return deduplicated live storage bytes partitioned by device string (e.g. ``cuda:0`` vs ``cpu``)."""
+    totals: dict[str, int] = {}
+    for t in resident_tensors(mod, recurse=recurse):
+        k = str(t.device)
+        totals[k] = totals.get(k, 0) + int(t.untyped_storage().nbytes())
+    return totals
 
 
 def utq1_route_census(mod):
@@ -732,6 +879,7 @@ def register_custom_ops():
         (pqx_utq1_moe_fwd, _utq1_moe_fake),
         (pqx_native_fp_linear_fwd, _native_fp_linear_fake),
         (pqx_ring_embedding, embedding),
+        (pqx_uva_embedding, _uva_embedding_fake),
     ):
         direct_register_custom_op(fn.__name__, fn, mutates_args=[], fake_impl=fake)
     _REGISTERED = True

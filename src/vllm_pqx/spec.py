@@ -124,6 +124,7 @@ class LeafSpec:
     activation_bits: int = 16
     activation_format: str | None = None
     activation_precision_explicit: bool = False
+    mapped_key: str | None = None
 
 
 @dataclass
@@ -156,16 +157,32 @@ class CheckpointSpec:
         mapped = {}
         for name, leaf in self.leaves.items():
             suffixes = [extract_leaf_suffix(leaf.raw_name, key) for key in leaf.stored_tensors] or ["weight"]
-            renamed = mapper.apply_dict({f"{name}.{s}": s for s in suffixes})
+            is_plain_singleton = (
+                leaf.quant_format in (None, "fp16", "bf16")
+                and not leaf.is_ring_embedding
+                and not leaf.is_ple_sidecar
+                and len(suffixes) == 1
+            )
+            if leaf.mapped_key is not None and is_plain_singleton:
+                inp = {leaf.mapped_key: suffixes[0]}
+            else:
+                inp = {f"{name}.{s}": s for s in suffixes}
+            renamed = mapper.apply_dict(inp)
             require(len(renamed) == len(suffixes), f"{name} mapper dropped or merged keys")
             parents = set()
+            new_mapped_key = None
             for key, suffix in renamed.items():
-                require(key.endswith("." + suffix) and len(key) > len(suffix) + 1,
-                        f"{name} mapper changed suffix {suffix}")
-                parents.add(key.removesuffix("." + suffix))
+                if key.endswith("." + suffix) and len(key) > len(suffix) + 1:
+                    parents.add(key.removesuffix("." + suffix))
+                elif is_plain_singleton and isinstance(key, str) and key and not key.startswith(".") and not key.endswith("."):
+                    parents.add(key)
+                    new_mapped_key = key
+                else:
+                    raise ValueError(f"{name} mapper changed suffix {suffix}")
             require(len(parents) == 1, f"{name} mapper split leaf")
             parent, = parents
             require(parent not in mapped, f"mapper merged leaves at {parent}")
+            leaf.mapped_key = new_mapped_key
             mapped[parent] = leaf
         for name, leaf in mapped.items():
             leaf.name = name
