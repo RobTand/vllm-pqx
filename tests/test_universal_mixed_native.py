@@ -11,7 +11,7 @@ import torch
 from torch.nn import functional as F
 
 from _checkpoint import configured, write
-from _utq1 import checkpoint as utq_checkpoint, decode as utq_decode, descriptor as utq_desc, payload as utq_payload, tensors as utq_tensors, weight as utq_weight
+from _urtq1 import checkpoint as urtq_checkpoint, decode as urtq_decode, descriptor as urtq_desc, payload as urtq_payload, tensors as urtq_tensors, weight as urtq_weight
 from test_linear_and_ops import called, compile_apply, vllm_ops
 from vllm_pqx import delegate, native_dispatch, ops
 from vllm_pqx.delegate import DelegateKey, dequant_native_reference, fwht_128
@@ -23,7 +23,7 @@ from vllm_pqx.native_dispatch import (
     plan_native_dispatch,
     profile_for_arch,
 )
-from vllm_pqx.runtime_contract import UTQ1_RUNTIME_CONTRACT, stacked_launch_structure
+from vllm_pqx.runtime_contract import URTQ1_RUNTIME_CONTRACT, stacked_launch_structure
 
 
 # ---------------------------------------------------------------------------
@@ -315,25 +315,25 @@ def test_dispatch_fail_closed_without_native_fp(arch, admits_fp8):
 # 2. Stacked & Mixed Linear (QKV, gate_up, fused single native leaf, rotated native, TP=2)
 # ---------------------------------------------------------------------------
 
-def test_stacked_qkv_mixed_utq1_fp8_channel_fp8_block_tp2_and_kv_replication(runtime, monkeypatch, tmp_path):
-    from test_utq1_runtime import ReferenceLinear
+def test_stacked_qkv_mixed_urtq1_fp8_channel_fp8_block_tp2_and_kv_replication(runtime, monkeypatch, tmp_path):
+    from test_urtq1_runtime import ReferenceLinear
 
-    ext = SimpleNamespace(UTQ1_ABI_VERSION=1, utq1_target=lambda index: "sm_121a", Utq1LinearPlan=ReferenceLinear)
-    monkeypatch.setattr(ops, "get_utq_ext", lambda device: ext)
-    monkeypatch.setattr(ops, "utq1_capture_bounds", lambda: ((1, 2), 8))
+    ext = SimpleNamespace(URTQ1_ABI_VERSION=1, urtq1_target=lambda index: "sm_121a", Urtq1LinearPlan=ReferenceLinear)
+    monkeypatch.setattr(ops, "get_urtq_ext", lambda device: ext)
+    monkeypatch.setattr(ops, "urtq1_capture_bounds", lambda: ((1, 2), 8))
     stub = StubNativeFpModule("sm_121a")
 
     k = 128
     nq, nk, nv = 256, 128, 128
-    q_data = utq_payload("q_proj", k, nq, rate=4.0, seed=10)
+    q_data = urtq_payload("q_proj", k, nq, rate=4.0, seed=10)
     k_data, k_meta, k_ref = _make_fp8_channel("k_proj", k, nk, seed=11)
     v_data, v_meta, v_ref = _make_fp8_block("v_proj", k, nv, seed=12)
     all_data = q_data | k_data | v_data
-    leaves = {"q_proj": utq_desc(4.0), "k_proj": k_meta, "v_proj": v_meta}
-    utq_checkpoint(tmp_path, all_data, leaves, defaults=utq_desc(4.0), tokens=("native_fp8_fp4",))
+    leaves = {"q_proj": urtq_desc(4.0), "k_proj": k_meta, "v_proj": v_meta}
+    urtq_checkpoint(tmp_path, all_data, leaves, defaults=urtq_desc(4.0), tokens=("native_fp8_fp4",))
 
     raw = _tensors_from_payload(all_data)
-    q_ref = utq_weight(raw["q_proj.ext.trellis"], raw["q_proj.su"], raw["q_proj.sv"], 8).T.double()
+    q_ref = urtq_weight(raw["q_proj.ext.trellis"], raw["q_proj.su"], raw["q_proj.sv"], 8).T.double()
 
     with native_fp_override(stub), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
         for rank in (0, 1):
@@ -378,8 +378,8 @@ def test_stacked_qkv_mixed_utq1_fp8_channel_fp8_block_tp2_and_kv_replication(run
             ], dim=-1)
             torch.testing.assert_close(y_dec, want_dec, atol=2e-2, rtol=2e-2)
             torch.testing.assert_close(y_pre, want_pre, atol=2e-2, rtol=2e-2)
-            assert ops.utq1_route_census(layer) == {
-                "utq1": {"native": 1, "fallback": 0, "plain": 0},
+            assert ops.urtq1_route_census(layer) == {
+                "urtq1": {"native": 1, "fallback": 0, "plain": 0},
                 "fp8_e4m3": {"native": 2, "fallback": 0, "plain": 0},
             }
 
@@ -513,7 +513,7 @@ def test_stock_vllm_delegation_in_stacked_native_without_native_fp(runtime, tmp_
 
 
 # ---------------------------------------------------------------------------
-# 3. Heterogeneous & All-Native FusedMoE (UTQ1 + FP8 + BF16)
+# 3. Heterogeneous & All-Native FusedMoE (URTQ1 + FP8 + BF16)
 # ---------------------------------------------------------------------------
 
 def _reference_moe_forward(x, topk_ids, topk_weights, expert_refs, *, gated=True, activation="silu", limit=0.0):
@@ -542,22 +542,22 @@ def _reference_moe_forward(x, topk_ids, topk_weights, expert_refs, *, gated=True
 
 
 def test_heterogeneous_moe_all_served_formats_tp2_and_ep(runtime, monkeypatch, tmp_path):
-    """One FusedMoE layer combining UTQ1 + FP8 channel + FP8 block + BF16 + split-role expert."""
-    from test_utq1_runtime import ReferenceLinear, ReferenceMoe
+    """One FusedMoE layer combining URTQ1 + FP8 channel + FP8 block + BF16 + split-role expert."""
+    from test_urtq1_runtime import ReferenceLinear, ReferenceMoe
 
     ext = SimpleNamespace(
-        UTQ1_ABI_VERSION=1,
-        utq1_target=lambda index: "sm_121a",
-        Utq1LinearPlan=ReferenceLinear,
-        Utq1MoePlan=ReferenceMoe,
+        URTQ1_ABI_VERSION=1,
+        urtq1_target=lambda index: "sm_121a",
+        Urtq1LinearPlan=ReferenceLinear,
+        Urtq1MoePlan=ReferenceMoe,
     )
-    monkeypatch.setattr(ops, "get_utq_ext", lambda device: ext)
-    monkeypatch.setattr(ops, "utq1_capture_bounds", lambda: ((1, 2), 8))
+    monkeypatch.setattr(ops, "get_urtq_ext", lambda device: ext)
+    monkeypatch.setattr(ops, "urtq1_capture_bounds", lambda: ((1, 2), 8))
     stub = StubNativeFpModule("sm_121a")
 
     hidden, full_inter = 128, 256
     num_experts = 6
-    # Expert 0: UTQ1 (Bucket A)
+    # Expert 0: URTQ1 (Bucket A)
     # Expert 1: FP8 channel (Bucket B -> NativeFpMoePlan)
     # Expert 2: FP8 block (Bucket B -> NativeFpMoePlan)
     # Expert 3: FP8 block 128x128 (Bucket B -> NativeFpMoePlan)
@@ -567,15 +567,15 @@ def test_heterogeneous_moe_all_served_formats_tp2_and_ep(runtime, monkeypatch, t
     leaves = {}
     expert_refs_full = {}
 
-    # E0: UTQ1
+    # E0: URTQ1
     for role, (d_in, d_out), seed in (
         ("gate_proj", (hidden, full_inter), 100),
         ("up_proj", (hidden, full_inter), 101),
         ("down_proj", (full_inter, hidden), 102),
     ):
         p = f"moe.experts.0.{role}"
-        data |= utq_payload(p, d_in, d_out, rate=4.0, seed=seed)
-        leaves[p] = utq_desc(4.0)
+        data |= urtq_payload(p, d_in, d_out, rate=4.0, seed=seed)
+        leaves[p] = urtq_desc(4.0)
 
     # E1: FP8 channel
     e1 = []
@@ -643,12 +643,12 @@ def test_heterogeneous_moe_all_served_formats_tp2_and_ep(runtime, monkeypatch, t
         e5.append(ref)
     expert_refs_full[5] = tuple(e5)
 
-    utq_checkpoint(tmp_path, data, leaves, defaults=utq_desc(4.0), tokens=("native_fp8_fp4",))
+    urtq_checkpoint(tmp_path, data, leaves, defaults=urtq_desc(4.0), tokens=("native_fp8_fp4",))
     raw = _tensors_from_payload(data)
     expert_refs_full[0] = (
-        utq_weight(raw["moe.experts.0.gate_proj.ext.trellis"], raw["moe.experts.0.gate_proj.su"], raw["moe.experts.0.gate_proj.sv"], 8).T.double(),
-        utq_weight(raw["moe.experts.0.up_proj.ext.trellis"], raw["moe.experts.0.up_proj.su"], raw["moe.experts.0.up_proj.sv"], 8).T.double(),
-        utq_weight(raw["moe.experts.0.down_proj.ext.trellis"], raw["moe.experts.0.down_proj.su"], raw["moe.experts.0.down_proj.sv"], 8).T.double(),
+        urtq_weight(raw["moe.experts.0.gate_proj.ext.trellis"], raw["moe.experts.0.gate_proj.su"], raw["moe.experts.0.gate_proj.sv"], 8).T.double(),
+        urtq_weight(raw["moe.experts.0.up_proj.ext.trellis"], raw["moe.experts.0.up_proj.su"], raw["moe.experts.0.up_proj.sv"], 8).T.double(),
+        urtq_weight(raw["moe.experts.0.down_proj.ext.trellis"], raw["moe.experts.0.down_proj.su"], raw["moe.experts.0.down_proj.sv"], 8).T.double(),
     )
 
     g = torch.Generator().manual_seed(999)
@@ -677,7 +677,7 @@ def test_heterogeneous_moe_all_served_formats_tp2_and_ep(runtime, monkeypatch, t
             cfg.verify_complete_consumption(require_writes=True)
 
             # Verify all 3 buckets bound cleanly!
-            assert method._utq_handle is not None  # Bucket A: E0
+            assert method._urtq_handle is not None  # Bucket A: E0
             assert method._native_fp_plan is not None  # Bucket B: E1, E2, E3, E5
             assert len(method._general_experts) == 1  # Bucket C: E4
             # Verify staged gate/up buffers were released for Bucket B experts (zero duplication)
@@ -914,10 +914,10 @@ def test_p0_3_and_p1_8_stream_workspace_pool_and_capture_guards(runtime, tmp_pat
         assert method._native_fp_plan.calls == [], "apply() must refuse Bucket C capture before running Bucket B"
         # Call Bucket B directly under capture: must force backend="decode" and leave eager pool untouched.
         method._native_fp_plan.calls.clear()
-        method._utq_pool._eager.clear()
+        method._urtq_pool._eager.clear()
         method._apply_native_fp_plan(x, ids, w)
         assert method._native_fp_plan.calls == [(4, "decode")]
-        assert len(method._utq_pool._eager) == 0
+        assert len(method._urtq_pool._eager) == 0
 
 
 def test_p1_2_and_p1_5_exact_zero_byte_resident_reconciliation(runtime, tmp_path):
@@ -1440,8 +1440,8 @@ def test_slice_a_rocm_stock_fp8_falls_back_from_w8a16_to_w8a8_dynamic(runtime, m
 @pytest.mark.parametrize("key", [DelegateKey(*k) for k in (("nvfp4", "tensor_group", 16), ("mxfp4", "group", 32), ("mxfp8_e4m3", "group", 32), ("mxfp8_e5m2", "group", 32))])
 def test_removed_formats_have_no_serving_route(arch, key):
     """FP8 E4M3 is the one native format: no profile, native plan, stock plan or leaf bind serves another one."""
-    assert set(SILICON_PROFILES[arch]["formats"]) == {"utq1", "fp8_e4m3", "fp8_e4m3_block", "bf16"}
-    assert UTQ1_RUNTIME_CONTRACT["native_dispatch"]["formats"] == ("fp8_e4m3",)
+    assert set(SILICON_PROFILES[arch]["formats"]) == {"urtq1", "fp8_e4m3", "fp8_e4m3_block", "bf16"}
+    assert URTQ1_RUNTIME_CONTRACT["native_dispatch"]["formats"] == ("fp8_e4m3",)
     for native_fp in (True, False):
         with pytest.raises(ValueError, match="unknown quant_format"):
             plan_native_dispatch(key, profile_for_arch(arch, has_native_fp=native_fp), stock_supported=True)
@@ -1590,7 +1590,7 @@ def _bind_fp8_leaf(runtime, path, make, bits, tokens=()):
 
 @pytest.mark.parametrize("bits,tokens,prefill", [
     (16, (), "dequant_blas"), (8, (), "auto"), (None, (), "auto"),
-    (None, ("per_leaf_activation_precision_v2",), "auto"),        # the UTQ1 token does not change a native leaf
+    (None, ("per_leaf_activation_precision_v2",), "auto"),        # the URTQ1 token does not change a native leaf
     (None, ("per_leaf_activation_precision",), "dequant_blas"),   # the v1 token covers each native leaf
 ])
 def test_activation_bits_bound_the_native_fp_prefill_route(runtime, tmp_path, bits, tokens, prefill):
@@ -1604,8 +1604,8 @@ def test_activation_bits_bound_the_native_fp_prefill_route(runtime, tmp_path, bi
     assert [(m, backend) for _, m, backend in stub.calls] == [(64, prefill), (4, "gemv")]
 
 
-def _bind_fp8_head(runtime, path, bits=None, *, utq1_body=False):
-    """An untied, aligned 128 x 128 channel FP8 lm_head, alone or with a UTQ1 body leaf that declares A8 (the v2 token)."""
+def _bind_fp8_head(runtime, path, bits=None, *, urtq1_body=False):
+    """An untied, aligned 128 x 128 channel FP8 lm_head, alone or with a URTQ1 body leaf that declares A8 (the v2 token)."""
     head, meta, ref = _make_fp8_channel("lm_head", 128, 128, seed=512)
     body = "model.layers.0.mlp.gate_proj"
     kwargs = dict(config=dict(tie_word_embeddings=False))
@@ -1613,14 +1613,14 @@ def _bind_fp8_head(runtime, path, bits=None, *, utq1_body=False):
         meta = meta | dict(activation_bits=bits)
     tokens = ["native_fp8_fp4", *_ACT_TOKENS[bits]]
     path.mkdir()
-    if utq1_body:
+    if urtq1_body:
         tokens.append("per_leaf_activation_precision_v2")
-        utq_checkpoint(path, utq_payload(body, 128, 128, rate=4.0, seed=513) | head,
-                       {body: utq_desc(4.0) | dict(activation_bits=8, activation_format="fp8_e4m3"), "lm_head": meta}, tokens=tokens, **kwargs)
+        urtq_checkpoint(path, urtq_payload(body, 128, 128, rate=4.0, seed=513) | head,
+                       {body: urtq_desc(4.0) | dict(activation_bits=8, activation_format="fp8_e4m3"), "lm_head": meta}, tokens=tokens, **kwargs)
     else:
         write(path, head, extended=True, edit=lambda s: s["lm_head"].update(meta), changes=dict(must_understand=tokens), **kwargs)
     cfg = configured(runtime, path)
-    if utq1_body:
+    if urtq1_body:
         cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), body)
     layer = runtime.head()
     layer.input_size, layer.output_size = 128, 128
@@ -1633,12 +1633,12 @@ def _bind_fp8_head(runtime, path, bits=None, *, utq1_body=False):
 
 
 @pytest.mark.parametrize("bits", [None, 8])
-@pytest.mark.parametrize("utq1_body", [False, True])
-def test_untied_fp8_head_runs_a16_with_and_without_a_v2_utq1_body(runtime, tmp_path, utq1_body, bits):
+@pytest.mark.parametrize("urtq1_body", [False, True])
+def test_untied_fp8_head_runs_a16_with_and_without_a_v2_urtq1_body(runtime, tmp_path, urtq1_body, bits):
     """K, N and M = 64 are eligible for the A8 hardware prefill, but a head has the A16 floor of a routed expert. A low-bit declaration is refused."""
     stub = StubNativeFpModule("sm_121a")
     with native_fp_override(stub), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
-        layer, method, ref = _bind_fp8_head(runtime, tmp_path / "ckpt", bits, utq1_body=utq1_body)
+        layer, method, ref = _bind_fp8_head(runtime, tmp_path / "ckpt", bits, urtq1_body=urtq1_body)
         if bits:
             with pytest.raises(ValueError, match="output heads run A16"):
                 method.process_weights_after_loading(layer)
@@ -1709,28 +1709,28 @@ def test_rocm_w8a8_retry_refuses_a_leaf_with_an_activation_contract(runtime, mon
 
 @pytest.mark.parametrize("low", [None, 0, 2])                # the expert whose gate declares INT8: bucket A or bucket C
 def test_mixed_moe_plan_keys_carry_the_checkpoint_identity(runtime, monkeypatch, tmp_path, low):
-    """Each UTQ1 plan of a mixed MoE layer has the sidecar digest, its prefix and its ranks in the plan key. A low-bit expert is refused."""
-    from test_utq1_runtime import ReferenceLinear, ReferenceMoe
+    """Each URTQ1 plan of a mixed MoE layer has the sidecar digest, its prefix and its ranks in the plan key. A low-bit expert is refused."""
+    from test_urtq1_runtime import ReferenceLinear, ReferenceMoe
 
-    ext = SimpleNamespace(UTQ1_ABI_VERSION=1, utq1_target=lambda index: "sm_121a",
-                          Utq1LinearPlan=ReferenceLinear, Utq1MoePlan=ReferenceMoe)
-    monkeypatch.setattr(ops, "get_utq_ext", lambda device: ext)
-    monkeypatch.setattr(ops, "utq1_capture_bounds", lambda: ((1, 2), 8))
-    seen, plan_key = [], ops._utq1_plan_key
-    monkeypatch.setattr(ops, "_utq1_plan_key", lambda kind, **kw: seen.append((kind, kw)) or plan_key(kind, **kw))
+    ext = SimpleNamespace(URTQ1_ABI_VERSION=1, urtq1_target=lambda index: "sm_121a",
+                          Urtq1LinearPlan=ReferenceLinear, Urtq1MoePlan=ReferenceMoe)
+    monkeypatch.setattr(ops, "get_urtq_ext", lambda device: ext)
+    monkeypatch.setattr(ops, "urtq1_capture_bounds", lambda: ((1, 2), 8))
+    seen, plan_key = [], ops._urtq1_plan_key
+    monkeypatch.setattr(ops, "_urtq1_plan_key", lambda kind, **kw: seen.append((kind, kw)) or plan_key(kind, **kw))
     data, leaves = {}, {}
     for e, codecs in ((0, "uuu"), (1, "fff"), (2, "uff")):  # one expert for each of the buckets A, B and C
         for role, codec in zip(("gate_proj", "up_proj", "down_proj"), codecs):
             name = f"moe.experts.{e}.{role}"
             if codec == "u":
-                data |= utq_payload(name, 128, 128, rate=4.0, seed=521 + e)
-                leaves[name] = utq_desc(4.0)
+                data |= urtq_payload(name, 128, 128, rate=4.0, seed=521 + e)
+                leaves[name] = urtq_desc(4.0)
             else:
                 part, leaves[name], _ = _make_fp8_block(name, 128, 128, seed=521 + e)
                 data |= part
     if low is not None:
         leaves[f"moe.experts.{low}.gate_proj"] |= dict(activation_bits=8, activation_format="int8")
-    utq_checkpoint(tmp_path, data, leaves, tokens=("native_fp8_fp4", *(() if low is None else ("per_leaf_activation_precision_v2",))))
+    urtq_checkpoint(tmp_path, data, leaves, tokens=("native_fp8_fp4", *(() if low is None else ("per_leaf_activation_precision_v2",))))
     with native_fp_override(StubNativeFpModule("sm_121a")), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
         layer = runtime.experts(num_experts=3, topk=1)
         layer.moe_config.hidden_dim = layer.moe_config.intermediate_size_per_partition = 128
@@ -1746,7 +1746,7 @@ def test_mixed_moe_plan_keys_carry_the_checkpoint_identity(runtime, monkeypatch,
             assert not seen
             return
         method.process_weights_after_loading(layer)
-    assert ops.utq1_activation_census(layer) == {f"moe.experts.{e}.{p}": ("bf16", "bf16") for e, ps in
+    assert ops.urtq1_activation_census(layer) == {f"moe.experts.{e}.{p}": ("bf16", "bf16") for e, ps in
                                                  ((0, ("gate_proj", "up_proj", "down_proj")), (2, ("gate_proj",))) for p in ps}
     assert [(kind, kw["prefix"]) for kind, kw in seen] == [("moe", "moe.experts"), ("linear", "moe.experts.2.gate_proj")]
     assert all(kw["sidecar_sha256"] == cfg.checkpoint.sidecar_sha256 != "" for _, kw in seen)
@@ -1780,7 +1780,7 @@ def test_bucket_b_layers_share_one_workspace(runtime, monkeypatch, tmp_path):
             data |= part
     write(tmp_path, data, extended=True, edit=lambda s: [s[k].update(v) for k, v in leaves.items()],
           changes=dict(must_understand=["native_fp8_fp4"]))
-    monkeypatch.setattr(ops, "utq1_capture_bounds", lambda: ((), 64))
+    monkeypatch.setattr(ops, "urtq1_capture_bounds", lambda: ((), 64))
     with native_fp_override(StubNativeFpModule("sm_121a")), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
         cfg = configured(runtime, tmp_path)
         bound = _load_one_expert_layers(runtime, cfg, data, {"a.experts": 1, "b.experts": 2})
@@ -1792,20 +1792,20 @@ def test_bucket_b_layers_share_one_workspace(runtime, monkeypatch, tmp_path):
             method.apply(layer, torch.zeros((64, 128), dtype=torch.bfloat16), torch.ones(shape), torch.zeros(shape, dtype=torch.int64))
             needs.append(method._native_fp_plan.workspace_bytes(*shape))
             buffers.append(method._native_fp_plan.work.data_ptr())
-    pool = bound[0][0]._pqx_utq1_workspace
-    assert pool is bound[1][0]._pqx_utq1_workspace is cfg._utq_pool
+    pool = bound[0][0]._pqx_urtq1_workspace
+    assert pool is bound[1][0]._pqx_urtq1_workspace is cfg._urtq_pool
     assert needs == [1024, 2048] and pool.workspace_bytes() == 2048 and len(set(buffers)) == 1
 
 
 def test_native_slice_compiles_to_one_graph_that_selects_the_backend_at_run_time(runtime, vllm_ops, monkeypatch, tmp_path):
-    """One fullgraph trace of a UTQ1 + FP8 stack serves decode and both prefill routes, although vLLM drops the guards."""
-    from test_utq1_runtime import ReferenceLinear
+    """One fullgraph trace of a URTQ1 + FP8 stack serves decode and both prefill routes, although vLLM drops the guards."""
+    from test_urtq1_runtime import ReferenceLinear
 
-    monkeypatch.setattr(ops, "get_utq_ext", lambda device: SimpleNamespace(UTQ1_ABI_VERSION=1, Utq1LinearPlan=ReferenceLinear))
-    monkeypatch.setattr(ops, "utq1_capture_bounds", lambda: ((1, 2), 64))
+    monkeypatch.setattr(ops, "get_urtq_ext", lambda device: SimpleNamespace(URTQ1_ABI_VERSION=1, Urtq1LinearPlan=ReferenceLinear))
+    monkeypatch.setattr(ops, "urtq1_capture_bounds", lambda: ((1, 2), 64))
     fp8, meta, ref = _make_fp8_channel("up_proj", 128, 128, seed=611)
-    data = utq_payload("gate_proj", 128, 128, rate=4.0, seed=610) | fp8
-    utq_checkpoint(tmp_path, data, {"gate_proj": utq_desc(4.0), "up_proj": meta}, defaults=utq_desc(4.0), tokens=("native_fp8_fp4",))
+    data = urtq_payload("gate_proj", 128, 128, rate=4.0, seed=610) | fp8
+    urtq_checkpoint(tmp_path, data, {"gate_proj": urtq_desc(4.0), "up_proj": meta}, defaults=urtq_desc(4.0), tokens=("native_fp8_fp4",))
     stub = StubNativeFpModule("sm_121a")
     with native_fp_override(stub), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
         cfg = configured(runtime, tmp_path)
@@ -1830,19 +1830,19 @@ def test_native_slice_compiles_to_one_graph_that_selects_the_backend_at_run_time
 
 @pytest.mark.parametrize("bits", [None, 8])
 def test_bucket_c_fp8_roles_run_a16_at_each_row_count(runtime, monkeypatch, tmp_path, bits):
-    """A routed channel-FP8 role next to a UTQ1 role never gets the A8 hardware prefill, and a low-bit declaration is refused."""
-    from test_utq1_runtime import ReferenceLinear
+    """A routed channel-FP8 role next to a URTQ1 role never gets the A8 hardware prefill, and a low-bit declaration is refused."""
+    from test_urtq1_runtime import ReferenceLinear
 
-    monkeypatch.setattr(ops, "get_utq_ext", lambda device: SimpleNamespace(UTQ1_ABI_VERSION=1, Utq1LinearPlan=ReferenceLinear))
-    monkeypatch.setattr(ops, "utq1_capture_bounds", lambda: ((), 64))
+    monkeypatch.setattr(ops, "get_urtq_ext", lambda device: SimpleNamespace(URTQ1_ABI_VERSION=1, Urtq1LinearPlan=ReferenceLinear))
+    monkeypatch.setattr(ops, "urtq1_capture_bounds", lambda: ((), 64))
     name = "moe.experts.0."
     up, up_meta, up_ref = _make_fp8_channel(name + "up_proj", 128, 128, seed=621)
     down, down_meta, down_ref = _make_fp8_channel(name + "down_proj", 128, 128, seed=622)
-    data = utq_payload(name + "gate_proj", 128, 128, rate=4.0, seed=620) | up | down
+    data = urtq_payload(name + "gate_proj", 128, 128, rate=4.0, seed=620) | up | down
     if bits:
         up_meta = up_meta | dict(activation_bits=bits)
-    leaves = {name + "gate_proj": utq_desc(4.0), name + "up_proj": up_meta, name + "down_proj": down_meta}
-    utq_checkpoint(tmp_path, data, leaves, tokens=("native_fp8_fp4", *_ACT_TOKENS[bits]))
+    leaves = {name + "gate_proj": urtq_desc(4.0), name + "up_proj": up_meta, name + "down_proj": down_meta}
+    urtq_checkpoint(tmp_path, data, leaves, tokens=("native_fp8_fp4", *_ACT_TOKENS[bits]))
     stub = StubNativeFpModule("sm_121a")
     with native_fp_override(stub), hardware_profile_override(profile_for_arch("sm_121a", has_native_fp=True)):
         (layer, method), = _load_one_expert_layers(runtime, configured(runtime, tmp_path), data, {"moe.experts": 1})
@@ -1853,7 +1853,7 @@ def test_bucket_c_fp8_roles_run_a16_at_each_row_count(runtime, monkeypatch, tmp_
         method.process_weights_after_loading(layer)
         assert len(method._general_experts) == 1
         raw = _tensors_from_payload(data)
-        gate = utq_weight(raw[name + "gate_proj.ext.trellis"], raw[name + "gate_proj.su"], raw[name + "gate_proj.sv"], 8).T.double()
+        gate = urtq_weight(raw[name + "gate_proj.ext.trellis"], raw[name + "gate_proj.su"], raw[name + "gate_proj.sv"], 8).T.double()
         for rows, backend in ((31, "dequant_blas"), (64, "dequant_blas"), (4, "gemv")):
             stub.calls.clear()
             x = (torch.randn((rows, 128), generator=torch.Generator().manual_seed(623)) * 0.15).bfloat16()

@@ -5,7 +5,7 @@ checkpoint can hold three weight formats, and each layer or expert can use its o
 
 | Weight format | Bits per weight | Kernels |
 |---|---|---|
-| **URTQ** (wire token `utq1`), an unrotated cubic trellis codec | 1 to 7 in half steps, and 8 | `pqx_ext._utq` |
+| **URTQ** (wire token `urtq1`), an unrotated cubic trellis codec | 1 to 7 in half steps, and 8 | `pqx_ext._urtq` |
 | `fp8_e4m3`, native FP8 with channel or 128 x 128 block scales | 8 | `pqx_ext.native_fp`, or a stock vLLM method for channel scales |
 | `bf16` | 16 | PyTorch, or `pqx_ext.native_fp` for a routed expert |
 
@@ -41,10 +41,10 @@ The checkpoint declares `quant_method: "pqx"`, so no `--quantization` option is 
 
 ## Supported layouts and limits
 
-- **URTQ** (wire format `utq1`) serves dense, stacked, output-head and routed-expert layers, including
+- **URTQ** (wire format `urtq1`) serves dense, stacked, output-head and routed-expert layers, including
   per-expert mixed rates (`per_expert_mixed_k`) and split gate/up rates
   (`split_gate_up_k`). The dimensions of each tensor-parallel shard must be multiples
-  of 16. `pqx_ext` must have native URTQ (`utq1`) code for the GPU (`sm_80`, `sm_86`, `sm_89`,
+  of 16. `pqx_ext` must have native URTQ (`urtq1`) code for the GPU (`sm_80`, `sm_86`, `sm_89`,
   `sm_90`, `sm_120`, `sm_121a`, `gfx1201`, `gfx1151` or `gfx1100`). A URTQ dense leaf
   can declare fewer activation bits for prefill (`per_leaf_activation_precision_v2`).
 - Native FP8 E4M3 serves eager and with `torch.compile`. Decode runs A16 activations.
@@ -106,17 +106,22 @@ and live post-body headroom:
   allowing CUDA/HIP graph capture (`FULL_AND_PIECEWISE`). Host spill tiers are never
   used on UMA because host and device share one physical pool.
 - **Discrete VRAM (`is_integrated=False`, e.g., 16 GB GPUs such as Radeon RX 9070 XT):**
-  streams the PLE table from pinned host RAM (`pinned_host`) with async double-buffered
-  prefetch and offloads `embed_tokens` to pinned host RAM (`host_ram`) when VRAM
-  headroom is tight, so 16 GB cards serve quantized Qwen4-35B-A3B checkpoints out of
-  the box in eager mode (`--enforce-eager`). Roomier discrete GPUs keep `embed_tokens`
-  and/or PLE resident automatically when headroom allows.
+  binds the PLE table in pinned host RAM via zero-copy 64-bit UVA (`pinned_host`,
+  `0 B` table VRAM, CUDA/HIP graph capturable and `torch.compile`-clean) when host
+  RAM fits the power-of-2 pinned slab (`16 GiB` for K4, `32 GiB` for K8), and
+  offloads `embed_tokens` to pinned host RAM via zero-copy UVA (`host_ram`) when
+  VRAM headroom is tight—allowing 16 GB cards to serve quantized Qwen4-35B-A3B
+  checkpoints with CUDA/HIP graphs enabled. When host RAM cannot hold the full
+  pinned slab (or when `PQX_PLE_SOURCE=file|rdma` is requested), PLE falls back to
+  async double-buffered streaming (`fd_pread` / `rdma`) in eager mode
+  (`--enforce-eager`). Roomier discrete GPUs keep `embed_tokens` and/or PLE
+  resident automatically when VRAM headroom allows.
 
 Optional environment overrides:
 - `PQX_PLE_MODE`: `auto` (default), `resident`, or `streaming`
 - `PQX_PLE_SOURCE`: `auto` (default), `device`, `pinned_ram`, `rdma`, or `file`
 - `PQX_EMBED_MODE`: `auto` (default), `resident`, or `host_ram`
-- `PQX_ALLOW_CUDAGRAPH`: `1` (default, requires all-resident PLE and `embed_tokens`) or `0`
+- `PQX_ALLOW_CUDAGRAPH`: `1` (default; admits resident PLE and discrete `pinned_host` UVA PLE, with resident or pinned `host_ram` UVA `embed_tokens`; `file`/`rdma`/UMA streaming require `--enforce-eager`) or `0`
 - `PQX_RDMA_ROOT` / `PQX_RDMA_SHA256`: optional RDMA RAMdisk mirror directory and
   expected 64-hex SHA-256 digest for remote-RAM PLE streaming
 

@@ -12,7 +12,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
-from . import ring
+from . import ops, ring
 from .qwen4_tiering import (
     PLE_SOURCE_ENV,
     FdPreadRowSource,
@@ -207,32 +207,70 @@ def read_and_validate_ple_companions(sidecar_path, text_config=None) -> PleSidec
                             frozenset(tensors), digest, identity, text_config)
 
 
+class _UvaHolder:
+    """Mutable box holding UVA view/table/cache references shared between PqxPleRingEmbedding and _StreamingState.
+
+    Storing UVA references here (instead of directly in PqxPleRingEmbedding.__dict__) lets GC finalization
+    drop every reference to the pinned host table BEFORE PinnedRamRowSource.close() invokes _host_emptyCache().
+    """
+
+    __slots__ = ("view", "table", "cache")
+
+    def __init__(self):
+        self.view = None
+        self.table = None
+        self.cache = None
+
+    def clear(self):
+        self.cache = None
+        self.view = None
+        self.table = None
+
+
 class _StreamingState:
     """Standalone cleanup state owned by both the table and its GC finalizer (never holds a ref to self)."""
 
-    __slots__ = ("fd", "source", "owns_source", "stages", "events", "pending_handle")
+    __slots__ = ("fd", "source", "owns_source", "stages", "events", "pending_handle",
+                 "uva_binding_id", "uva_device", "uva_holder")
 
-    def __init__(self, fd, source, owns_source, stages):
+    def __init__(self, fd, source, owns_source, stages, *, uva_binding_id: str = "",
+                 uva_device=None, uva_holder=None):
         self.fd = fd
         self.source = source
         self.owns_source = owns_source
         self.stages = stages
         self.events = [None, None]
         self.pending_handle = None
+        self.uva_binding_id = uva_binding_id
+        self.uva_device = uva_device
+        self.uva_holder = uva_holder
 
     def release(self):
-        """Drain any pending gather once while slabs and fd stay alive, then close source, sync events and close fd."""
+        """Sync UVA streams, drop UVA binding/refs, drain pending gather, then close source, sync events and close fd."""
         err = None
         handle, self.pending_handle = self.pending_handle, None
         source, self.source = self.source, None
         fd, self.fd = self.fd, None
         events, self.events = self.events, [None, None]
+        uva_binding_id, self.uva_binding_id = self.uva_binding_id, ""
+        uva_device, self.uva_device = self.uva_device, None
+        uva_holder, self.uva_holder = self.uva_holder, None
         try:
+            if uva_device is not None and uva_device.type == "cuda" and torch.cuda.is_available():
+                try:
+                    torch.cuda.synchronize(uva_device)
+                except BaseException as exc:
+                    err = exc
+            if uva_binding_id:
+                ops._unregister_uva_binding(uva_binding_id)
+            if uva_holder is not None:
+                uva_holder.clear()
             if handle is not None and source is not None:
                 try:
                     source.wait_gather(handle)
                 except BaseException as exc:
-                    err = exc
+                    if err is None:
+                        err = exc
         finally:
             try:
                 if source is not None and self.owns_source:
@@ -298,16 +336,55 @@ class PqxPleRingEmbedding(nn.Module):
         self.register_buffer("head_bias", layout.adapter.head_bias.to(self.packed.device))
         self._decoder.head_bias = self.head_bias
         self._fd = self._row_source = self._finalizer = self._pending_prefetch = self._stage_buffers = None
+        self._uva_holder = _UvaHolder()
+        self._bound_companions = self._trusted_companions = None
+        self._uva_binding_id = ""
         self._state, self.last_prefetch_used_cpu_hash = None, None
         self._stage_events, self._stage_slot, self._owns_source, self._fadvise_dontneed = [None, None], 0, False, False
+
+    @property
+    def _uva_view(self):
+        return self._uva_holder.view
+
+    @_uva_view.setter
+    def _uva_view(self, value):
+        self._uva_holder.view = value
+
+    @property
+    def _uva_table(self):
+        return self._uva_holder.table
+
+    @_uva_table.setter
+    def _uva_table(self, value):
+        self._uva_holder.table = value
+
+    @property
+    def _pqx_uva_weight_cache(self):
+        return self._uva_holder.cache
+
+    @_pqx_uva_weight_cache.setter
+    def _pqx_uva_weight_cache(self, value):
+        self._uva_holder.cache = value
 
     @property
     def active_transport(self):
         if self._row_source is not None:
             return getattr(self._row_source, "active_transport", "external")
+        if self._uva_view is not None and not self._closed:
+            return "pinned_host"
         return "device" if self._bound and not self._closed else "none"
 
+    @property
+    def is_uva_pinned(self):
+        return self._uva_view is not None and not self._closed
+
+    @property
+    def supports_cuda_graph(self):
+        return self._bound and not self._closed and (self._fd is None or self._uva_view is not None)
+
     def _capturing(self, t):
+        if torch.compiler.is_compiling():
+            return False
         fn = self._is_capturing_fn
         return bool(fn(t)) if fn is not None else t.is_cuda and torch.cuda.is_current_stream_capturing()
 
@@ -329,7 +406,7 @@ class PqxPleRingEmbedding(nn.Module):
 
     @property
     def supports_prefetch(self):
-        return self._fd is not None
+        return self._fd is not None and self._uva_view is None
 
     is_streaming = supports_prefetch
 
@@ -384,6 +461,20 @@ class PqxPleRingEmbedding(nn.Module):
                     setattr(ple_embedding, name, src.to(device=dev, copy=True))
                 else:
                     cur.copy_(src)
+            self._bound_companions = tuple(getattr(ple_embedding, name) for name in BUFFERS)
+            # Snapshot private cloned frozen copies after validating exact head bounds so in-place mutation of
+            # public companion buffers cannot silently redirect trusted UVA gathers out of bounds.
+            a = self.layout.adapter
+            require(
+                bool((a.head_vocab_sizes > 0).all().item())
+                and bool((a.head_offsets >= 0).all().item())
+                and bool((a.head_offsets <= self.spec.rows).all().item())
+                and bool((a.head_vocab_sizes <= (self.spec.rows - a.head_offsets)).all().item()),
+                "PLE companion head bounds exceed table rows",
+            )
+            self._trusted_companions = tuple(
+                getattr(a, suffix).to(device=dev, copy=True) for suffix in COMPANIONS[1:]
+            )
         src_bias = self.layout.adapter.head_bias
         if (self.head_bias.is_meta or self.head_bias.device != dev
                 or self.head_bias.shape != src_bias.shape or self.head_bias.dtype != src_bias.dtype):
@@ -444,6 +535,10 @@ class PqxPleRingEmbedding(nn.Module):
         require(target.type in ("cpu", "cuda"), "invalid streaming device")
         fd = os.open(os.fspath(sidecar_path), os.O_RDONLY | os.O_CLOEXEC)
         owned_source = None
+        uva_view = None
+        uva_binding_id = ""
+        uva_table = None
+        stages = None
         try:
             require(_file_id(fd) == layout.file_id, "wrong PLE file")
             if row_source is None:
@@ -452,42 +547,113 @@ class PqxPleRingEmbedding(nn.Module):
             else:
                 source = row_source
             _require_source_identity(source, layout)
-            alloc_rows = min(chunk_rows, s.rows)
-            if placement is not None and placement.staging_budget_bytes is not None:
-                require(2 * alloc_rows * layout.row_bytes <= placement.staging_budget_bytes,
-                        "staging allocation exceeds budget")
-            stages = torch.empty((2, alloc_rows, layout.row_bytes // 2), dtype=torch.int16, device="cpu",
-                                 pin_memory=target.type == "cuda" and use_pinned_staging is not False)
+            use_uva_pinned = (
+                target.type == "cuda"
+                and (isinstance(source, PinnedRamRowSource)
+                     or getattr(source, "active_transport", None) == "pinned_host")
+            )
+            if use_uva_pinned:
+                topo = placement.topology if placement is not None else getattr(source, "topology", None)
+                _discrete(topo)
+                require(isinstance(source, PinnedRamRowSource) and isinstance(source.table, torch.Tensor),
+                        "UVA pinned PLE requires PinnedRamRowSource with materialized CPU table")
+                expected_shape = (s.rows, layout.row_bytes // 2)
+                require(
+                    not source.table.is_meta
+                    and source.table.device.type == "cpu"
+                    and source.table.dtype == torch.int16
+                    and tuple(source.table.shape) == expected_shape
+                    and source.table.is_contiguous()
+                    and not source.table.is_neg()
+                    and not source.table.is_conj()
+                    and source.table.is_pinned(),
+                    f"UVA pinned PLE source table must be contiguous pinned CPU int16 of shape {expected_shape}",
+                )
+                require(not ops._capturing_device(target),
+                        "UVA pinned PLE must be bound and canary-verified outside graph capture")
+                ops.register_custom_ops()
+                uva_table = source.table
+                self._uva_table = uva_table
+                uva_view = ops.ensure_host_ram_uva_view(self, uva_table, target, freeze=True, weight_attr="_uva_table")
+                uva_binding_id = self._pqx_uva_weight_cache.binding_id
+            else:
+                alloc_rows = min(chunk_rows, s.rows)
+                if placement is not None and placement.staging_budget_bytes is not None:
+                    require(2 * alloc_rows * layout.row_bytes <= placement.staging_budget_bytes,
+                            "staging allocation exceeds budget")
+                stages = torch.empty((2, alloc_rows, layout.row_bytes // 2), dtype=torch.int16, device="cpu",
+                                     pin_memory=target.type == "cuda" and use_pinned_staging is not False)
             self.packed = torch.empty((0, layout.row_bytes // 2), dtype=torch.int16, device=target)
             self._bind_companions(ple_embedding, target)
             if config is not None:
                 config.mark_sidecar_bound(owner, layout.tensor_keys)
         except BaseException:
             try:
-                if owned_source is not None:
-                    owned_source.close()
+                ops.invalidate_host_ram_uva_view(self, allow_frozen=True)
             finally:
-                os.close(fd)
+                self._uva_table = self._uva_view = None
+                self._uva_binding_id = ""
+                try:
+                    if owned_source is not None:
+                        owned_source.close()
+                finally:
+                    os.close(fd)
             raise
-        state = _StreamingState(fd, source, row_source is None, stages)
+        if use_uva_pinned:
+            os.close(fd)
+            fd = None
+        uva_dev = (uva_view.device if uva_view is not None and uva_view.is_cuda else target) if use_uva_pinned else None
+        state = _StreamingState(
+            fd, source, row_source is None, stages,
+            uva_binding_id=uva_binding_id,
+            uva_device=uva_dev,
+            uva_holder=self._uva_holder if use_uva_pinned else None,
+        )
         self._state = state
         self._fd, self._row_source, self._owns_source = fd, source, row_source is None
+        self._uva_view, self._uva_table, self._uva_binding_id = uva_view, uva_table, uva_binding_id
         self._stage_buffers, self._stage_events, self._stage_slot = stages, state.events, 0
         self._fadvise_dontneed, self._bound, self._closed = bool(fadvise_dontneed), True, False
         self._finalizer = weakref.finalize(self, _release_gc, state)
         return self
 
     def close(self):
-        """Drain any prefetch, then release the row source, slabs and fd. Safe to call more than once."""
+        """Sync UVA streams, drain any prefetch, then release UVA binding, row source, slabs and fd. Safe to repeat."""
         state = self._state
-        if state is None:
+        uva_view = self._uva_view
+        had_uva = uva_view is not None or self._uva_table is not None
+        if state is None and not had_uva:
             return
         finalizer = self._finalizer
-        if finalizer is not None:
-            finalizer.detach()
-        self._state = self._finalizer = self._fd = self._row_source = self._pending_prefetch = None
-        self._stage_buffers, self._stage_events, self._closed = None, [None, None], True
-        state.release()
+        uva_dev = (state.uva_device if state is not None else None) or (
+            uva_view.device if uva_view is not None and uva_view.is_cuda else None
+        )
+        sync_err = None
+        try:
+            if uva_dev is not None and uva_dev.type == "cuda" and torch.cuda.is_available():
+                # Ensure every in-flight UVA read across all streams completes before invalidating/freeing pinned memory.
+                torch.cuda.synchronize(uva_dev)
+        except BaseException as exc:
+            sync_err = exc
+        finally:
+            if state is not None:
+                state.uva_device = None
+            if finalizer is not None:
+                finalizer.detach()
+            # Invalidate and release detached UVA references BEFORE state.release() so PinnedRamRowSource.close()
+            # drops the final reference to the pinned table before calling torch._C._host_emptyCache().
+            try:
+                ops.invalidate_host_ram_uva_view(self, allow_frozen=True)
+            finally:
+                self._uva_holder.clear()
+                del uva_view
+                self._uva_binding_id = ""
+                self._state = self._finalizer = self._fd = self._row_source = self._pending_prefetch = None
+                self._stage_buffers, self._stage_events, self._closed = None, [None, None], True
+                if state is not None:
+                    state.release()
+        if sync_err is not None:
+            raise sync_err
 
     def _require_prefetch(self):
         if self._fd is None:
@@ -609,6 +775,8 @@ class PqxPleRingEmbedding(nn.Module):
                     if ev is not None:
                         ev.synchronize()
             require(file.tell() == layout.shard_offsets[-1][2], "PLE read extent")
+        if target.is_cuda:
+            ops.register_custom_ops()
         self._bind_companions(ple_embedding, target.device)
         if config is not None:
             config.mark_sidecar_bound(owner, layout.tensor_keys)
@@ -618,11 +786,16 @@ class PqxPleRingEmbedding(nn.Module):
     def _decode(self, rows, heads):
         # Heads come from this table (dedup or row order), never from a caller, so the decoder need not re-check them.
         require(self._decoder.head_bias is self.head_bias, "PLE head_bias moved after bind")
+        if torch.compiler.is_compiling() and heads is None and self.ext is None:
+            return torch.ops.vllm.pqx_ple_decode(rows, self.head_bias, self.spec.k, self.spec.row_dim, self.out_dtype)
+        if rows.size(0) == 0:
+            return rows.new_empty((0, self.spec.row_dim), dtype=self.out_dtype)
         return self._decoder.decode_rows(rows, heads, ext=self.ext, out_dtype=self.out_dtype, **self._decode_kwargs)
 
     def _check_ids(self, ids):
         require(ids.ndim > 0 and ids.size(-1) == self.spec.num_heads and ids.dtype in (torch.long, torch.int)
-                and not ids.is_neg(), "expected integer PLE IDs with one column per head")
+                and (torch.compiler.is_compiling() or not ids.is_neg()),
+                "expected integer PLE IDs with one column per head")
 
     @staticmethod
     def _dedup(ids, h):
@@ -636,7 +809,43 @@ class PqxPleRingEmbedding(nn.Module):
         require(((ids >= 0) & (ids < self.spec.rows)).all(), "PLE ID out of range")
         return self._dedup(ids, self.spec.num_heads)
 
+    def _gather_uva(self, flat_ids):
+        if torch.compiler.is_compiling():
+            return torch.ops.vllm.pqx_uva_embedding(flat_ids, self._uva_view, self._uva_binding_id, self._uva_table)
+        return ops.pqx_uva_embedding(flat_ids, self._uva_view, self._uva_binding_id, self._uva_table)
+
+    def _forward_uva(self, ngram_ids, *, trusted: bool):
+        if self._closed:
+            raise RuntimeError("streaming PLE is closed")
+        require(self._bound and self._uva_view is not None, "PLE UVA table unavailable")
+        require(ngram_ids.device == self.head_bias.device, "PLE table unavailable on this device")
+        self._check_ids(ngram_ids)
+        compiling = torch.compiler.is_compiling()
+        capturing = False if compiling else self._capturing(ngram_ids)
+        if not trusted:
+            if compiling or capturing:
+                raise RuntimeError(
+                    "graph-captured or compiled UVA PLE requires validated internal n-gram ID producer"
+                )
+            require(((ngram_ids >= 0) & (ngram_ids < self.spec.rows)).all(), "PLE ID out of range")
+        if compiling or capturing or ngram_ids.numel() <= ring.DEDUP_MIN_TOKENS * self.spec.num_heads:
+            rows = self._gather_uva(ngram_ids.reshape(-1))
+            return self._decode(rows, None).view(*ngram_ids.shape, self.spec.row_dim)
+        # Large eager prefill: deduplicate on GPU so each distinct (row, head) crosses PCIe once.
+        rows, heads, inverse = self._dedup(ngram_ids, self.spec.num_heads)
+        values = self._decode(self._gather_uva(rows), heads)
+        return values.index_select(0, inverse).view(*ngram_ids.shape, self.spec.row_dim)
+
+    def forward_trusted(self, ngram_ids):
+        """Sync-free UVA gather/decode ONLY for IDs produced by StreamingNGramMixin._compute_ngram_ids
+        after host metadata and companion validation (guaranteed in [0, spec.rows) by construction)."""
+        if self._uva_view is not None:
+            return self._forward_uva(ngram_ids, trusted=True)
+        return self.forward(ngram_ids)
+
     def forward(self, ngram_ids):
+        if self._uva_view is not None:
+            return self._forward_uva(ngram_ids, trusted=False)
         if self._fd is not None:
             self.start_prefetch(ngram_ids)
             return self.finalize_prefetch().view(*ngram_ids.shape, self.spec.row_dim)
@@ -644,11 +853,12 @@ class PqxPleRingEmbedding(nn.Module):
             raise RuntimeError("streaming PLE is closed")
         require(self._bound and ngram_ids.device == self.packed.device, "PLE table unavailable on this device")
         self._check_ids(ngram_ids)
-        capturing = self._capturing(ngram_ids)
-        if capturing or ngram_ids.numel() <= ring.DEDUP_MIN_TOKENS * self.spec.num_heads:
+        compiling = torch.compiler.is_compiling()
+        capturing = False if compiling else self._capturing(ngram_ids)
+        if compiling or capturing or ngram_ids.numel() <= ring.DEDUP_MIN_TOKENS * self.spec.num_heads:
             # Fixed shape: one row per (token, head). heads=None lets the kernel use row % num_heads, so no check
-            # reads the device. Under capture the IDs come from the upstream hash, in range by construction.
-            if not capturing:
+            # reads the device. Under compile/capture the IDs come from the upstream hash, in range by construction.
+            if not compiling and not capturing:
                 require(((ngram_ids >= 0) & (ngram_ids < self.spec.rows)).all(), "PLE ID out of range")
             rows = self.packed.index_select(0, ngram_ids.reshape(-1).long())
             return self._decode(rows, None).view(*ngram_ids.shape, self.spec.row_dim)

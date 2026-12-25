@@ -38,10 +38,10 @@ from .spec_ext import (
     LEAF_TRELLIS_FORMATS,
     NATIVE_FORMATS,
     PAD_TO,
-    QUANT_FORMAT_UTQ1,
+    QUANT_FORMAT_URTQ1,
     TILE,
     TORCH_TO_WIRE_DTYPE,
-    UTQ1_WEIGHT,
+    URTQ1_WEIGHT,
     require,
 )
 from .tp_spans import require_tp
@@ -162,7 +162,7 @@ _MIXED_ACTIVATIONS = _ACTIVATIONS | {"swiglu_oai": (3, "swiglu_oai", True)}
 
 
 class PqxMixedMoEMethod(FusedMoEMethodBase):
-    """Routed MoE supporting all-native 8-bit and heterogeneous UTQ1 + native + BF16 experts."""
+    """Routed MoE supporting all-native 8-bit and heterogeneous URTQ1 + native + BF16 experts."""
 
     is_monolithic = supports_eplb = False
     supports_swiglu_limit = True
@@ -171,9 +171,9 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         super().__init__(moe)
         self.prefix, self.config = prefix, config
         self.leaves, self.shards = expert_leaves, {}
-        self._has_utq1 = any(s.quant_format == QUANT_FORMAT_UTQ1 for s in expert_leaves.values())
+        self._has_urtq1 = any(s.quant_format == QUANT_FORMAT_URTQ1 for s in expert_leaves.values())
         self._has_native = any(s.quant_format in NATIVE_FORMATS for s in expert_leaves.values())
-        self._utq_pool = config._utq_pool if config else ops.Utq1WorkspacePool()  # one scratch per (device, stream) for every layer and bucket
+        self._urtq_pool = config._urtq_pool if config else ops.Urtq1WorkspacePool()  # one scratch per (device, stream) for every layer and bucket
         self.global_num_experts = moe.num_experts
         self.local_num_experts = moe.num_local_experts
         self.topk = moe.experts_per_token
@@ -226,8 +226,8 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         if tokens is not None:
             if self._has_native:
                 require("native_fp8_fp4" in tokens, f"{self.prefix} undeclared native_fp8_fp4")
-            if self._has_utq1:
-                require("utq1" in tokens, f"{self.prefix} undeclared utq1")
+            if self._has_urtq1:
+                require("urtq1" in tokens, f"{self.prefix} undeclared urtq1")
 
         shards = {}
         trellis_rates_by_role = {r: set() for r in roles}
@@ -311,7 +311,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                 if (s.in_pad, s.out_pad) != full or (s.logical_shape and tuple(s.logical_shape) != full):
                     raise ValueError(f"{s.name} shape does not match {full}")
                 require(all(n % TILE == 0 for n in (hidden_size, width, self.first)),
-                        f"{s.name} utq1_unaligned_shard")
+                        f"{s.name} urtq1_unaligned_shard")
             elif s.quant_format in NATIVE_FORMATS:
                 dim = 0 if role == "w2" else 1
                 check_native_partition(s, dim, ((self.first, width),), (full_inter,), full_inter, self.prefix)
@@ -400,9 +400,9 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                     raise ValueError(f"{self.prefix} invalid expert_id {expert_id}")
                 s, kinds = entry
                 if suffix == "ext.trellis":
-                    if s.trellis_suffix != "ext.trellis" or s.quant_format != QUANT_FORMAT_UTQ1:
+                    if s.trellis_suffix != "ext.trellis" or s.quant_format != QUANT_FORMAT_URTQ1:
                         raise ValueError(f"{s.name} unexpected {suffix} shard")
-                    kind = UTQ1_WEIGHT
+                    kind = URTQ1_WEIGHT
                 elif suffix == "ext.weight":
                     if not (s.quant_format in NATIVE_FORMATS and s.plan.is_rotated and suffix == s.plan.weight_name):
                         raise ValueError(f"{s.name} unexpected {suffix} shard")
@@ -460,8 +460,8 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
 
             dim = 0 if group == "w2" else 1
             if s.quant_format in LEAF_TRELLIS_FORMATS:
-                if kind == "utq1":
-                    ops.validate_utq1_marker(loaded_weight, s.name)
+                if kind == "urtq1":
+                    ops.validate_urtq1_marker(loaded_weight, s.name)
                     t = None
                 else:
                     if not self._plane_views:
@@ -540,14 +540,14 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
             raise ValueError(f"{self.prefix} global to local expert map changed after create_weights")
 
         device = self._device = self._layer_device(layer)
-        self._utq_handle = None
+        self._urtq_handle = None
         self._native_fp_plan = None
         self._general_experts = {}  # local_id -> dict(w1=..., w3=..., w2=...)
         self._general_g2l_map = {}  # global_expert_id -> bucket_c_local_idx (CPU dict, 0 B GPU overhead)
-        self._role_utq_handles = []
-        layer._pqx_utq1_plans = ()
+        self._role_urtq_handles = []
+        layer._pqx_urtq1_plans = ()
         layer._pqx_native_fp_plans = ()
-        layer._pqx_utq1_workspace = self._utq_pool
+        layer._pqx_urtq1_workspace = self._urtq_pool
 
         if not self.local_num_experts:
             self._ready = layer._pqx_ready = True
@@ -561,7 +561,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         identity = dict(sidecar_sha256=getattr(getattr(self.config, "checkpoint", None), "sidecar_sha256", ""), **ranks)
 
         # Partition local experts into disjoint execution cohorts:
-        #   Bucket A: all-trellis experts (served by Utq1MoePlan)
+        #   Bucket A: all-trellis experts (served by Urtq1MoePlan)
         #   Bucket B: homogeneous unrotated native/bf16 experts (served by NativeFpMoePlan when installed)
         #   Bucket C: general heterogeneous / rotated / stock-delegated experts
         ops.require_a16_role(self.prefix, "routed experts",
@@ -594,33 +594,33 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
 
         routes = []
 
-        # --- Bucket A: UTQ1/Trellis MoE Plan ---
+        # --- Bucket A: URTQ1/Trellis MoE Plan ---
         if bucket_a:
             require(self._native_activation in _ACTIVATIONS,
-                    f"{self.prefix} Bucket A UTQ1/trellis does not support activation {self._native_activation!r}")
+                    f"{self.prefix} Bucket A URTQ1/trellis does not support activation {self._native_activation!r}")
             _outside_capture()
-            ops.get_utq_ext(device)
+            ops.get_urtq_ext(device)
             g2l_a = [-1] * self.global_num_experts
             for idx, (e, _) in enumerate(bucket_a):
                 g2l_a[e] = idx
-            g2l_a_t = _keep(layer, "g2l_utq1", torch.tensor(g2l_a, dtype=torch.long, device=device))
+            g2l_a_t = _keep(layer, "g2l_urtq1", torch.tensor(g2l_a, dtype=torch.long, device=device))
             trellises, su, sv, codecs, rates, rotations, names = [], [], [], [], [], [], []
             for e, local in bucket_a:
                 for role in role_order:
                     leaf, _ = self.shards[role, e]
-                    routes.append(("utq1", "native"))
+                    routes.append(("urtq1", "native"))
                     for planes, kind in zip((trellises, su, sv), _PLANES):
                         planes.append(self._plane_views[role, kind, local])
                     codecs.append(1)
                     rates.append(int(2 * leaf.bits_per_weight))
                     rotations.append(_ROTATION_CODES[leaf.rotation["sides"]])
                     names.append(leaf.name)
-            _, rows = ops.utq1_capture_bounds()
-            self._utq_handle = ops.prepare_utq1_moe(
+            _, rows = ops.urtq1_capture_bounds()
+            self._urtq_handle = ops.prepare_urtq1_moe(
                 trellises, su, sv, codecs, rates, rotations, g2l_a_t,
                 self.hidden_size, self.inter_logical, self.topk,
-                self._native_activation, self.act_limit, self._utq_pool,
-                names=names, rows=rows, codecs=("utq1",), prefix=self.prefix,
+                self._native_activation, self.act_limit, self._urtq_pool,
+                names=names, rows=rows, codecs=("urtq1",), prefix=self.prefix,
                 ep_rank=getattr(self.moe, "ep_rank", 0) or 0, ep_size=getattr(self.moe, "ep_size", 1) or 1, **identity,
             )
             ops.register_custom_ops()
@@ -684,9 +684,9 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
             )
             layer._pqx_native_fp_plans = (self._native_fp_plan,)
             # P0-3: reserve capture-bound workspace on the shared stream-keyed workspace pool before capture.
-            _, max_rows = ops.utq1_capture_bounds()
+            _, max_rows = ops.urtq1_capture_bounds()
             cap_bytes = max(int(self._native_fp_plan.workspace_bytes(max_rows, self.topk)), 512)
-            self._utq_pool.reserve(device, cap_bytes)
+            self._urtq_pool.reserve(device, cap_bytes)
             # Release superseded staging buffers and drop dict references so zero duplicate storage persists.
             for _, local in bucket_b:
                 if self.gated:
@@ -737,28 +737,28 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                     elif leaf.quant_format == "bf16":
                         role_runners[role] = ("bf16", self._bf16_weights.pop((role, local)))
                         routes.append(("bf16", "plain"))
-                    elif leaf.quant_format == QUANT_FORMAT_UTQ1:
-                        ops.get_utq_ext(device)
-                        _, rows = ops.utq1_capture_bounds()
+                    elif leaf.quant_format == QUANT_FORMAT_URTQ1:
+                        ops.get_urtq_ext(device)
+                        _, rows = ops.urtq1_capture_bounds()
                         planes = tuple(self._plane_views[role, p, local] for p in _PLANES)
-                        handle = ops.prepare_utq1_linear(
+                        handle = ops.prepare_urtq1_linear(
                             (planes[0],), (planes[1],), (planes[2],), (leaf.plan.k2,), ("bf16",),
-                            self._utq_pool, names=(leaf.name,), rows=rows, head=False, prefix=leaf.name, **identity,
+                            self._urtq_pool, names=(leaf.name,), rows=rows, head=False, prefix=leaf.name, **identity,
                         )
-                        self._role_utq_handles.append(handle)
-                        role_runners[role] = ("utq1", (handle, out_dim))
-                        routes.append(("utq1", "native"))
+                        self._role_urtq_handles.append(handle)
+                        role_runners[role] = ("urtq1", (handle, out_dim))
+                        routes.append(("urtq1", "native"))
                     else:
                         raise ValueError(f"{leaf.name} unsupported mixed-role expert format {leaf.quant_format!r}")
                 self._general_experts[idx] = role_runners
             self._general_count = len(bucket_c)
 
-        all_utq_plans = []
-        if self._utq_handle is not None:
-            all_utq_plans.append(self._utq_handle)
-        all_utq_plans.extend(self._role_utq_handles)
-        if all_utq_plans:
-            layer._pqx_utq1_plans = tuple(all_utq_plans)
+        all_urtq_plans = []
+        if self._urtq_handle is not None:
+            all_urtq_plans.append(self._urtq_handle)
+        all_urtq_plans.extend(self._role_urtq_handles)
+        if all_urtq_plans:
+            layer._pqx_urtq1_plans = tuple(all_urtq_plans)
             ops.register_custom_ops()
 
         layer._pqx_routes = tuple(routes)
@@ -772,7 +772,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         if kind == "bf16":
             return F.linear(x, obj)
         handle, width = obj
-        return kernel.pqx_utq1_linear_fwd(x, handle.plan_id, width, False, None)
+        return kernel.pqx_urtq1_linear_fwd(x, handle.plan_id, width, False, None)
 
     def _apply_general(self, x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
         if ops._capturing(x):
@@ -834,7 +834,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         else:
             backend = "auto"
         need = max(int(self._native_fp_plan.workspace_bytes(bsz, self.topk)), 512)
-        work = self._utq_pool.workspace(x, need, capturing=capturing)
+        work = self._urtq_pool.workspace(x, need, capturing=capturing)
         out = x.new_zeros((bsz, self.hidden_size))
         self._native_fp_plan.run_into(x, topk_ids, topk_weights, out, work, backend=backend)
         return out
@@ -862,9 +862,9 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
             )
 
         partials = []
-        if self._utq_handle is not None:
+        if self._urtq_handle is not None:
             kernel = torch.ops.vllm if torch.compiler.is_compiling() else ops
-            partials.append(kernel.pqx_utq1_moe_fwd(x, topk_ids, topk_weights, self._utq_handle.plan_id))
+            partials.append(kernel.pqx_urtq1_moe_fwd(x, topk_ids, topk_weights, self._urtq_handle.plan_id))
         if self._native_fp_plan is not None:
             partials.append(self._apply_native_fp_plan(x, topk_ids, topk_weights))
         if self._general_experts:

@@ -234,8 +234,8 @@ jobs:
           entries = list(entry_points(group="vllm.general_plugins"))
           assert [(e.name, e.value) for e in entries] == [("pqx", "vllm_pqx:register")], entries
           assert callable(entries[0].load())
-          assert rc.UTQ1_RUNTIME_CONTRACT["schema"] == "vllm_pqx.utq1_runtime_contract.v1"
-          assert rc.UTQ1_RUNTIME_CONTRACT["abi_version"] == 1
+          assert rc.URTQ1_RUNTIME_CONTRACT["schema"] == "vllm_pqx.urtq1_runtime_contract.v1"
+          assert rc.URTQ1_RUNTIME_CONTRACT["abi_version"] == 1
           blocked = {"torch", "vllm", "pqx_ext"}
           assert not (blocked & set(sys.modules)), sorted(blocked & set(sys.modules))
           print("Verified installed wheel:", where)

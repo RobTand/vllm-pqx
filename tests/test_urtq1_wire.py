@@ -9,9 +9,10 @@ import pytest
 from jsonschema import Draft202012Validator
 from safetensors.numpy import load_file
 
-from _utq1 import ASSETS, RATES, byte_sum, checkpoint, cubic, decode, descriptor, payload, windows
+from _urtq1 import ASSETS, RATES, byte_sum, checkpoint, cubic, decode, descriptor, payload, windows
 from vllm_pqx import spec, tp_spans
-from vllm_pqx.runtime_contract import utq1_leaf_bytes
+from vllm_pqx.runtime_contract import urtq1_leaf_bytes
+from vllm_pqx.spec_ext import URTQ1_MARKER
 
 MANIFEST = json.loads((ASSETS / "fixtures.json").read_text())
 
@@ -30,11 +31,11 @@ def test_ws0_frozen_fixture(tmp_path, label):
     ck = spec.load_and_validate_checkpoint(tmp_path)
     leaf = ck.leaves["proj"]
     assert leaf.logical_shape == (16, 32) and leaf.plan.tile_words == 8 * k2
-    assert ck.must_understand == {"utq1", "custom_rotation"}
+    assert ck.must_understand == {"urtq1", "custom_rotation"}
     assert sum(r["n_bytes"] for r in leaf.stored_tensors.values()) == row["payload_bytes"]
-    assert utq1_leaf_bytes(16, 32, k2, wire=True) == row["payload_bytes"]
+    assert urtq1_leaf_bytes(16, 32, k2, wire=True) == row["payload_bytes"]
     raw = load_file(tmp_path / "model.safetensors")
-    assert raw["proj.utq1"].tobytes() == b"UTQ1"
+    assert raw["proj.urtq1"].tobytes() == struct.pack("<I", URTQ1_MARKER) and raw["proj.urtq1"].item() == 0x31515455
     assert raw["proj.su"].view("<u2")[0] == 0x8000
     path = tmp_path / "expected.npz"
     trellis = raw["proj.ext.trellis"]
@@ -68,7 +69,7 @@ def test_bf16_wire_and_schema(tmp_path, rate):
     checkpoint(tmp_path, data, {"proj": desc})
     ck = spec.load_and_validate_checkpoint(tmp_path)
     assert ck.leaves["proj"].plan.scale_dtype == "bf16"
-    assert ck.must_understand == {"utq1", "custom_rotation", "bf16_scales"}
+    assert ck.must_understand == {"urtq1", "custom_rotation", "bf16_scales"}
     validator.validate(ck.raw_qcfg)
     default = {key: value for key, value in desc.items() if key != "bits_per_weight"}
     checkpoint(tmp_path, data, {"proj": {"bits_per_weight": rate}}, defaults=default, tokens=("bf16_scales",))
@@ -84,18 +85,18 @@ def test_bf16_wire_and_schema(tmp_path, rate):
                                   "unknown_token", "duplicate_token", "missing_token", "stripped", "extra_field",
                                   "wrong_book", "strict_profile", "index", "duplicate_sidecar", "excluded_bypass",
                                   "summary_calibration", "summary_unknown"])
-def test_bad_utq1_rejected_before_mapping(tmp_path, case):
+def test_bad_urtq1_rejected_before_mapping(tmp_path, case):
     leaf = descriptor(6.5)
     data = payload("proj")
     changes = {}
     if case in ("rate", "low_rate", "bool_rate"):
         leaf["bits_per_weight"] = {"rate": 7.5, "low_rate": 0.5, "bool_rate": True}[case]
     if case == "marker" or case == "excluded_bypass":
-        data["proj.utq1"] = ("I32", [], b"ATG2")
+        data["proj.urtq1"] = ("I32", [], b"ATG2")
     if case == "excluded_bypass":
         changes["excluded_components"] = ["proj"]
     if case == "marker_shape":
-        data["proj.utq1"] = ("I32", [1], b"UTQ1")
+        data["proj.urtq1"] = ("I32", [1], struct.pack("<I", URTQ1_MARKER))
     if case == "legacy_alias":
         data["proj.trellis"] = data.pop("proj.ext.trellis")
     if case == "legacy_marker":
@@ -118,9 +119,9 @@ def test_bad_utq1_rejected_before_mapping(tmp_path, case):
     if case == "mask":
         leaf["period16_mask"] = 0xAAAA
     if case in ("unknown_token", "duplicate_token", "missing_token"):
-        changes["must_understand"] = {"unknown_token": ["utq1", "custom_rotation", "future"],
-                                      "duplicate_token": ["utq1", "utq1", "custom_rotation"],
-                                      "missing_token": ["utq1"]}[case]
+        changes["must_understand"] = {"unknown_token": ["urtq1", "custom_rotation", "future"],
+                                      "duplicate_token": ["urtq1", "urtq1", "custom_rotation"],
+                                      "missing_token": ["urtq1"]}[case]
     if case == "stripped":
         leaf = {}
         changes.update(codebook="none", must_understand=[])
@@ -146,7 +147,7 @@ def test_bad_utq1_rejected_before_mapping(tmp_path, case):
         spec.load_and_validate_checkpoint(tmp_path)
 
 
-def test_exact_utq_spans_for_qwen_narrow_projection(tmp_path):
+def test_exact_urtq_spans_for_qwen_narrow_projection(tmp_path):
     data = payload("in_proj_a", k=5120, n=48, rate=6)
     checkpoint(tmp_path, data, {"in_proj_a": descriptor(6)})
     file = tmp_path / "model.safetensors"
@@ -166,13 +167,13 @@ def test_exact_utq_spans_for_qwen_narrow_projection(tmp_path):
     for tp in (2, 4):
         with pytest.raises(ValueError, match="align=16"):
             tp_spans.plan_leaf_spans(leaf, header, length, axis="col", tp_rank=0, tp_size=tp)
-    with pytest.raises(ValueError, match="utq1_unaligned_shard"):
+    with pytest.raises(ValueError, match="urtq1_unaligned_shard"):
         tp_spans.plan_leaf_spans(leaf, header, length, axis="col", segments=((0, 8), (8, 8)))
 
 
 @pytest.mark.parametrize("declared,bits", [(dict(activation_format="fp8_e4m3"), 8), (dict(activation_format="int8", activation_bits=8), 8),
                                             (dict(activation_format="nvfp4"), 4), (dict(activation_format="iu4"), 4), (dict(activation_bits=16), 16)])
-def test_utq1_leaf_loads_with_a_declared_activation_format(tmp_path, declared, bits):
+def test_urtq1_leaf_loads_with_a_declared_activation_format(tmp_path, declared, bits):
     tokens = ("per_leaf_activation_precision_v2",) if bits < 16 else ()
     checkpoint(tmp_path, payload("proj"), {"proj": {**descriptor(6.5), **declared}}, tokens=tokens)
     schema = Path(__file__).parents[1] / "docs" / "pqx_config.schema.json"
@@ -189,7 +190,72 @@ def test_utq1_leaf_loads_with_a_declared_activation_format(tmp_path, declared, b
 
 
 @pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "mxfp4", "nvfp4_static", "int4", "nonsense"])
-def test_utq1_leaf_with_a_format_that_has_no_utq1_mode_is_refused_at_load(tmp_path, fmt):
+def test_urtq1_leaf_with_a_format_that_has_no_urtq1_mode_is_refused_at_load(tmp_path, fmt):
     checkpoint(tmp_path, payload("proj"), {"proj": {**descriptor(6.5), "activation_format": fmt}}, tokens=("per_leaf_activation_precision_v2",))
     with pytest.raises(ValueError, match="activation_format"):
         spec.load_and_validate_checkpoint(tmp_path)
+
+
+def test_urtq1_schema_constrains_stored_tensors_and_marker(tmp_path):
+    schema_path = Path(__file__).parents[1] / "docs" / "pqx_config.schema.json"
+    validator = Draft202012Validator(json.loads(schema_path.read_text()))
+    desc = descriptor(6.5)
+    checkpoint(tmp_path, payload("proj"), {"proj": desc})
+    base = json.loads((tmp_path / "quantization_config.json").read_text())
+    validator.validate(base)  # Omitted stored_tensors remains valid.
+
+    for marker_dtype in ("I32", "torch.int32"):
+        good = base | {"tensor_storage": {"proj": dict(desc, stored_tensors={
+            "proj.urtq1": {"dtype": marker_dtype, "shape": [], "n_bytes": 4},
+        })}}
+        validator.validate(good)
+
+    bad_stored = (
+        None,
+        {},
+        {"proj.urtq1": {"dtype": "F32", "shape": [], "n_bytes": 4}},
+        {"proj.urtq1": {"dtype": "I32", "shape": [1], "n_bytes": 4}},
+        {"proj.urtq1": {"dtype": "I32", "shape": [], "n_bytes": 8}},
+        {"proj.urtq1": {"dtype": "I32", "shape": [], "n_bytes": 4, "extra": 1}},
+        {"proj.weight": {"dtype": "BF16", "shape": [16, 32], "n_bytes": 1024}},
+    )
+    for stored in bad_stored:
+        bad = base | {"tensor_storage": {"proj": dict(desc, stored_tensors=stored)}}
+        assert not validator.is_valid(bad), f"expected schema rejection for tensor_storage stored_tensors={stored!r}"
+
+    # leaf_overrides must enforce the exact same .urtq1 marker and stored_tensors constraints
+    # both when quant_format="urtq1" is explicit on the override and when inherited from leaf_defaults.
+    default = {key: value for key, value in desc.items() if key != "bits_per_weight"}
+    checkpoint(tmp_path, payload("proj"), {"proj": {"bits_per_weight": 6.5}}, defaults=default)
+    ov_base = json.loads((tmp_path / "quantization_config.json").read_text())
+    validator.validate(ov_base)
+
+    for marker_dtype in ("I32", "torch.int32"):
+        valid_marker = {"proj.urtq1": {"dtype": marker_dtype, "shape": [], "n_bytes": 4}}
+        validator.validate(ov_base | {"leaf_overrides": {"proj": {"bits_per_weight": 6.5, "stored_tensors": valid_marker}}})
+        validator.validate(ov_base | {"leaf_overrides": {"proj": {
+            "quant_format": "urtq1", "bits_per_weight": 6.5, "stored_tensors": valid_marker,
+        }}})
+
+    # Non-URTQ1 leaf override (e.g., bf16 weight) remains valid under URTQ1 leaf_defaults.
+    validator.validate(ov_base | {"leaf_overrides": {"norm": {
+        "quant_format": "bf16",
+        "stored_tensors": {"norm.weight": {"dtype": "BF16", "shape": [16], "n_bytes": 32}},
+    }}})
+
+    for stored in bad_stored:
+        # Inherited quant_format="urtq1" from leaf_defaults:
+        bad_inherited = ov_base | {"leaf_overrides": {"proj": {"bits_per_weight": 6.5, "stored_tensors": stored}}}
+        assert not validator.is_valid(bad_inherited), f"expected inherited leaf_overrides rejection for {stored!r}"
+        # Explicit quant_format="urtq1" on the override:
+        bad_explicit = ov_base | {
+            "leaf_defaults": {"quant_format": "bf16"},
+            "leaf_overrides": {"proj": {"quant_format": "urtq1", "bits_per_weight": 6.5, "stored_tensors": stored}},
+        }
+        assert not validator.is_valid(bad_explicit), f"expected explicit leaf_overrides rejection for {stored!r}"
+    # Even on a non-URTQ1 override, a malformed .urtq1 marker descriptor is rejected.
+    bad_marker_other = ov_base | {"leaf_overrides": {"norm": {
+        "quant_format": "bf16",
+        "stored_tensors": {"norm.urtq1": {"dtype": "F32", "shape": [], "n_bytes": 4}},
+    }}}
+    assert not validator.is_valid(bad_marker_other)

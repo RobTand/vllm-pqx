@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/RobTand/vllm-pqx/main/docs/pqx_config.schema.json",
   "title": "PQX v1.0 Quantization Configuration",
-  "description": "Validates the PQX v1.0 configuration summary and the decoded metadata sidecar with explicit or default leaf descriptors for utq1, native fp8_e4m3, mul1_ring, and unquantized fp16/bf16 leaves.",
+  "description": "Validates the PQX v1.0 configuration summary and the decoded metadata sidecar with explicit or default leaf descriptors for urtq1, native fp8_e4m3, mul1_ring, and unquantized fp16/bf16 leaves.",
   "type": "object",
   "if": {
     "$ref": "#/$defs/hasSidecarKeys"
@@ -26,7 +26,7 @@
       "enum": [
         "per_expert_mixed_k",
         "split_gate_up_k",
-        "utq1",
+        "urtq1",
         "custom_rotation",
         "bf16_scales",
         "native_fp8_fp4",
@@ -213,7 +213,7 @@
     },
     "calibrationInfo": {
       "type": "object",
-      "description": "Optional informational-only calibration summary (forbidden on UTQ1 checkpoints). Must not contain host paths, solver receipts, or internal IDs.",
+      "description": "Optional informational-only calibration summary (forbidden on URTQ1 checkpoints). Must not contain host paths, solver receipts, or internal IDs.",
       "properties": {
         "num_samples": { "type": "integer", "minimum": 1 },
         "seq_len": { "type": "integer", "minimum": 1 },
@@ -356,13 +356,33 @@
       ],
       "unevaluatedProperties": false
     },
-    "utq1Leaf": {
+    "urtq1MarkerTensor": {
+      "type": "object",
+      "description": "Opaque 4-byte I32 scalar marker (0x31515455, little-endian bytes 55 54 51 31); physical bytes are verified by the reader.",
+      "required": ["shape", "n_bytes", "dtype"],
+      "properties": {
+        "dtype": { "enum": ["I32", "torch.int32"] },
+        "shape": { "type": "array", "maxItems": 0 },
+        "n_bytes": { "const": 4 }
+      },
+      "additionalProperties": false
+    },
+    "urtq1StoredTensors": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "pattern": "\\.(ext\\.trellis|urtq1|su|sv|bias)$" },
+      "patternProperties": {
+        "\\.urtq1$": { "$ref": "#/$defs/urtq1MarkerTensor" }
+      },
+      "additionalProperties": { "$ref": "#/$defs/strictStoredTensor" }
+    },
+    "urtq1Leaf": {
       "type": "object",
       "additionalProperties": false,
       "required": ["quant_format", "codebook", "bits_per_weight", "rotation"],
       "properties": {
-        "quant_format": { "const": "utq1" },
-        "codebook": { "const": "utq1_cubic" },
+        "quant_format": { "const": "urtq1" },
+        "codebook": { "const": "urtq1_cubic" },
         "bits_per_weight": { "enum": [1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 8] },
         "tile_words": { "enum": [16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 128] },
         "logical_shape": {
@@ -385,14 +405,11 @@
         "compute_hint": { "$ref": "#/$defs/computeHint" },
         "activation_bits": { "$ref": "#/$defs/activationBits" },
         "activation_format": { "$ref": "#/$defs/activationFormat" },
-        "stored_tensors": {
-          "propertyNames": { "pattern": "\\.(ext\\.trellis|utq1|su|sv|bias)$" },
-          "additionalProperties": { "$ref": "#/$defs/strictStoredTensor" }
-        }
+        "stored_tensors": { "$ref": "#/$defs/urtq1StoredTensors" }
       }
     },
     "quantFormat": {
-      "enum": ["utq1", "fp8_e4m3", "fp16", "bf16", "mul1_ring"]
+      "enum": ["urtq1", "fp8_e4m3", "fp16", "bf16", "mul1_ring"]
     },
     "leafDefaults": {
       "type": "object",
@@ -400,7 +417,7 @@
       "properties": {
         "quant_format": { "$ref": "#/$defs/quantFormat" },
         "bits_per_weight": { "type": "number", "minimum": 1, "maximum": 32, "multipleOf": 0.5 },
-        "codebook": { "enum": ["utq1_cubic", "mul1", "none"] },
+        "codebook": { "enum": ["urtq1_cubic", "mul1", "none"] },
         "tile_words": { "enum": [16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 128] },
         "ring_kind": { "enum": ["embed", "ple"] },
         "scale_strategy": { "enum": ["channel", "block"] },
@@ -426,17 +443,40 @@
         "compute_hint": { "$ref": "#/$defs/computeHint" },
         "activation_bits": { "$ref": "#/$defs/activationBits" },
         "activation_format": { "$ref": "#/$defs/activationFormat" },
-        "stored_tensors": { "$ref": "#/$defs/baseLeaf/properties/stored_tensors" },
+        "stored_tensors": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "not": { "pattern": "^__pqx_pad__\\." }
+          },
+          "patternProperties": {
+            "\\.urtq1$": { "$ref": "#/$defs/urtq1MarkerTensor" }
+          },
+          "additionalProperties": { "$ref": "#/$defs/storedTensor" }
+        },
         "logical_shape": { "$ref": "#/$defs/logicalShape" }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "quant_format": { "const": "urtq1" } },
+            "required": ["quant_format"]
+          },
+          "then": {
+            "properties": {
+              "stored_tensors": { "$ref": "#/$defs/urtq1StoredTensors" }
+            }
+          }
+        }
+      ]
     },
     "leafDescriptor": {
       "type": "object",
       "properties": { "quant_format": { "$ref": "#/$defs/quantFormat" } },
       "allOf": [
         {
-          "if": { "properties": { "quant_format": { "const": "utq1" } }, "required": ["quant_format"] },
-          "then": { "$ref": "#/$defs/utq1Leaf" }
+          "if": { "properties": { "quant_format": { "const": "urtq1" } }, "required": ["quant_format"] },
+          "then": { "$ref": "#/$defs/urtq1Leaf" }
         },
         {
           "if": { "properties": { "quant_format": { "const": "mul1_ring" } }, "required": ["quant_format"] },
@@ -505,7 +545,7 @@
         },
         "codebook": {
           "type": "string",
-          "enum": ["utq1_cubic", "none"]
+          "enum": ["urtq1_cubic", "none"]
         },
         "out_scales": {
           "type": "string",
@@ -572,16 +612,16 @@
           }
         },
         {
-          "if": { "properties": { "must_understand": { "contains": { "const": "utq1" } } } },
+          "if": { "properties": { "must_understand": { "contains": { "const": "urtq1" } } } },
           "then": { "not": { "required": ["calibration"] } }
         },
         {
-          "if": { "properties": { "codebook": { "const": "utq1_cubic" } }, "required": ["codebook"] },
+          "if": { "properties": { "codebook": { "const": "urtq1_cubic" } }, "required": ["codebook"] },
           "then": {
             "properties": {
               "must_understand": {
                 "allOf": [
-                  { "contains": { "const": "utq1" } },
+                  { "contains": { "const": "urtq1" } },
                   { "contains": { "const": "custom_rotation" } }
                 ]
               }
@@ -592,7 +632,7 @@
           "if": { "properties": { "must_understand": { "contains": { "const": "split_gate_up_k" } } } },
           "then": {
             "properties": {
-              "must_understand": { "contains": { "const": "utq1" } }
+              "must_understand": { "contains": { "const": "urtq1" } }
             }
           }
         }
@@ -618,7 +658,32 @@
       "oneOf": [{ "required": ["tensor_storage"] }, { "required": ["leaf_defaults"] }],
       "dependentRequired": { "leaf_overrides": ["leaf_defaults"] },
       "allOf": [
-        { "$ref": "#/$defs/quantizationConfigBase" }
+        { "$ref": "#/$defs/quantizationConfigBase" },
+        {
+          "if": {
+            "properties": {
+              "leaf_defaults": {
+                "properties": { "quant_format": { "const": "urtq1" } },
+                "required": ["quant_format"]
+              }
+            },
+            "required": ["leaf_defaults", "leaf_overrides"]
+          },
+          "then": {
+            "properties": {
+              "leaf_overrides": {
+                "additionalProperties": {
+                  "if": { "not": { "required": ["quant_format"] } },
+                  "then": {
+                    "properties": {
+                      "stored_tensors": { "$ref": "#/$defs/urtq1StoredTensors" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
       ],
       "unevaluatedProperties": false
     }

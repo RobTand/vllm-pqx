@@ -10,7 +10,7 @@ import torch
 
 from _checkpoint import shard
 from vllm_pqx.spec import LeafSpec
-from vllm_pqx.spec_ext import DEFAULT_NATIVE_ROTATION, DEFAULT_TRELLIS_ROTATION, MAX_SAFETENSORS_HEADER_BYTES
+from vllm_pqx.spec_ext import DEFAULT_NATIVE_ROTATION, DEFAULT_TRELLIS_ROTATION, MAX_SAFETENSORS_HEADER_BYTES, URTQ1_MARKER
 from vllm_pqx.tp_spans import (
     ByteSpan, assemble_span_bytes, coalesce_segments, partition_segments, plan_leaf_spans,
     read_safetensors_header,
@@ -27,8 +27,8 @@ def checkpoint(root, leaf, parts, *, stored=False):
     for suffix, (tag, shape) in parts.items():
         key = (leaf.raw_name or leaf.name) + "." + suffix
         dtype = DTYPES[tag]
-        if suffix == "utq1":
-            block = b"UTQ1"
+        if suffix == "urtq1":
+            block = struct.pack("<I", URTQ1_MARKER)
         elif suffix in ("su", "sv") and tag in ("F16", "BF16"):
             # Finite arbitrary float16/bfloat16 scales (ops.load_shard rejects NaN/Inf scales).
             vals = torch.tensor([rng.uniform(-4.0, 4.0) for _ in range(math.prod(shape))], dtype=dtype)
@@ -62,11 +62,11 @@ def check(args, path, expected, **selector):
 
 def trellis(root, d=256, n=384, *, k=3, bf16=False, name="proj", stored=False):
     rot = dict(kind="none", block_size=0, sides="none", scale_dtype="bf16" if bf16 else "fp16")
-    leaf = LeafSpec("mapped", "utq1", k, d, n, (d, n), "ext.trellis", "su", "sv",
+    leaf = LeafSpec("mapped", "urtq1", k, d, n, (d, n), "ext.trellis", "su", "sv",
                     has_bias=True, raw_name=name, rotation=rot)
     tag = "BF16" if bf16 else "F16"
     parts = {"su": (tag, [d]), "ext.trellis": ("I16", [d // 16, n // 16, int(16 * k)]),
-             "utq1": ("I32", []), "sv": (tag, [n]), "bias": ("F16", [n])}
+             "urtq1": ("I32", []), "sv": (tag, [n]), "bias": ("F16", [n])}
     return checkpoint(root, leaf, parts, stored=stored)
 
 
@@ -118,7 +118,7 @@ def test_fused(tmp_path, widths, modes, rank, size, replicas, want):
                for a, b in zip(spans, spans[1:]))
 
 
-def test_utq1_tiles(tmp_path):
+def test_urtq1_tiles(tmp_path):
     args, path, tensors = trellis(tmp_path, d=48, n=64, k=6.5)
     expected = dict(tensors, sv=tensors["sv"][16:32], bias=tensors["bias"][16:32])
     expected["ext.trellis"] = tensors["ext.trellis"][:, 1:2]
@@ -187,12 +187,12 @@ def test_partial_block(tmp_path):
 
 
 @pytest.mark.parametrize("fmt,kwargs,axis,w", [
-    ("utq1", {}, "row", 8), ("utq1", {}, "col", 8),
+    ("urtq1", {}, "row", 8), ("urtq1", {}, "col", 8),
     ("fp8_e4m3", {"rotated": True}, "col", 64),
     ("fp8_e4m3", {"block": True}, "row", 64), ("fp8_e4m3", {"block": True}, "col", 64),
 ])
 def test_alignment(tmp_path, fmt, kwargs, axis, w):
-    args, _, _ = trellis(tmp_path, **kwargs) if fmt == "utq1" else native(tmp_path, fmt=fmt, **kwargs)
+    args, _, _ = trellis(tmp_path, **kwargs) if fmt == "urtq1" else native(tmp_path, fmt=fmt, **kwargs)
     for off, width in ((0, w), (w, 128)):
         with pytest.raises(ValueError, match=f"align=.*axis={axis} offset={off} width={width} dim="):
             plan_leaf_spans(*args, axis=axis, offset=off, width=width)
@@ -247,12 +247,12 @@ def test_bad_header(tmp_path):
         leaf.quant_format = fmt
         with pytest.raises(ValueError, match=fmt):
             plan_leaf_spans(leaf, header, length)
-    leaf.quant_format, leaf.is_ring_embedding = "utq1", True
+    leaf.quant_format, leaf.is_ring_embedding = "urtq1", True
     with pytest.raises(ValueError, match="ring"):
         plan_leaf_spans(leaf, header, length)
 
 
-@pytest.mark.parametrize("suffix", ["ext.trellis", "su", "sv", "bias", "utq1", "weight", "weight_scale_inv"])
+@pytest.mark.parametrize("suffix", ["ext.trellis", "su", "sv", "bias", "urtq1", "weight", "weight_scale_inv"])
 def test_bad_descriptor(tmp_path, suffix):
     args, _, _ = native(tmp_path, "fp8_e4m3", block=True) if suffix.startswith("weight") else trellis(tmp_path)
     leaf, header, length = args
@@ -340,7 +340,7 @@ def test_shard_groups(tmp_path):
                 ranges = tuple((start, start + n) for start, n in segments)
                 expected = {}
                 for k, v in ops.wire_kinds(leaf).items():
-                    raw_k = "ext.trellis" if k == "utq1_trellis" else k
+                    raw_k = "ext.trellis" if k == "urtq1_trellis" else k
                     loaded = ops.load_shard(tensors[raw_k], tensors[raw_k], leaf, k, v, 1, ranges)
                     expected[raw_k] = tensors[raw_k] if loaded is None else loaded
                 expected["bias"] = torch.cat([tensors["bias"][a:b] for a, b in ranges])

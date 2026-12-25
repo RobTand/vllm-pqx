@@ -14,12 +14,12 @@
 
 The PQX v1.0 formats are:
 
-- **`utq1`** (§5.2) — a cubic trellis codec with fourteen rates from 1 to 8 bits per weight.
+- **`urtq1`** (§5.2) — a cubic trellis codec with fourteen rates from 1 to 8 bits per weight.
 - **`fp8_e4m3`** (§5.4) — native FP8 E4M3 with channel or `128×128` block scales, with optional Hadamard rotation.
 - **`bf16` / `fp16`** — unquantized native passthrough.
 - **`mul1_ring`** (§5.1, §5.3) — ring-coded token embeddings and n-gram (PLE) sidecar tables.
 
-PQX v1.0 has no FP4 or MX weight format. `nvfp4` and `iu4` are runtime activation formats for UTQ1 prefill.
+PQX v1.0 has no FP4 or MX weight format. `nvfp4` and `iu4` are runtime activation formats for URTQ1 prefill.
 
 PQX v1.0 uses a single profile: **`"pqx-1.0"`** (`quant_method: "pqx"`, `format_version: "1.0"`), with the fail-closed `must_understand` capability registry and **`.ext.trellis`** / **`.ext.weight`** suffix isolation so generic loaders cannot misread quantized payloads as plain tensors.
 
@@ -46,7 +46,7 @@ PQX establishes a strict license and dependency boundary between **Layer 2** enc
 |                                                                       |
 |    * quant_method: "pqx", format_version: "1.0"                       |
 |    * must_understand: [...] (fail-closed)                             |
-|    * utq1 (.ext.trellis + .utq1 + .su/.sv), fp8_e4m3, bf16/fp16,      |
+|    * urtq1 (.ext.trellis + .urtq1 + .su/.sv), fp8_e4m3, bf16/fp16,    |
 |      mul1_ring (token embeddings & n-gram PLE sidecars)               |
 +-----------------------------------+-----------------------------------+
                                     |
@@ -57,7 +57,7 @@ PQX establishes a strict license and dependency boundary between **Layer 2** enc
 |    vllm-pqx  (Python vLLM plugin)                                     |
 |       |  (lazy import only)                                           |
 |       v                                                               |
-|    pqx_ext   (native CUDA / ROCm kernels: _utq, native_fp, _ring)     |
+|    pqx_ext   (native CUDA / ROCm kernels: _urtq, native_fp, _ring)    |
 +-----------------------------------------------------------------------+
 ```
 
@@ -102,7 +102,7 @@ A PQX checkpoint directory contains:
 
 ### 2.2 `config.json["quantization_config"]`
 
-#### `"pqx-1.0"` example: UTQ1 with native FP8 E4M3
+#### `"pqx-1.0"` example: URTQ1 with native FP8 E4M3
 
 ```json
 {
@@ -111,13 +111,13 @@ A PQX checkpoint directory contains:
   "compat_profile": "pqx-1.0",
   "bits": 4.12,
   "head_bits": 8,
-  "codebook": "utq1_cubic",
+  "codebook": "urtq1_cubic",
   "shard_alignment": {
     "header_align_bytes": 16384,
     "tensor_ordering": "tiered_desc",
     "pad_tensors": false
   },
-  "must_understand": ["utq1", "custom_rotation", "native_fp8_fp4", "per_expert_mixed_k"]
+  "must_understand": ["urtq1", "custom_rotation", "native_fp8_fp4", "per_expert_mixed_k"]
 }
 ```
 
@@ -129,7 +129,7 @@ A PQX checkpoint directory contains:
 | `format_version` | Yes | `"1.0"` | Wire specification version. |
 | `compat_profile` | Yes | `"pqx-1.0"` | Profile identifier (§3). |
 | `bits` | Yes | `number > 0` | Average checkpoint bits per weight (booleans forbidden). |
-| `codebook` | Yes | `"utq1_cubic"` \| `"none"` | Summary trellis codebook. **MUST** be `"utq1_cubic"` when any `utq1` leaf is present, or `"none"` when the checkpoint contains no `utq1` leaves. |
+| `codebook` | Yes | `"urtq1_cubic"` \| `"none"` | Summary trellis codebook. **MUST** be `"urtq1_cubic"` when any `urtq1` leaf is present, or `"none"` when the checkpoint contains no `urtq1` leaves. |
 | `must_understand` | Yes | `array<string>` (unique) | Extension tokens a reader **MUST** support before loading (§3.1). |
 | `version` | No | `string` | Optional metadata version string. |
 | `head_bits` | No | `number` (`1..16`) | Informational `lm_head` bitrate. |
@@ -140,7 +140,7 @@ A PQX checkpoint directory contains:
 | `compute_hint` | No | `object` | Optional top-level advisory defaults (§7). |
 | `ngram_sidecars` | No | `array<string>` | Relative POSIX paths of n-gram table `.safetensors` files (replaces default `ngram_embedding.safetensors`). |
 | `excluded_components` | No | `array<string>` | Dotted component names (e.g. `"vision"`, `"mtp"`) whose leaves the served model excludes. |
-| `calibration` | No | `object` | Optional informational summary for non-UTQ1 checkpoints (forbidden when `utq1` is in `must_understand`). **MUST NOT** contain host paths, solver receipts, or internal IDs. |
+| `calibration` | No | `object` | Optional informational summary for non-URTQ1 checkpoints (forbidden when `urtq1` is in `must_understand`). **MUST NOT** contain host paths, solver receipts, or internal IDs. |
 
 Unknown top-level keys are **forbidden** by `pqx_config.schema.json` (`unevaluatedProperties: false`) so encoder-internal provenance cannot leak onto the wire.
 
@@ -155,7 +155,7 @@ The sidecar **MUST** use exactly one of these two forms:
 
 Readers group the non-pad tensor keys from all model shards and optional n-gram sidecars once by leaf name (§3.2). The resulting set **MUST** be non-empty. Leaf names are non-empty module paths such as `lm_head` or `model.layers.0.mlp.experts.0.up_proj`. Reject unknown names, padding keys, `ext`, and names ending in `.ext`.
 
-For each physical leaf, copy `leaf_defaults` and replace fields supplied by its override. Merge `rotation` and `compute_hint` one field at a time when both values are objects. If an override explicitly changes `quant_format`, use the override alone. An override can set `quant_format` to `null` to select the omitted format. Apply the top-level `rotation_defaults` and `compute_hint` beneath the resulting descriptor in both cases. UTQ1 gets its complete rotation from the effective leaf descriptor.
+For each physical leaf, copy `leaf_defaults` and replace fields supplied by its override. Merge `rotation` and `compute_hint` one field at a time when both values are objects. If an override explicitly changes `quant_format`, use the override alone. An override can set `quant_format` to `null` to select the omitted format. Apply the top-level `rotation_defaults` and `compute_hint` beneath the resulting descriptor in both cases. URTQ1 gets its complete rotation from the effective leaf descriptor.
 
 Any leaf **MAY** omit `stored_tensors`; on omission, readers derive the map from that leaf's physical headers. An explicit map **MUST** be a non-empty object with exactly the same keys, normalized dtypes, shapes, and byte counts as the headers. Reject `null`, `{}`, and partial maps. Validate each resulting leaf and its cohort identically in both forms (§9).
 
@@ -174,7 +174,7 @@ Any leaf **MAY** omit `stored_tensors`; on omission, readers derive the map from
   | `torch.float8_e4m3fn` | `F8_E4M3` | 1 |
   | `torch.float8_e5m2` | `F8_E5M2` | 1 |
 
-- **`bits_per_weight`:** JSON integer when whole, else exact JSON float (booleans forbidden). For UTQ1 leaves, `16 * bits_per_weight` **MUST** equal `tile_words`.
+- **`bits_per_weight`:** JSON integer when whole, else exact JSON float (booleans forbidden). For URTQ1 leaves, `16 * bits_per_weight` **MUST** equal `tile_words`.
 - **`n_bytes` invariant:** For every entry in `stored_tensors`, `n_bytes` **MUST** equal `prod(shape) * width(dtype)` and **MUST** match the physical `safetensors` header `data_offsets[1] - data_offsets[0]`.
 
 ---
@@ -187,27 +187,27 @@ Every compliant PQX reader **MUST** perform a `must_understand` preflight **befo
 
 | Token | Trigger Condition (writer **MUST** include when true) |
 |---|---|
-| `"utq1"` | Any leaf has `quant_format: "utq1"`. See §5.2 for rates, storage, and required tokens. |
-| `"custom_rotation"` | Any leaf's effective `rotation` differs from its group default (`DEFAULT_TRELLIS_ROT` for trellis, including every `utq1` leaf whose `kind` is `"none"`; `DEFAULT_NATIVE_ROT` for native). |
+| `"urtq1"` | Any leaf has `quant_format: "urtq1"`. See §5.2 for rates, storage, and required tokens. |
+| `"custom_rotation"` | Any leaf's effective `rotation` differs from its group default (`DEFAULT_TRELLIS_ROT` for trellis, including every `urtq1` leaf whose `kind` is `"none"`; `DEFAULT_NATIVE_ROT` for native). |
 | `"bf16_scales"` | Any leaf sets `scale_dtype == "bf16"` or stores `su`/`sv`/`suh`/`svh` in `BF16`. |
 | `"native_fp8_fp4"` | Any leaf has `quant_format: "fp8_e4m3"`. The token keeps its published name; v1.0 has no FP4 or MX weight format. |
 | `"per_expert_mixed_k"` | Experts in any MoE `(layer, projection)` cohort do not all share the same `bits_per_weight`. |
-| `"split_gate_up_k"` | Any gated UTQ1 MoE expert has `K_gate != K_up`. |
+| `"split_gate_up_k"` | Any gated URTQ1 MoE expert has `K_gate != K_up`. |
 | `"pad_tensors"` | Any shard contains explicit padding tensors (`__pqx_pad__.*`) or `shard_alignment.pad_tensors == true`. |
-| `"per_leaf_activation_precision"` | A non-`utq1` leaf declares `activation_bits` below 16 (§5.4). The token puts each native leaf under the contract: a native leaf without a declaration then runs A16. |
-| `"per_leaf_activation_precision_v2"` | A `utq1` leaf declares `activation_bits` below 16 (§5.2). The token covers `utq1` leaves only. It changes no leaf of another format. |
+| `"per_leaf_activation_precision"` | A non-`urtq1` leaf declares `activation_bits` below 16 (§5.4). The token puts each native leaf under the contract: a native leaf without a declaration then runs A16. |
+| `"per_leaf_activation_precision_v2"` | A `urtq1` leaf declares `activation_bits` below 16 (§5.2). The token covers `urtq1` leaves only. It changes no leaf of another format. |
 
 ### 3.2 Fail-Closed Isolation & Deterministic Validation
 
 1. **Method selection:** Every checkpoint **MUST** set `"quant_method": "pqx"`, `"format_version": "1.0"`, and `"compat_profile": "pqx-1.0"`.
 2. **Suffix isolation:**
-   - **UTQ1 leaves → `<leaf>.ext.trellis`:** Every `"utq1"` leaf stores its packed trellis under **`<leaf>.ext.trellis`** alongside `.utq1`, `.su`, `.sv` (and optional `.bias`).
+   - **URTQ1 leaves → `<leaf>.ext.trellis`:** Every `"urtq1"` leaf stores its packed trellis under **`<leaf>.ext.trellis`** alongside `.urtq1`, `.su`, `.sv` (and optional `.bias`).
    - **Rotated native leaves → `<leaf>.ext.weight`:** Any native `fp8_e4m3` leaf with `rotation != DEFAULT_NATIVE_ROT` **MUST** store its weight under **`<leaf>.ext.weight`** (never `.weight`), so stock loaders cannot silently serve rotated weights without applying `.suh`/`.svh`. Unrotated native leaves **MUST** use `.weight`.
    - PQX parsers **MUST** extract suffixes by matching `<leaf>.` prefixes and known multi-dot suffixes (`.ext.trellis`, `.ext.weight`, `.shard_N.trellis`), **never** via naive `key.rpartition(".")`. Model modules in PQX checkpoints **MUST NOT** have a leaf literally named `ext`.
 3. **Physical verification:** Validators **MUST** inspect physical `safetensors` headers and marker bytes, never trusting JSON alone:
    - Reject duplicate JSON keys, `NaN`/`Infinity`, duplicate tensor keys across shards, and stray `*.safetensors` files.
    - Verify strict `safetensors 0.8.0` contiguity (start offset `0`, no interior gaps, no trailing bytes) and `header_len <= 100_000_000` B.
-   - Verify **every** `.utq1` scalar's 4 physical bytes equal `0x31515455` (little-endian `55 54 51 31`).
+   - Verify **every** `.urtq1` scalar's 4 physical bytes equal `0x31515455` (little-endian `55 54 51 31`).
    - Verify exact bijection between physical non-pad tensors across the shards and sidecars, materialized leaf descriptors, and model parameters (**complete tensor consumption** — zero silently ignored scales, zero uninitialized model weights).
 
 ---
@@ -231,13 +231,13 @@ data_start = 8 + header_len  ≡  0  (mod A),     header_len <= 100,000,000
 
 ### 4.2 Tiered Descending Alignment (`"tiered_desc"`, Default)
 
-Placing 4-byte `.utq1` scalars before `.ext.trellis` tensors misaligns subsequent matrices. To preserve alignment with **zero pad bytes and zero dummy keys**, writers pack each shard in five contiguous descending-alignment tiers:
+Placing 4-byte `.urtq1` scalars before `.ext.trellis` tensors misaligns subsequent matrices. To preserve alignment with **zero pad bytes and zero dummy keys**, writers pack each shard in five contiguous descending-alignment tiers:
 
 1. **Tier 1 — `n_bytes % 16384 == 0`**
 2. **Tier 2 — `n_bytes % 4096 == 0` (and not `% 16384`)**
 3. **Tier 3 — `n_bytes % 128 == 0`**
 4. **Tier 4 — Remaining multi-byte tensors**, sorted descending by `n_bytes & -n_bytes`
-5. **Tier 5 — Tail scalars:** 4-byte scalars (`.utq1`) and 1-byte tensors.
+5. **Tier 5 — Tail scalars:** 4-byte scalars (`.urtq1`) and 1-byte tensors.
 
 ### 4.3 Explicit Pad Tensors
 
@@ -257,7 +257,7 @@ When strict per-tensor `tensor_align_bytes` alignment (default `header_align_byt
 
 | `quant_format` | Bitrate / Divisibility | Exact Tensor Suffixes, Wire Dtype & Shape | Normative Decode / Notes |
 |---|---|---|---|
-| `utq1` | 1 to 7 bpw in half steps, and 8 bpw (§5.2) | `.ext.trellis` `I16` `[K/16, N/16, 8*k2]`, `.utq1` `I32` `[]`, `.su` `F16`\|`BF16` `[K]`, `.sv` `F16`\|`BF16` `[N]`, optional `.bias` | Cubic codebook and 16-aligned dimensions (§5.2). |
+| `urtq1` | 1 to 7 bpw in half steps, and 8 bpw (§5.2) | `.ext.trellis` `I16` `[K/16, N/16, 8*k2]`, `.urtq1` `I32` `[]`, `.su` `F16`\|`BF16` `[K]`, `.sv` `F16`\|`BF16` `[N]`, optional `.bias` | Cubic codebook and 16-aligned dimensions (§5.2). |
 | `fp8_e4m3` | 8 bpw | `.weight` *(or **`.ext.weight`** if rotated)* `F8_E4M3` `[out_f, in_f]`; **channel:** `.weight_scale` `F32` `[out_f, 1]`; **block (`128×128`):** **`.weight_scale_inv` ONLY** `F32` `[ceil(out_f/128), ceil(in_f/128)]`; opt `.bias` | **MULTIPLY:** `w = w_fp8 * scale` (§5.4). `.weight_scale` is **FORBIDDEN** for block scales. Set `scale_strategy`: `"channel"` or `"block"` (+ `block_structure: [128, 128]`). |
 | `fp16` / `bf16` *(or omitted)* | 16 bpw *(or 32 bpw for retained `F32` norms/routers)* | `.weight` `F16`\|`BF16`\|`F32` `[out_f, in_f]` *(or `[d]`, etc.)*, optional `.bias` / `.e_score_correction_bias` / standalone `.expert_bias` | Unquantized native passthrough with no scale tensor. Omit `quant_format` for retained `F32` tensors. |
 | `mul1_ring` *(embed)* | `K ∈ {1..8}` int | `.trellis` `I16` `[vocab, G * (1 + 16 * K)]` where `G = ceil(H / 256)`; `.signs` `F16` `[G, 256]` | Per 256-dim group `g`: first `I16` is the `F16` group scale; `group = signs[g] * H_256(ring_decode(states) * scale)`. |
@@ -265,26 +265,26 @@ When strict per-tensor `tensor_align_bytes` alignment (default `header_align_byt
 
 *Note on optional rotation of native leaves:* When a native `fp8_e4m3` leaf includes `rotation != DEFAULT_NATIVE_ROT`, it **MUST** use `.ext.weight`, enforce `in_f % block_size == 0` with `.suh` (`[in_f]`, `F16`\|`BF16`) iff `sides ∈ {"in_only", "in_out"}`, enforce `out_f % block_size == 0` with `.svh` (`[out_f]`, `F16`\|`BF16`) iff `sides ∈ {"out_only", "in_out"}`, and declare `"custom_rotation"` (plus `"bf16_scales"` if `BF16`) in `must_understand` (§6.2).
 
-### 5.2 UTQ1 Cubic Trellis
+### 5.2 URTQ1 Cubic Trellis
 
-UTQ1 is trellis-coded quantization (Marcellin and Fischer, IEEE Trans. Commun. 38(1), 1990)
+URTQ1 is trellis-coded quantization (Marcellin and Fischer, IEEE Trans. Commun. 38(1), 1990)
 on a bitshift trellis (Tseng et al., arXiv:2406.11235). An integer hash and one cubic
 polynomial map each 16-bit state to its codeword, so a reader needs no codebook table and no
 rotation.
 
 Use `quant_method: "pqx"`, `format_version: "1.0"`, `compat_profile: "pqx-1.0"`, and
-summary `codebook: "utq1_cubic"`. Each UTQ1 leaf has this effective descriptor:
+summary `codebook: "urtq1_cubic"`. Each URTQ1 leaf has this effective descriptor:
 
 ```json
-{"quant_format":"utq1","codebook":"utq1_cubic","bits_per_weight":6.5,"rotation":{"kind":"none","block_size":0,"sides":"none","scale_dtype":"fp16"}}
+{"quant_format":"urtq1","codebook":"urtq1_cubic","bits_per_weight":6.5,"rotation":{"kind":"none","block_size":0,"sides":"none","scale_dtype":"fp16"}}
 ```
 
-Declare `utq1` and `custom_rotation` in `must_understand`. Add `bf16_scales` for BF16 scales.
+Declare `urtq1` and `custom_rotation` in `must_understand`. Add `bf16_scales` for BF16 scales.
 Add `per_expert_mixed_k` for different rates in one expert projection cohort, and
-`split_gate_up_k` for different gate and up rates in a UTQ1 MoE layer. The `utq1` token covers
+`split_gate_up_k` for different gate and up rates in a URTQ1 MoE layer. The `urtq1` token covers
 all fourteen rates: 1 to 7 bits in half steps, and 8.
 
-A dense UTQ1 leaf can declare its prefill activation precision with `activation_bits` (4, 8 or
+A dense URTQ1 leaf can declare its prefill activation precision with `activation_bits` (4, 8 or
 16) and `activation_format` (`bf16` or `fp16` for 16, `fp8_e4m3` or `int8` for 8, `nvfp4` or
 `iu4` for 4). A leaf without a declaration is A16. A declaration below 16 bits requires
 `per_leaf_activation_precision_v2`. A reader **MUST NOT** run fewer bits than the declaration.
@@ -300,7 +300,7 @@ dimensions must be positive multiples of 16 on each physical TP shard. If suppli
 | Leaf suffix | Dtype | Shape |
 | --- | --- | --- |
 | `.ext.trellis` | `I16` | `[K/16, N/16, T]` |
-| `.utq1` | `I32` | Scalar `0x31515455`, bytes `55 54 51 31` |
+| `.urtq1` | `I32` | Scalar `0x31515455`, bytes `55 54 51 31` |
 | `.su` | `F16` or `BF16` | `[K]` |
 | `.sv` | Same as `.su` | `[N]` |
 | `.bias` (optional) | `F16`, `BF16`, or `F32` | `[N]` |
@@ -323,14 +323,14 @@ C = RN16(t * FMA16(t, t, 1.0))
 The logical weight is `diag(su) * C * diag(sv)`. Tile decode returns unscaled FP16 values. GEMV
 and selective columns scale the activation and accumulate in FP32. The batched FP16 MMA path
 uses FP32 accumulation and a per-row power-of-two exponent after multiplying by `su`, restoring
-the exponent after applying `sv`. The plugin uses native `pqx_ext` UTQ1 ABI 1 to serve this
+the exponent after applying `sv`. The plugin uses native `pqx_ext` URTQ1 ABI 1 to serve this
 format.
 
 Payload bytes are `K*N*k2/16 + 2*(K+N) + 4`, plus any bias. Resident leaf bytes omit the
 marker. The module `vllm_pqx.runtime_contract` publishes machine-readable byte rules for
 leaves, expert plans, and aligned slabs. The plugin reports bind-time static route counts
-through `vllm_pqx.ops.utq1_route_census`, eager-only forward dispatch counts (excluding warmup)
-through `vllm_pqx.ops.utq1_dispatch_counts`, and owning resident storage through
+through `vllm_pqx.ops.urtq1_route_census`, eager-only forward dispatch counts (excluding warmup)
+through `vllm_pqx.ops.urtq1_dispatch_counts`, and owning resident storage through
 `vllm_pqx.ops.resident_tensors`.
 
 ### 5.3 PLE / N-gram Sidecar `__metadata__`
@@ -376,7 +376,7 @@ Field values:
 
 ### 6.2 Reconstruction Equations & Orientation
 
-- **UTQ1 leaves, stored `[in_f, out_f]`:** `W_PQX = diag(su) @ C @ diag(sv)`, `W_pt = W_PQX.T`.
+- **URTQ1 leaves, stored `[in_f, out_f]`:** `W_PQX = diag(su) @ C @ diag(sv)`, `W_pt = W_PQX.T`.
 - **Rotated native leaves (`fp8_e4m3`), stored `[out_f, in_f]`:**
   ```text
   W_pt = diag(svh) @ H_out @ W_native @ H_in @ diag(suh)
@@ -411,11 +411,11 @@ Advisory per-leaf (or top-level default) object inside `quantization_config.json
 - **Independent expert leaves & projection detection:** Each routed expert projection is stored as an independent leaf (e.g. `...experts.{e}.{gate_proj,up_proj,down_proj}.*` or `...experts.{e}.{w1,w3,w2}.*`). Validators support both naming conventions and reject unrecognized projection names under `experts.{e}.*`.
 - **Mixed rates & formats:**
   - Mixed `K` across experts in a `(layer, projection)` cohort requires `"per_expert_mixed_k"`.
-  - `K_gate != K_up` within any gated UTQ1 expert requires `"split_gate_up_k"`.
-  - One MoE layer can mix `utq1`, `fp8_e4m3`, and `bf16` experts.
+  - `K_gate != K_up` within any gated URTQ1 expert requires `"split_gate_up_k"`.
+  - One MoE layer can mix `urtq1`, `fp8_e4m3`, and `bf16` experts.
 - **Offload & parallelism safety:**
   - Expert-parallel (EP) placement **SHOULD** balance memory by exact summed tensor bytes per expert.
-  - Tensor-parallel (TP) splits must preserve 16-element alignment for UTQ1 and 128-element alignment for rotated/block-FP8 axes.
+  - Tensor-parallel (TP) splits must preserve 16-element alignment for URTQ1 and 128-element alignment for rotated/block-FP8 axes.
 
 ### 8.1 Tensor-Parallel Byte-Span Planning
 
@@ -428,13 +428,13 @@ these spans from a path or binary stream and joins the bytes for each key in ord
 
 Use `row` to split inputs and `col` to split outputs. Supply a rank and TP size,
 an offset and width, or a list of segments. The default `replicated` reads all
-tensors. For a UTQ1 trellis matrix in `[in_f, out_f]` order, one `row` slice needs one
+tensors. For a URTQ1 trellis matrix in `[in_f, out_f]` order, one `row` slice needs one
 span and a strict `col` sub-slice needs `in_f // 16` spans. Native weights use
 `[out_f, in_f]` order, so a `col` slice is contiguous. Only the scales and bias on the
 split axis are sliced; markers stay whole.
 
 For a partial slice, the offset **MUST** be a multiple of the largest applicable unit
-(128 for a rotated native axis or block-scaled `fp8_e4m3`, 16 for a UTQ1 axis, 1 for
+(128 for a rotated native axis or block-scaled `fp8_e4m3`, 16 for a URTQ1 axis, 1 for
 other native axes).
 
 ---
@@ -447,7 +447,7 @@ other native axes).
 2. **Schema and parity:** Check the summary and decoded sidecar against `quantizationConfigSummary` and `quantizationConfigFile`. Exclude only `tensor_storage`, `leaf_defaults`, and `leaf_overrides` from the sidecar for exact parity comparison with the summary.
 3. **Preflight `must_understand`:** Reject any token not in the reader's supported subset of §3.1.
 4. **Physical shards:** Verify no stray `*.safetensors`, no duplicate keys across shards, `header_len <= 100_000_000`, strict byte contiguity, alignment `(8 + header_len) % header_align_bytes == 0` (when declared), `weight_map` + `total_size` exactness (including pad tensors), zero-filled `U8` pad tensors not interleaved between PLE `.shard_N.trellis`, and disjoint n-gram sidecars excluded from `weight_map` with `source == ""`.
-5. **Marker bytes:** Verify every `.utq1` scalar is `I32`, shape `[]`, `n_bytes == 4`, with little-endian bytes `55 54 51 31` (`0x31515455`).
-6. **Leaf invariants and bijection:** Materialize each descriptor (§2.3). Verify every `stored_tensors` entry against its header (`dtype`, `shape`, `n_bytes`). The union of all maps **MUST** equal the exact set of non-pad keys across all shards and sidecars. Enforce `.ext.trellis` for UTQ1, `.weight` vs `.ext.weight` for rotated native leaves, `.weight_scale_inv`-only for block `fp8_e4m3`, MoE role detection across `{gate_proj,up_proj,down_proj}` and `{w1,w3,w2}`, and explicit `tie_word_embeddings == false` (root + `text_config`) whenever a separate `lm_head` is present.
+5. **Marker bytes:** Verify every `.urtq1` scalar is `I32`, shape `[]`, `n_bytes == 4`, with little-endian bytes `55 54 51 31` (`0x31515455`).
+6. **Leaf invariants and bijection:** Materialize each descriptor (§2.3). Verify every `stored_tensors` entry against its header (`dtype`, `shape`, `n_bytes`). The union of all maps **MUST** equal the exact set of non-pad keys across all shards and sidecars. Enforce `.ext.trellis` for URTQ1, `.weight` vs `.ext.weight` for rotated native leaves, `.weight_scale_inv`-only for block `fp8_e4m3`, MoE role detection across `{gate_proj,up_proj,down_proj}` and `{w1,w3,w2}`, and explicit `tie_word_embeddings == false` (root + `text_config`) whenever a separate `lm_head` is present.
 7. **Derived capability coverage:** Recompute the required `must_understand` set from the physical leaves and reject if `required - declared != ∅`.
 8. **Complete consumption:** After model construction, verify every non-pad physical tensor is bound to a module and zero non-empty model parameters remain uninitialized.

@@ -66,7 +66,7 @@ def native_executed_activation_bits(key):
 def declared_activation_bits(leaf, tokens):
     """The activation bits of a native leaf under a per-leaf activation contract, or None when it has no contract.
 
-    The v1 token covers each native leaf. The v2 token covers UTQ1 leaves only, so it changes no undeclared native leaf."""
+    The v1 token covers each native leaf. The v2 token covers URTQ1 leaves only, so it changes no undeclared native leaf."""
     if leaf.activation_precision_explicit or "per_leaf_activation_precision" in tokens:
         return leaf.activation_bits
     return None

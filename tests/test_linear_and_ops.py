@@ -7,11 +7,11 @@ import torch
 
 from vllm_pqx import ops
 from vllm_pqx.spec import LeafSpec
-from vllm_pqx.spec_ext import UTQ1_MARKER, Utq1LeafPlan
+from vllm_pqx.spec_ext import URTQ1_MARKER, Urtq1LeafPlan
 
 
-class _FakeUtq1LinearPlan:
-    """Minimal CPU stand-in for pqx_ext.Utq1LinearPlan that records every call and fills each slot with its k."""
+class _FakeUrtq1LinearPlan:
+    """Minimal CPU stand-in for pqx_ext.Urtq1LinearPlan that records every call and fills each slot with its k."""
 
     def __init__(self, trellises, su, sv, k2, act):
         self.views = list(zip(trellises, su, sv))
@@ -53,23 +53,23 @@ class _FakeUtq1LinearPlan:
 
 
 @pytest.fixture
-def utq_ext(monkeypatch):
+def urtq_ext(monkeypatch):
     plans = []
 
     def make_plan(*args, **kwargs):
-        plan = _FakeUtq1LinearPlan(*args, **kwargs)
+        plan = _FakeUrtq1LinearPlan(*args, **kwargs)
         plans.append(plan)
         return plan
 
     fake = SimpleNamespace(
-        UTQ1_ABI_VERSION=1,
-        utq1_target=lambda index: "sm_121a",
-        Utq1LinearPlan=make_plan,
+        URTQ1_ABI_VERSION=1,
+        urtq1_target=lambda index: "sm_121a",
+        Urtq1LinearPlan=make_plan,
         plans=plans,
     )
     monkeypatch.setitem(sys.modules, "pqx_ext", fake)
-    monkeypatch.setattr(ops, "get_utq_ext", lambda device: fake)
-    monkeypatch.setattr(ops, "utq1_capture_bounds", lambda: ((1, 2), 8))
+    monkeypatch.setattr(ops, "get_urtq_ext", lambda device: fake)
+    monkeypatch.setattr(ops, "urtq1_capture_bounds", lambda: ((1, 2), 8))
     return fake
 
 
@@ -116,10 +116,10 @@ def called(graph):
 def leaf(k=3, n=128, d=128, *, scale_dtype="fp16", **kwargs):
     k2 = int(round(2 * k))
     rot = dict(kind="none", block_size=0, sides="none", scale_dtype=scale_dtype)
-    tokens = frozenset({"utq1", "custom_rotation"} | ({"bf16_scales"} if scale_dtype == "bf16" else set()))
-    plan = Utq1LeafPlan(d, n, k2, 8 * k2, scale_dtype, tokens)
+    tokens = frozenset({"urtq1", "custom_rotation"} | ({"bf16_scales"} if scale_dtype == "bf16" else set()))
+    plan = Urtq1LeafPlan(d, n, k2, 8 * k2, scale_dtype, tokens)
     return LeafSpec(
-        "unit", "utq1", k, d, n,
+        "unit", "urtq1", k, d, n,
         logical_shape=kwargs.pop("logical_shape", (d, n)),
         trellis_suffix="ext.trellis", su_suffix="su", sv_suffix="sv",
         rotation=rot, plan=plan, **kwargs,
@@ -146,14 +146,14 @@ def load(layer, spec, sid=None, implicit=False, scales=None):
             param.weight_loader(param, t, sid)
 
     shape = (spec.in_pad // 16, spec.out_pad // 16, int(16 * spec.bits_per_weight))
-    send("utq1_trellis", torch.arange(math.prod(shape), dtype=torch.int32).short().reshape(shape))
+    send("urtq1_trellis", torch.arange(math.prod(shape), dtype=torch.int32).short().reshape(shape))
     scale_dtype = torch.bfloat16 if spec.rotation["scale_dtype"] == "bf16" else torch.half
     for name, length in (("su", spec.in_pad), ("sv", spec.out_pad)):
         if scales is not None:
             send(name, scales[0 if name == "su" else 1])
             continue
         send(name, torch.arange(length, dtype=scale_dtype))
-    send("utq1", torch.tensor(UTQ1_MARKER, dtype=torch.int32))
+    send("urtq1", torch.tensor(URTQ1_MARKER, dtype=torch.int32))
 
 
 def no_cat(*args, **kwargs):
@@ -166,12 +166,12 @@ def test_missing_wheel(monkeypatch):
         ops.get_ext()
 
 
-def test_validate_utq1_marker():
-    good = torch.tensor(UTQ1_MARKER, dtype=torch.int32)
-    ops.validate_utq1_marker(good, "unit")
+def test_validate_urtq1_marker():
+    good = torch.tensor(URTQ1_MARKER, dtype=torch.int32)
+    ops.validate_urtq1_marker(good, "unit")
     for bad in (good.long(), good + 1, good.reshape(1), torch._neg_view(good)):
-        with pytest.raises(ValueError, match=r"unit\.utq1 invalid marker"):
-            ops.validate_utq1_marker(bad, "unit")
+        with pytest.raises(ValueError, match=r"unit\.urtq1 invalid marker"):
+            ops.validate_urtq1_marker(bad, "unit")
 
 
 def test_moe_swiglu_limit(monkeypatch):
@@ -189,12 +189,15 @@ def test_op_registration(runtime):
     ops.register_custom_ops()
     ops.register_custom_ops()
     assert set(runtime.custom) == {
-        "pqx_utq1_linear_fwd",
-        "pqx_utq1_columns_fwd",
-        "pqx_utq1_tiles_fwd",
-        "pqx_utq1_moe_fwd",
+        "pqx_urtq1_linear_fwd",
+        "pqx_urtq1_columns_fwd",
+        "pqx_urtq1_tiles_fwd",
+        "pqx_urtq1_moe_fwd",
         "pqx_native_fp_linear_fwd",
         "pqx_ring_embedding",
+        "pqx_ple_decode",
+        "pqx_ple_ngram_ids",
+        "pqx_uva_embedding",
     }
 
     def meta(*shape, dtype=torch.float32):
@@ -210,6 +213,25 @@ def test_op_registration(runtime):
     y_ring = fake_ring(meta(2, 3, dtype=torch.long), meta(8, 8, 48, dtype=torch.int16),
                        meta(1, 256, dtype=torch.half), 128, 3, torch.bfloat16)
     assert y_ring.shape == (2, 3, 128) and y_ring.dtype == torch.bfloat16 and y_ring.device.type == "meta"
+
+    _, fake_ple = runtime.custom["pqx_ple_decode"]
+    y_ple = fake_ple(meta(8, 33, dtype=torch.int16), meta(16, 128, dtype=torch.half), 4, 128, torch.bfloat16)
+    assert y_ple.shape == (8, 128) and y_ple.dtype == torch.bfloat16 and y_ple.device.type == "meta"
+
+    _, fake_ple_ids = runtime.custom["pqx_ple_ngram_ids"]
+    y_ple_ids = fake_ple_ids(
+        meta(5, dtype=torch.int64), meta(3, dtype=torch.int64), meta(2, 2, dtype=torch.int64),
+        meta(3, dtype=torch.int64), meta(16, dtype=torch.int64), meta(16, dtype=torch.int64),
+        1, 8,
+    )
+    assert y_ple_ids.shape == (5, 16) and y_ple_ids.dtype == torch.int64 and y_ple_ids.device.type == "meta"
+
+    _, fake_uva = runtime.custom["pqx_uva_embedding"]
+    y_uva = fake_uva(meta(2, 3, dtype=torch.long), meta(1024, 128, dtype=torch.bfloat16))
+    assert y_uva.shape == (2, 3, 128) and y_uva.dtype == torch.bfloat16 and y_uva.device.type == "meta"
+    y_uva_i16 = fake_uva(meta(2, 16, dtype=torch.long), meta(1024, 33, dtype=torch.int16), "",
+                         torch.empty((1024, 33), dtype=torch.int16, device="cpu"))
+    assert y_uva_i16.shape == (2, 16, 33) and y_uva_i16.dtype == torch.int16 and y_uva_i16.device.type == "meta"
 
 
 def test_capturing_uses_input_device(monkeypatch):
@@ -241,7 +263,7 @@ def test_capturing_uses_input_device(monkeypatch):
 
 
 @pytest.mark.parametrize("qkv", [True, False])
-def test_packed(runtime, utq_ext, monkeypatch, qkv):
+def test_packed(runtime, urtq_ext, monkeypatch, qkv):
     layer = runtime.linear.QKVParallelLinear() if qkv else runtime.linear.MergedColumnParallelLinear()
     rates, ids = ([3, 3.5, 4], ["q", "k", "v"]) if qkv else ([2.5, 3.5], [0, 1])
     specs = [leaf(k) for k in rates]
@@ -249,7 +271,7 @@ def test_packed(runtime, utq_ext, monkeypatch, qkv):
     assert all(p.numel() == 0 and not p.requires_grad for p in layer.parameters())
     for s, sid in zip(specs, ids):
         load(layer, s, sid, implicit=qkv)
-    for norm in ("trellis", "suh", "svh", "utq1"):
+    for norm in ("trellis", "suh", "svh", "urtq1"):
         assert layer.loaded_shard_ids[norm] == set(ids)
     method.process_weights_after_loading(layer)
     with monkeypatch.context() as patch:
@@ -257,19 +279,19 @@ def test_packed(runtime, utq_ext, monkeypatch, qkv):
         out = method.apply(layer, torch.ones(1, 2, 128, dtype=torch.half))
     assert out.shape == (1, 2, 128 * len(ids))
     assert out[0, 0, ::128].tolist() == rates
-    assert utq_ext.plans[-1].k2 == [int(2 * r) for r in rates]
+    assert urtq_ext.plans[-1].k2 == [int(2 * r) for r in rates]
     assert all("_pqx" not in k for k in layer.state_dict())
 
 
-def test_invalid_load(runtime, utq_ext):
+def test_invalid_load(runtime, urtq_ext):
     layer = runtime.linear.ReplicatedLinear()
     method = create(runtime, layer, [leaf()])
     with pytest.raises(ValueError, match="ready"):
         method.apply(layer, torch.zeros(2, 128, dtype=torch.half))
     with pytest.raises(ValueError, match="missing"):
         method.process_weights_after_loading(layer)
-    with pytest.raises(ValueError, match="utq1"):
-        layer.utq1.weight_loader(layer.utq1, torch.tensor(0, dtype=torch.int32))
+    with pytest.raises(ValueError, match="urtq1"):
+        layer.urtq1.weight_loader(layer.urtq1, torch.tensor(0, dtype=torch.int32))
     with pytest.raises(ValueError, match="su"):
         layer.su.weight_loader(layer.su, torch.zeros(10, dtype=torch.half))
     load(layer, leaf())
@@ -278,7 +300,7 @@ def test_invalid_load(runtime, utq_ext):
     layer._pqx_loaded_shards.discard(("svh", 0))
     with pytest.raises(ValueError, match="missing"):
         method.process_weights_after_loading(layer)
-    assert not utq_ext.plans
+    assert not urtq_ext.plans
 
 
 def test_padding_and_unsupported_format(runtime):
@@ -291,14 +313,14 @@ def test_padding_and_unsupported_format(runtime):
         create(runtime, runtime.linear.ReplicatedLinear(), [bad])
 
 
-def check_fused(layer, method, s, ranges, width, utq_ext):
+def check_fused(layer, method, s, ranges, width, urtq_ext):
     assert not layer._pqx_ready
     load(layer, s)
     method.process_weights_after_loading(layer)
     assert layer._pqx_ready and method.ns == (width,)
     assert not hasattr(layer, "_pqx_trellis_1")
     if hasattr(layer, "loaded_shard_ids"):
-        assert layer.loaded_shard_ids == dict.fromkeys(("trellis", "utq1", "suh", "svh"), set(layer.shard_ids))
+        assert layer.loaded_shard_ids == dict.fromkeys(("trellis", "urtq1", "suh", "svh"), set(layer.shard_ids))
     b = torch.arange(8 * (s.out_pad // 16) * 48, dtype=torch.int32).short().view(8, -1, 48)
     expected = torch.cat([b[:, a // 16:(a + w) // 16] for a, w in ranges], 1)
     assert torch.equal(layer._pqx_trellis_0, expected)
@@ -307,14 +329,14 @@ def check_fused(layer, method, s, ranges, width, utq_ext):
     assert torch.equal(layer._pqx_svh_0, torch.cat([sv[a:a + w] for a, w in ranges]))
     for t in (layer._pqx_trellis_0, layer._pqx_suh_0, layer._pqx_svh_0):
         assert t.is_contiguous()
-    plan = utq_ext.plans[-1]
+    plan = urtq_ext.plans[-1]
     before = len(plan.calls)
     result = method.apply(layer, torch.ones(2, 128, dtype=torch.half))
     assert result.shape == (2, width) and (result == 3).all()
     assert plan.calls[before:] == [("full", 2, (6,), torch.half)]
 
 
-def test_short_conv_in_proj(runtime, utq_ext):
+def test_short_conv_in_proj(runtime, urtq_ext):
     layer = runtime.linear.MergedColumnParallelLinear()
     layer.shard_ids = (0, 1, 2)
     s = leaf(n=384)
@@ -324,9 +346,9 @@ def test_short_conv_in_proj(runtime, utq_ext):
     assert method.ns == (384,)
     assert all(ids == {0, 1, 2} for ids in layer.loaded_shard_ids.values())
     assert method.apply(layer, torch.ones(2, 128, dtype=torch.half)).shape == (2, 384)
-    # UTQ1 shards align to 16-column tiles, so non-16 widths fail closed.
+    # URTQ1 shards align to 16-column tiles, so non-16 widths fail closed.
     layer.tp_size = 2
-    with pytest.raises(ValueError, match="utq1_unaligned_shard"):
+    with pytest.raises(ValueError, match="urtq1_unaligned_shard"):
         create(runtime, layer, [leaf(n=144)], widths=[24] * 3)
     for rank in (0, 1):
         layer = runtime.linear.MergedColumnParallelLinear()
@@ -334,7 +356,7 @@ def test_short_conv_in_proj(runtime, utq_ext):
         s = leaf(n=768)
         method = create(runtime, layer, [s], widths=[128] * 3)
         ranges = [(base + rank * 128, 128) for base in (0, 256, 512)]
-        check_fused(layer, method, s, ranges, 384, utq_ext)
+        check_fused(layer, method, s, ranges, 384, urtq_ext)
 
 
 def qkv_layer(runtime, size, rank, kv, h, v):
@@ -351,7 +373,7 @@ def qkv_layer(runtime, size, rank, kv, h, v):
 
 
 @pytest.mark.parametrize("size", [1, 2, 3, 4, 8])
-def test_fused_gate_up(runtime, utq_ext, size):
+def test_fused_gate_up(runtime, urtq_ext, size):
     full = size * 128
     s = leaf(n=2 * full)
     for rank in range(size):
@@ -359,24 +381,24 @@ def test_fused_gate_up(runtime, utq_ext, size):
         layer.tp_size, layer.tp_rank = size, rank
         layer.shard_ids, layer.output_sizes = (0, 1), [full, full]
         method = create(runtime, layer, [s], widths=[128, 128], partition_modes=("column",))
-        check_fused(layer, method, s, [(rank * 128, 128), (full + rank * 128, 128)], 256, utq_ext)
+        check_fused(layer, method, s, [(rank * 128, 128), (full + rank * 128, 128)], 256, urtq_ext)
 
 
 @pytest.mark.parametrize("size", [1, 2, 3, 4, 8])
 @pytest.mark.parametrize("h,v", [(128, 128), (64, 64), (64, 16)])
-def test_fused_replicated_kv(runtime, utq_ext, size, h, v):
+def test_fused_replicated_kv(runtime, urtq_ext, size, h, v):
     q = size * 128
     tail = h + v
     s = leaf(n=q + tail)
     for rank in range(size):
         layer, widths = qkv_layer(runtime, size, rank, 1, h, v)
         method = create(runtime, layer, [s], widths=widths)
-        check_fused(layer, method, s, [(rank * 128, 128), (q, tail)], sum(widths), utq_ext)
+        check_fused(layer, method, s, [(rank * 128, 128), (q, tail)], sum(widths), urtq_ext)
         assert len(method.slices[0][1]) == (1 if rank == size - 1 else 2)
 
 
 @pytest.mark.parametrize("size,kv", [(2, 2), (3, 6), (4, 2), (8, 2)])
-def test_fused_partitioned_kv(runtime, utq_ext, size, kv):
+def test_fused_partitioned_kv(runtime, urtq_ext, size, kv):
     h = 64 if kv > size else 128
     q, k = 128 * size, h * kv
     s = leaf(n=q + 2 * k)
@@ -385,11 +407,11 @@ def test_fused_partitioned_kv(runtime, utq_ext, size, kv):
         method = create(runtime, layer, [s], widths=widths, partition_modes=("column", "kv", "kv"))
         off = rank * kv // size * h
         ranges = [(128 * rank, 128), (q + off, widths[1]), (q + k + off, widths[2])]
-        check_fused(layer, method, s, ranges, sum(widths), utq_ext)
+        check_fused(layer, method, s, ranges, sum(widths), urtq_ext)
 
 
 @pytest.mark.parametrize("qkv", [False, True])
-def test_fused_config(runtime, utq_ext, tmp_path, qkv):
+def test_fused_config(runtime, urtq_ext, tmp_path, qkv):
     from _checkpoint import configured, dense, write
     from vllm_pqx.stacked_linear import StackedLinearSpec
 
@@ -406,7 +428,7 @@ def test_fused_config(runtime, utq_ext, tmp_path, qkv):
     s, = method.leaf_specs
     assert s.name == prefix
     method.create_weights(layer, 128, widths, 128, sum(widths) * 2, torch.half)
-    check_fused(layer, method, s, [(0, 128), (256, 128)], 256, utq_ext)
+    check_fused(layer, method, s, [(0, 128), (256, 128)], 256, urtq_ext)
     part = "k_proj" if qkv else "up_proj"
     data.update(dense("block." + part))
     cfg = configured(runtime, write(tmp_path, data))
@@ -425,7 +447,7 @@ def test_fused_config(runtime, utq_ext, tmp_path, qkv):
     assert len(fused_native.leaf_specs) == 1 and fused_native.leaf_specs[0].quant_format == "fp8_e4m3"
 
 
-def test_separate_replicated_kv(runtime, utq_ext):
+def test_separate_replicated_kv(runtime, urtq_ext):
     for rank in (0, 1):
         layer, widths = qkv_layer(runtime, 2, rank, 1, 64, 64)
         specs = [leaf(n=256), leaf(n=64), leaf(n=64)]
@@ -477,14 +499,14 @@ def test_bad_fused_outputs(runtime, widths, modes, sizes, error):
         create(runtime, layer, [leaf(n=512)], widths=widths, partition_modes=modes)
 
 
-def test_fused_replicated(runtime, utq_ext):
+def test_fused_replicated(runtime, urtq_ext):
     for layer, modes in ((runtime.linear.ReplicatedLinear(), None),
                          (runtime.linear.MergedColumnParallelLinear(), ("replicated",))):
         layer.tp_size, layer.tp_rank = 3, 2
         layer.output_sizes, layer.shard_ids = [64, 192], (0, 1)
         s = leaf()
         method = create(runtime, layer, [s], widths=[64, 64], partition_modes=modes)
-        check_fused(layer, method, s, [(0, 128)], 128, utq_ext)
+        check_fused(layer, method, s, [(0, 128)], 128, urtq_ext)
 
 
 def test_quantized_head_tie_weights(runtime):
@@ -507,11 +529,11 @@ def test_tp_alignment(runtime):
     # Misaligned 16-tile vocabulary shard fails closed.
     layer.org_vocab_size = layer.num_embeddings = layer.num_embeddings_padded = 151936
     layer.shard_indices = SimpleNamespace(org_vocab_start_index=75960, org_vocab_end_index=151936)
-    with pytest.raises(ValueError, match="unaligned UTQ1 vocabulary shard"):
+    with pytest.raises(ValueError, match="unaligned URTQ1 vocabulary shard"):
         create(runtime, layer, [leaf(n=151936)], widths=[75976], is_lm_head=True)
 
 
-def test_aux_rank(runtime, utq_ext):
+def test_aux_rank(runtime, urtq_ext):
     layer = runtime.aux()
     layer.tp_size, layer.tp_rank = 4, 3
     specs = [leaf(n=n) for n in (512, 256, 256, 640)]
@@ -527,7 +549,7 @@ def test_aux_rank(runtime, utq_ext):
 
 
 @pytest.mark.parametrize("size", [2, 3, 4, 8])
-def test_row_rank(runtime, utq_ext, size):
+def test_row_rank(runtime, urtq_ext, size):
     spec = leaf(d=128 * size)
     whole = torch.arange(3072 * size, dtype=torch.int32).short().view(size, 8, 8, 48)
     for rank in range(size):
@@ -539,11 +561,11 @@ def test_row_rank(runtime, utq_ext, size):
         assert torch.equal(layer._pqx_trellis_0, whole[rank])
         assert torch.equal(layer._pqx_suh_0, torch.arange(128, dtype=torch.half) + 128 * rank)
         assert torch.equal(layer._pqx_svh_0, torch.arange(128, dtype=torch.half))
-        with pytest.raises(ValueError, match="utq1_unaligned_shard"):
+        with pytest.raises(ValueError, match="urtq1_unaligned_shard"):
             create(runtime, layer, [leaf(d=24 * size)], d=24)
 
 
-def test_grouped_columns(runtime, tmp_path, utq_ext):
+def test_grouped_columns(runtime, tmp_path, urtq_ext):
     from _checkpoint import configured, dense, write
     from vllm_pqx.stacked_linear import StackedLinearSpec
 
@@ -597,10 +619,10 @@ def test_grouped_columns(runtime, tmp_path, utq_ext):
                 assert torch.equal(getattr(layer, f"_pqx_trellis_{i}"), want)
                 assert torch.equal(getattr(layer, f"_pqx_svh_{i}"), torch.cat([v[a:z] for a, z in spans]))
                 assert torch.equal(getattr(layer, f"_pqx_suh_{i}"), torch.arange(128, dtype=torch.half))
-            assert layer.loaded_shard_ids == dict.fromkeys(("trellis", "suh", "svh", "utq1"), set(range(4)))
+            assert layer.loaded_shard_ids == dict.fromkeys(("trellis", "suh", "svh", "urtq1"), set(range(4)))
             method.process_weights_after_loading(layer)
             cfg.verify_complete_consumption(layer, require_writes=True)
-            assert cfg.written_keys["block.part_abc.ext.trellis"] == ("block.fused_abcd.utq1_trellis", groups[0])
+            assert cfg.written_keys["block.part_abc.ext.trellis"] == ("block.fused_abcd.urtq1_trellis", groups[0])
             y = method.apply(layer, torch.ones(2, 128, dtype=torch.half))
             assert torch.equal(y, torch.cat([torch.full((2, n), i + 2, dtype=torch.half)
                                              for i, n in enumerate(method.ns)], 1))
@@ -625,11 +647,11 @@ def test_invalid_column_groups(runtime):
         with pytest.raises(ValueError, match="output_sizes"):
             create(runtime, layer, specs, widths=widths, shard_groups=groups)
     layer.tp_size, layer.output_sizes = 4, (96, 96, 128, 128)
-    with pytest.raises(ValueError, match="utq1_unaligned_shard"):
+    with pytest.raises(ValueError, match="urtq1_unaligned_shard"):
         create(runtime, layer, [leaf(n=320), leaf(n=128)], widths=(24, 24, 32, 32))
 
 
-def test_linear_enforces_params_dtype_and_device(runtime, utq_ext):
+def test_linear_enforces_params_dtype_and_device(runtime, urtq_ext):
     with pytest.raises(ValueError, match="params_dtype"):
         create(runtime, runtime.linear.ReplicatedLinear(), [leaf()], dtype=torch.float32)
     for configured_dtype, wrong_dtype in ((torch.half, torch.bfloat16), (torch.bfloat16, torch.half)):
@@ -644,7 +666,7 @@ def test_linear_enforces_params_dtype_and_device(runtime, utq_ext):
             method.apply(layer, torch.empty(4, 128, dtype=configured_dtype, device="meta"))
 
 
-def test_bias_and_empty_batch(runtime, utq_ext):
+def test_bias_and_empty_batch(runtime, urtq_ext):
     layer = runtime.linear.ReplicatedLinear()
     s = leaf(3, n=128)
     method = create(runtime, layer, [s], dtype=torch.bfloat16)
@@ -654,23 +676,23 @@ def test_bias_and_empty_batch(runtime, utq_ext):
     bias = torch.ones(128, dtype=torch.bfloat16)
     y = method.apply(layer, x, bias)
     assert y.dtype == torch.bfloat16 and y.shape == (2, 128) and (y == 4).all()
-    assert utq_ext.plans[-1].fused_biases[-1] is True
+    assert urtq_ext.plans[-1].fused_biases[-1] is True
     # Mismatched bias dtype falls back to unfused tail add rather than fusing.
     y_fp32_bias = method.apply(layer, x, bias.float())
     assert y_fp32_bias.dtype == torch.float32 and (y_fp32_bias == 4).all()
-    assert utq_ext.plans[-1].fused_biases[-1] is False
+    assert urtq_ext.plans[-1].fused_biases[-1] is False
     # Empty batch returns exact shape and dtype.
     assert method.apply(layer, x[:0], bias).shape == (0, 128)
 
 
-def test_utq1_plan_registry_gc_reentrancy_no_deadlock():
+def test_urtq1_plan_registry_gc_reentrancy_no_deadlock():
     import gc
-    from vllm_pqx.ops import _Utq1PlanRegistry
+    from vllm_pqx.ops import _Urtq1PlanRegistry
 
     class _Handle:
         pass
 
-    reg = _Utq1PlanRegistry()
+    reg = _Urtq1PlanRegistry()
     live = _Handle()
     reg.register("live-key", live)
 
@@ -688,3 +710,64 @@ def test_utq1_plan_registry_gc_reentrancy_no_deadlock():
         assert len(reg) == 1
     assert "live-key" in reg
     assert "dead-0" not in reg
+
+
+def test_pqx_ple_ngram_ids_fake_empty_and_validation(monkeypatch):
+    from vllm_pqx import ops
+
+    mults = torch.tensor([3, 5, 7], dtype=torch.int64)
+    vocabs = torch.tensor([11, 13, 17, 19], dtype=torch.int64)
+    offsets = torch.tensor([0, 11, 24, 41], dtype=torch.int64)
+    qsl = torch.tensor([0, 2, 5], dtype=torch.int64)
+    ctx = torch.tensor([[1, 2], [3, 4]], dtype=torch.int64)
+
+    fake_1d = ops._ple_ngram_ids_fake(torch.tensor([1, 2, 3, 4, 5]), qsl, ctx, mults, vocabs, offsets, 0, 2)
+    assert fake_1d.shape == (5, 4) and fake_1d.dtype == torch.int64
+    fake_2d = ops._ple_ngram_ids_fake(torch.zeros((2, 3), dtype=torch.int32), qsl, ctx, mults, vocabs, offsets, 0, 2)
+    assert fake_2d.shape == (6, 4) and fake_2d.dtype == torch.int64
+
+    calls = []
+
+    def _kernel_returning_tensor(**kw):
+        calls.append(kw)
+        kw["output"].fill_(7)
+        return kw["output"]
+
+    def _kernel_returning_none(**kw):
+        calls.append(kw)
+        kw["output"].fill_(9)
+        return None
+
+    monkeypatch.setattr(ops, "_VLLM_PLE_NGRAM_IDS", _kernel_returning_tensor)
+    empty_out = ops.pqx_ple_ngram_ids(
+        torch.empty((0,), dtype=torch.int64), torch.tensor([0], dtype=torch.int64),
+        torch.empty((0, 2), dtype=torch.int64), mults, vocabs, offsets, 0, 2,
+    )
+    assert empty_out.shape == (0, 4) and empty_out.dtype == torch.int64 and calls == []
+
+    res_t = ops.pqx_ple_ngram_ids(torch.tensor([1, 2, 3, 4, 5]), qsl, ctx, mults, vocabs, offsets, 0, 2)
+    assert res_t.shape == (5, 4) and res_t.dtype == torch.int64 and (res_t == 7).all()
+    assert len(calls) == 1 and calls[-1]["ngram_heads_offsets"] is offsets
+
+    monkeypatch.setattr(ops, "_VLLM_PLE_NGRAM_IDS", _kernel_returning_none)
+    buf = torch.empty((5, 4), dtype=torch.int64)
+    res_n = ops._run_ple_ngram_ids(
+        torch.tensor([1, 2, 3, 4, 5]), qsl, ctx, mults, vocabs, offsets, 0, 2, output=buf,
+    )
+    assert res_n is buf and (buf == 9).all()
+
+    with pytest.raises(ValueError, match="head count mismatch"):
+        ops.pqx_ple_ngram_ids(torch.tensor([1, 2]), qsl, torch.zeros((2, 1), dtype=torch.int64),
+                              mults, vocabs, offsets, 0, 2)
+    with pytest.raises(ValueError, match="head count mismatch"):
+        ops.pqx_ple_ngram_ids(torch.tensor([1, 2]), qsl, ctx, mults, vocabs, offsets, 0, 0)
+    with pytest.raises(ValueError, match="invalid output buffer"):
+        ops._run_ple_ngram_ids(
+            torch.tensor([1, 2, 3, 4, 5]), qsl, ctx, mults, vocabs, offsets, 0, 2,
+            output=torch.empty((5, 3), dtype=torch.int64),
+        )
+    with pytest.raises(ValueError, match="invalid output buffer"):
+        ops._run_ple_ngram_ids(
+            torch.tensor([1, 2, 3, 4, 5]), qsl, ctx, mults, vocabs, offsets, 0, 2,
+            output=torch.empty((5, 4), dtype=torch.int32),
+        )

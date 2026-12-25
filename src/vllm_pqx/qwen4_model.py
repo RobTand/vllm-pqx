@@ -16,7 +16,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from . import spec, stacked_linear
+from . import ops, spec, stacked_linear
 from .qwen4_ple import (
     BINDING,
     BUFFERS,
@@ -355,20 +355,64 @@ class StreamingNGramMixin:
             gathered = context.gather(1, gather_idx)
             valid = (src.unsqueeze(0) >= 0) & (in_seg >= shift)
             shifted.append(torch.where(valid, gathered, context.new_full((), self.eos_token_id)))
+        heads_offsets, heads_vocab_sizes, layer_mults = self._companion_tensors(input_ids.device)
         adj_cols = columns + (self.ngram_size - 1)
-        mixed = shifted[0] * self.layer_multipliers[0]
+        mixed = shifted[0] * layer_mults[0]
         for ngram in range(2, self.ngram_size + 1):
             start = (ngram - 2) * self.heads_per_ngram
             end = start + self.heads_per_ngram
-            mixed = torch.bitwise_xor(mixed, shifted[ngram - 1] * self.layer_multipliers[ngram - 1])
-            sizes = self.ngram_heads_vocab_sizes[start:end]
-            offsets = self.ngram_heads_offsets[start:end]
+            mixed = torch.bitwise_xor(mixed, shifted[ngram - 1] * layer_mults[ngram - 1])
+            sizes = heads_vocab_sizes[start:end]
+            offsets = heads_offsets[start:end]
             ids = torch.remainder(mixed.unsqueeze(-1), sizes) + offsets
             out[:, start:end].copy_(ids[request_indices, adj_cols])
         return out
 
+    def _companion_tensors(self, device):
+        trusted = getattr(self.ngram_embedding, "_trusted_companions", None)
+        if trusted is not None and trusted[0].device == device:
+            return trusted
+        return self.ngram_heads_offsets, self.ngram_heads_vocab_sizes, self.layer_multipliers
+
+    def _call_opaque_ple_ngram_ids(self, flat, query_start_loc, ngram_context, output=None):
+        """Invoke upstream ple_ngram_ids through Dynamo-opaque torch.ops.vllm.pqx_ple_ngram_ids with frozen companions."""
+        heads_offsets, heads_vocab_sizes, layer_mults = self._companion_tensors(flat.device)
+        if torch.compiler.is_compiling():
+            res = torch.ops.vllm.pqx_ple_ngram_ids(
+                flat,
+                query_start_loc,
+                ngram_context,
+                layer_mults,
+                heads_vocab_sizes,
+                heads_offsets,
+                int(self.eos_token_id),
+                int(self.heads_per_ngram),
+            )
+            if output is not None:
+                output.copy_(res)
+                return output
+            return res
+        return ops._run_ple_ngram_ids(
+            flat,
+            query_start_loc,
+            ngram_context,
+            layer_mults,
+            heads_vocab_sizes,
+            heads_offsets,
+            int(self.eos_token_id),
+            int(self.heads_per_ngram),
+            output=output,
+        )
+
     def _compute_ngram_ids(self, input_ids, query_start_loc, ngram_context, output=None):
-        if self._upstream_ids:  # nvidia or older amd: the upstream method, unchanged.
+        if self._upstream_ids:  # nvidia or older amd
+            flat = input_ids.reshape(-1)
+            if flat.is_cuda:
+                has_vllm_op = getattr(self, "_has_vllm_ple_ngram_ids", None)
+                if has_vllm_op is None:
+                    has_vllm_op = ops._resolve_vllm_ple_ngram_ids(required=False) is not None
+                if has_vllm_op:
+                    return self._call_opaque_ple_ngram_ids(flat, query_start_loc, ngram_context, output=output)
             if output is None:
                 return self.compute_ngram_ids(input_ids, query_start_loc, ngram_context)
             if self._upstream_ids_has_output:
@@ -381,10 +425,13 @@ class StreamingNGramMixin:
         if self._amd_ids_op is not None:  # Upstream amd: outside Inductor's FX graph, safe under HIP graph capture.
             self._amd_ids_op(flat, query_start_loc, ngram_context, out, self.layer_name)
         elif self._ple_ngram_ids is not None:
+            if flat.is_cuda and getattr(self, "_ple_ngram_ids_is_vllm", False):
+                return self._call_opaque_ple_ngram_ids(flat, query_start_loc, ngram_context, output=output)
+            heads_offsets, heads_vocab_sizes, layer_mults = self._companion_tensors(flat.device)
             self._ple_ngram_ids(input_ids=flat, query_start_loc=query_start_loc, ngram_context=ngram_context,
-                                layer_multipliers=self.layer_multipliers,
-                                ngram_heads_vocab_sizes=self.ngram_heads_vocab_sizes,
-                                ngram_heads_offsets=self.ngram_heads_offsets, eos_token_id=self.eos_token_id,
+                                layer_multipliers=layer_mults,
+                                ngram_heads_vocab_sizes=heads_vocab_sizes,
+                                ngram_heads_offsets=heads_offsets, eos_token_id=self.eos_token_id,
                                 heads_per_ngram=self.heads_per_ngram, output=out)
         elif getattr(self, "positions_buffer", None) is not None and flat.device.type in ("cpu", "cuda"):
             self._compute_ngram_ids_buffered(flat, query_start_loc, ngram_context, out)
@@ -396,17 +443,114 @@ class StreamingNGramMixin:
                                "ple_ngram_ids kernel; this vLLM provides neither")
         return out
 
+    def _validate_trusted_ngram_inputs(self, input_ids, query_start_loc, ngram_context, table):
+        """Validate step inputs and bound companions before trusted internal UVA PLE gather.
+
+        Runs zero-sync host-metadata validation during torch.compile and CUDA/HIP graph capture, and verifies
+        exact query_start_loc boundaries and public companion values on eager non-capturing calls.
+        """
+        exec_dev = table.head_bias.device
+        require(
+            isinstance(input_ids, torch.Tensor)
+            and isinstance(query_start_loc, torch.Tensor)
+            and isinstance(ngram_context, torch.Tensor),
+            "missing PLE step inputs",
+        )
+        require(
+            input_ids.device == exec_dev and query_start_loc.device == exec_dev and ngram_context.device == exec_dev,
+            "PLE step inputs must match execution device",
+        )
+        require(
+            input_ids.dtype in (torch.int32, torch.int64)
+            and query_start_loc.dtype in (torch.int32, torch.int64)
+            and ngram_context.dtype in (torch.int32, torch.int64),
+            "PLE step inputs must be integer tensors",
+        )
+        if not torch.compiler.is_compiling():
+            require(
+                not input_ids.is_neg() and not query_start_loc.is_neg() and not ngram_context.is_neg(),
+                "PLE step inputs must not be lazy-negative views",
+            )
+        require(input_ids.shape[0] <= self.max_total_tokens, "PLE tokens exceed max_total_tokens")
+        require(query_start_loc.ndim == 1 and query_start_loc.shape[0] >= 1, "invalid query_start_loc")
+        num_reqs = query_start_loc.shape[0] - 1
+        require(input_ids.shape[0] == 0 or num_reqs > 0, "invalid query_start_loc for non-empty batch")
+        if self.max_num_reqs is not None:
+            require(num_reqs <= self.max_num_reqs, "PLE requests exceed max_num_reqs")
+        require(
+            ngram_context.ndim == 2
+            and ngram_context.shape[1] == self.ngram_size - 1
+            and ngram_context.shape[0] >= num_reqs,
+            "invalid ngram_context shape",
+        )
+        require(self.ngram_heads == table.spec.num_heads and self.ngram_size == table.spec.num_layers,
+                "PLE head/layer metadata mismatch")
+        bound = table._bound_companions
+        trusted = table._trusted_companions
+        require(bound is not None and len(bound) == 3 and trusted is not None and len(trusted) == 3,
+                "PLE companions not bound before trusted UVA lookup")
+        offsets, vocab_sizes, multipliers = (
+            self.ngram_heads_offsets,
+            self.ngram_heads_vocab_sizes,
+            self.layer_multipliers,
+        )
+        require(
+            offsets is bound[0] and vocab_sizes is bound[1] and multipliers is bound[2],
+            "PLE companion buffers changed after bind",
+        )
+        require(
+            offsets.device == exec_dev and offsets.shape == (table.spec.num_heads,) and offsets.dtype == torch.int64
+            and vocab_sizes.device == exec_dev and vocab_sizes.shape == (table.spec.num_heads,)
+            and vocab_sizes.dtype == torch.int64
+            and multipliers.device == exec_dev and multipliers.shape == (table.spec.num_layers,)
+            and multipliers.dtype == torch.int64
+            and trusted[0].device == exec_dev and trusted[1].device == exec_dev and trusted[2].device == exec_dev,
+            "PLE companion buffer metadata mismatch",
+        )
+        compiling = torch.compiler.is_compiling()
+        capturing = False if compiling else (ops._capturing_device(exec_dev) or table._capturing(input_ids))
+        if not compiling and not capturing:
+            # Eager non-capturing paths check public companion values against private frozen snapshots (defending
+            # upstream/AMD ID producers against in-place mutation) and validate query_start_loc boundaries directly.
+            require(
+                torch.equal(offsets, trusted[0])
+                and torch.equal(vocab_sizes, trusted[1])
+                and torch.equal(multipliers, trusted[2]),
+                "PLE companion buffer values mutated after bind",
+            )
+            qsl_cpu = query_start_loc.detach().to(device="cpu", dtype=torch.int64)
+            num_tokens = int(input_ids.shape[0])
+            require(
+                int(qsl_cpu[0].item()) == 0
+                and int(qsl_cpu[-1].item()) == num_tokens
+                and (qsl_cpu.numel() <= 1 or bool((qsl_cpu[1:] >= qsl_cpu[:-1]).all().item())),
+                "invalid query_start_loc values: must start at 0, be non-decreasing, and end at num_tokens",
+            )
+
     def forward(self, *args):
         require(len(args) in (3, 4), "PLE embedding takes (input_ids, query_start_loc, ngram_context) after an "
                                      "optional hidden_states")
         input_ids, query_start_loc, ngram_context = args[-3:]
         require(input_ids is not None and query_start_loc is not None and ngram_context is not None,
                 "missing PLE step inputs")
+        require(input_ids.ndim >= 1, "PLE input_ids must have at least 1 dimension")
         input_ids, table = input_ids.reshape(-1), self.ngram_embedding
         if table.supports_prefetch and table.has_pending_prefetch:
             self._step_prefetched = False
             return table.finalize_prefetch(total_tokens=input_ids.shape[0])
+        if table.is_uva_pinned:
+            self._validate_trusted_ngram_inputs(input_ids, query_start_loc, ngram_context, table)
         ngram_ids = self._compute_ngram_ids(input_ids, query_start_loc, ngram_context)
+        if table.is_uva_pinned:
+            require(
+                ngram_ids.ndim == 2
+                and ngram_ids.shape == (input_ids.shape[0], table.spec.num_heads)
+                and ngram_ids.dtype in (torch.int64, torch.int32)
+                and ngram_ids.device == table.head_bias.device
+                and (torch.compiler.is_compiling() or not ngram_ids.is_neg()),
+                "PLE internal n-gram IDs output geometry mismatch",
+            )
+            return table.forward_trusted(ngram_ids).flatten(-2)
         if self._amd_embed_op is None or table.supports_prefetch:
             return table(ngram_ids).flatten(-2)
         # amd resident: the large table stays outside Dynamo, as upstream keeps its device table.
@@ -477,7 +621,9 @@ def install_pqx_ple_embedding(quant_config, layout, *, tp_size=None, ep_size=1, 
                             "host_ram embed_tokens requires cpu or cuda execution device; meta unsupported")
                     with torch.device("cpu"):
                         mod = vocab(*args, **kwargs)
-                    _host_ram_embedding(mod, copy=False, target_device=exec_dev)
+                    _allocate_host_ram_embedding(
+                        mod, copy=False, pin=(exec_dev.type == "cuda" and torch.cuda.is_available()),
+                    )
                     return mod
             return vocab(*args, **kwargs)
 
@@ -530,6 +676,11 @@ def install_pqx_ple_embedding(quant_config, layout, *, tp_size=None, ep_size=1, 
                 self.max_num_reqs = max_num_reqs
                 self._amd_ids_op, self._amd_embed_op = (None, None) if layer_name is None else _amd_ple_ops()
                 self._ple_ngram_ids = getattr(ple_layer, "ple_ngram_ids", None)
+                resolved_ple_ids = ops._resolve_vllm_ple_ngram_ids(required=False)
+                self._has_vllm_ple_ngram_ids = resolved_ple_ids is not None
+                self._ple_ngram_ids_is_vllm = (
+                    self._ple_ngram_ids is not None and self._ple_ngram_ids is resolved_ple_ids
+                )
                 self.embedding_dim, self.head_dim = int(embedding_dim), s.row_dim
                 self.ngram_size, self.heads_per_ngram = int(config.ngram_size), int(config.heads_per_ngram)
                 self.ngram_heads, self.split_ngram_parts = s.num_heads, len(s.shard_names)
@@ -579,10 +730,12 @@ def _get_submodule_or_none(model, path):
 
 
 def _raw_destination(cfg, key, leaf, *, model=None):
-    suffix = key[len(leaf.raw_name):]
-    dest = leaf.name + suffix
     if key in cfg._stacked_raw:
         return cfg._stacked_raw[key], (DOWN, INJECT).index(leaf.raw_name.rsplit(".", 1)[1])
+    dest = spec.mapped_tensor_key(leaf, key, ext_key_map=cfg._ext_key_map)
+    if leaf.mapped_key is not None and len(leaf.stored_tensors) == 1:
+        return dest, None
+    suffix = key[len(leaf.raw_name):]
     # Packed unquantized MoE experts (e.g. experts.gate_up_proj, experts.down_proj).
     if (leaf.name == "experts" or leaf.name.endswith(".experts")) and suffix in (".gate_up_proj", ".down_proj"):
         param = "w13_weight" if suffix == ".gate_up_proj" else "w2_weight"
@@ -644,40 +797,62 @@ def record_raw_weights(cfg, raw_keys, loaded, *, model=None):
         cfg.record_write(key, dest, shard)
 
 
-def _host_ram_embedding(embed, *, copy=True, target_device=None, device_provider=None):
-    """Keep the one embed_tokens Parameter in host RAM; resolve the execution device dynamically."""
+def _allocate_host_ram_embedding(embed, *, copy=False, pin=False):
+    """Allocate/move embed_tokens storage on CPU (optionally pinned) without binding UVA or running canary."""
     param = embed.weight
     require(not param.is_meta, "host_ram embed_tokens does not support meta storage")
-    exec_dev = torch.device(param.device if target_device is None else target_device)
-    require(exec_dev.type in ("cpu", "cuda"), "host_ram embed_tokens requires cpu or cuda execution device")
     qm = getattr(embed, "quant_method", None)
     if qm is not None and getattr(qm, "requires_device_loading", False):
         embed.quant_method = shallow_copy(qm)
         embed.quant_method.requires_device_loading = False
-    want_pin = exec_dev.type == "cuda"
-    if getattr(embed, "_pqx_host_ram_target", None) is not None:
-        embed._pqx_host_ram_target = exec_dev
-        if device_provider is not None:
-            embed._pqx_exec_device_fn = device_provider
-        if param.device.type == "cpu" and param.is_pinned() == want_pin:
-            return
-    if not (not copy and param.device.type == "cpu" and param.is_pinned() == want_pin):
+    want_pin = bool(pin)
+    if not (param.device.type == "cpu" and param.is_contiguous() and param.is_pinned() == want_pin):
         host = torch.empty(param.shape, dtype=param.dtype, device="cpu", pin_memory=want_pin)
         if copy:
             host.copy_(param.data)
         param.data = host
+        ops.invalidate_host_ram_uva_view(embed)
+    if hasattr(embed, "use_fused_embedding"):
+        embed.use_fused_embedding = False
+
+
+def _host_ram_embedding(embed, *, copy=True, target_device=None, device_provider=None):
+    """Finalize post-load Host-RAM embedding: ensure pinned CPU storage, run definitive UVA bind + canary
+    on the explicit execution device, freeze binding, and install the runtime forward."""
+    param = embed.weight
+    require(not param.is_meta, "host_ram embed_tokens does not support meta storage")
+    exec_dev = torch.device(param.device if target_device is None else target_device)
+    require(exec_dev.type in ("cpu", "cuda"), "host_ram embed_tokens requires cpu or cuda execution device")
+    if exec_dev.type == "cuda" and exec_dev.index is None and torch.cuda.is_available():
+        exec_dev = torch.device("cuda", torch.cuda.current_device())
+    want_pin = exec_dev.type == "cuda"
+    _allocate_host_ram_embedding(embed, copy=copy, pin=want_pin)
+    ops.register_custom_ops()
+    if exec_dev.type == "cuda":
+        # Unconditionally bind, canary-verify loaded weights, and freeze (no pin-state early return).
+        ops.invalidate_host_ram_uva_view(embed)
+        ops.ensure_host_ram_uva_view(embed, embed.weight, exec_dev, freeze=True)
 
     def forward(input_ids):
-        # A device input_ids costs one synchronizing copy; eager mode only.
         w = embed.weight
         require(not w.is_meta and w.device.type == "cpu", "host_ram embed_tokens weight moved off CPU")
         dest = torch.device(embed._pqx_exec_device_fn() if embed._pqx_exec_device_fn is not None
                             else embed._pqx_host_ram_target)
         require(dest.type in ("cpu", "cuda"), "host_ram embed_tokens invalid execution device")
+        if dest.type == "cpu":
+            return F.embedding(input_ids, w)
+        if dest.index is None and torch.cuda.is_available():
+            dest = torch.device("cuda", torch.cuda.current_device())
         if input_ids.device.type == "cuda":
             require(input_ids.device == dest, "host_ram embed_tokens input_ids device mismatch")
-        rows = F.embedding(input_ids.to("cpu"), w)
-        return rows if dest.type == "cpu" else rows.to(dest, non_blocking=w.is_pinned())
+            return ops.host_ram_embedding_forward(input_ids, w, owner=embed)
+        if torch.compiler.is_compiling() or ops._capturing_device(dest):
+            raise RuntimeError(
+                "host_ram embed_tokens refuses CPU input_ids during CUDA/HIP graph capture or torch.compile"
+            )
+        require(input_ids.device.type == "cpu",
+                f"host_ram embed_tokens unsupported input_ids device {input_ids.device}")
+        return ops.host_ram_embedding_forward(input_ids.to(dest), w, owner=embed)
 
     embed._pqx_host_ram_target = exec_dev
     embed._pqx_exec_device_fn = device_provider
@@ -912,21 +1087,22 @@ class _PqxQwen4Model:
         ple_source = parse_ple_source(os.environ.get(PLE_SOURCE_ENV))
         check_ple_source(ple_mode, ple_source)
         parse_rdma_sha256(os.environ.get(RDMA_SHA256_ENV))  # Validated here; topology detection reads it again.
+        exec_dev = torch.get_default_device()
+        pre_topo = (detect_host_topology(device=exec_dev)
+                    if exec_dev.type == "cuda" and torch.cuda.is_available() else None)
         if not mc.enforce_eager:
             require(allow, f"{ALLOW_CUDAGRAPH_ENV}=0 requires enforce_eager")
-            require(ple_mode != "streaming", f"{PLE_MODE_ENV}=streaming cannot run under CUDA graphs; set enforce_eager")
-            require(ple_source not in STREAMING_SOURCES,
+            require(ple_source not in ("file", "rdma"),
                     f"{PLE_SOURCE_ENV}={ple_source} streams PLE, which cannot run under CUDA graphs; set enforce_eager")
-            require(embed_mode != "host_ram",
-                    f"{EMBED_MODE_ENV}=host_ram cannot run under CUDA graphs; set enforce_eager")
+            if ple_mode == "streaming" or ple_source == "pinned_ram":
+                require(pre_topo is None or pre_topo.is_uma is False,
+                        f"{PLE_MODE_ENV}={ple_mode} ({PLE_SOURCE_ENV}={ple_source}) cannot run under CUDA graphs "
+                        "on unified/unknown memory; set enforce_eager")
         root = Path(mc.model)
         mtp_bytes = _prepare_native_qwen4_config(cfg, root, mc, speculative_config=spec_cfg)
         path = root / SIDECAR_NGRAM
         layout = read_and_validate_ple_companions(path, mc.hf_text_config)
         token_leaf = cfg._raw_leaves[EMBED]
-        exec_dev = torch.get_default_device()
-        pre_topo = (detect_host_topology(device=exec_dev)
-                    if exec_dev.type == "cuda" and torch.cuda.is_available() else None)
         pre_embed_decision = None
         if embed_mode == "host_ram":
             require(exec_dev.type in ("cpu", "cuda"),
@@ -950,8 +1126,7 @@ class _PqxQwen4Model:
         if override_ple is not None:
             ple_mode = parse_ple_mode(override_ple)
             if not eager:
-                require(allow and ple_mode != "streaming" and embed_mode != "host_ram",
-                        f"{PLE_MODE_ENV}={ple_mode} cannot run under CUDA graphs; set enforce_eager")
+                require(allow, f"{ALLOW_CUDAGRAPH_ENV}=0 requires enforce_eager")
         register_hc_stacked_raw(cfg)
         owner = cfg._raw_leaves[PLE_SIDECAR_OWNER].name
         parent = self.get_submodule(owner.rsplit(".", 1)[0])
@@ -987,7 +1162,9 @@ class _PqxQwen4Model:
                                                         mode=embed_mode, is_ring_embedding=ring_embed)
             else:
                 embed_decision = replace(pre_embed_decision, weight_bytes=embed_bytes)
-            _host_ram_embedding(embed, copy=False, target_device=table.weight.device)
+            _allocate_host_ram_embedding(
+                embed, copy=False, pin=(table.weight.device.type == "cuda" and torch.cuda.is_available()),
+            )
         # Load body shards first so post-body device headroom is measured before selecting PLE placement.
         loaded = super().load_weights(active())
         record_raw_weights(cfg, raw_keys, loaded, model=self)
@@ -1023,9 +1200,18 @@ class _PqxQwen4Model:
             decision = select_ple_placement(ple_topology, ple_bytes=ple_bytes, body_bytes=mtp_bytes, kv_bytes=kv_bytes,
                                             row_bytes=table.layout.row_bytes, mode=ple_mode,
                                             ple_source=ple_source)
-        require(eager or (allow and decision.mode == embed_decision.mode == "resident"),
-                f"CUDA graph capture needs resident PLE and embed_tokens, not {decision.mode} PLE and "
-                f"{embed_decision.mode} embed_tokens ({decision.reason}; {embed_decision.reason}); set enforce_eager")
+        ple_uva_graph_ok = (
+            decision.mode == "streaming"
+            and decision.active_transport == "pinned_host"
+            and topology.is_uma is False
+            and table.head_bias.device.type == "cuda"
+        )
+        require(eager or (allow and (decision.mode == "resident" or ple_uva_graph_ok)
+                          and embed_decision.mode in ("resident", "host_ram")),
+                f"CUDA graph capture needs resident PLE or discrete pinned_host UVA PLE "
+                f"(embed_tokens may be resident or host_ram UVA), not "
+                f"{decision.mode}/{decision.active_transport} PLE and {embed_decision.mode} embed_tokens "
+                f"({decision.reason}; {embed_decision.reason}); set enforce_eager")
         if embed_decision.mode == "host_ram":
             moved_from_gpu = embed.weight.device.type == "cuda"
             _host_ram_embedding(embed, copy=True, target_device=table.head_bias.device,
@@ -1038,6 +1224,9 @@ class _PqxQwen4Model:
         bind(path, config=cfg, mapped_owner=owner, ple_embedding=parent, **extra)
         if decision.active_transport != table.active_transport:
             decision = replace(decision, active_transport=table.active_transport)
+        require(eager or (allow and table.supports_cuda_graph),
+                f"CUDA graph capture needs resident PLE or discrete pinned_host UVA PLE; "
+                f"resolved transport {table.active_transport!r} requires enforce_eager")
         self._pqx_ple_owner, self._pqx_ple_decision = owner.rsplit(".", 1)[0], decision
         self._pqx_embed_decision = embed_decision
         cfg.verify_complete_consumption(self, require_writes=True)
@@ -1132,7 +1321,7 @@ class _PqxQwen4MTP:
                     raw_keys.append(key)
                 yield key, tensor
 
-        # Map validated extension keys (e.g. .ext.trellis -> .utq1_trellis) while keys are still in raw
+        # Map validated extension keys (e.g. .ext.trellis -> .urtq1_trellis) while keys are still in raw
         # checkpoint namespace (mtp.*), before super().load_weights rewrites mtp.* -> model.*.
         mapped_weights = cfg.get_checkpoint_weight_mapper().apply(active())
         loaded = super().load_weights(mapped_weights)

@@ -18,12 +18,14 @@ from . import ops, ring
 from .delegate import NativeDelegationRegistry, _stock_config, declared_activation_bits
 from .linear import PqxLinearMethod
 from .native_dispatch import detect_hardware_profile, plan_native_dispatch
-from .spec import (component_names, in_component, load_and_validate_checkpoint, register_auxiliary_group,
-                   validate_raw_quant_config)
-from .spec_ext import (UTQ1_WEIGHT, DEFAULT_ACTIVATION_BITS, LEAF_TRELLIS_FORMATS, NATIVE_FORMATS,
-                       PAD_TENSOR_PREFIXES, QUANT_FORMAT_UTQ1, QUANT_METHOD, TORCH_TO_WIRE_DTYPE,
+from .qwen4_tiering import (EMBED_MODE_ENV, detect_host_topology, parse_embed_mode,
+                            select_embed_placement)
+from .spec import (component_names, in_component, load_and_validate_checkpoint, mapped_tensor_key,
+                   register_auxiliary_group, validate_raw_quant_config)
+from .spec_ext import (URTQ1_WEIGHT, DEFAULT_ACTIVATION_BITS, LEAF_TRELLIS_FORMATS, NATIVE_FORMATS,
+                       PAD_TENSOR_PREFIXES, QUANT_FORMAT_URTQ1, QUANT_METHOD, TORCH_TO_WIRE_DTYPE,
                        extract_leaf_suffix, is_pad_key, require, split_tensor_key)
-from .stacked_linear import utq1_stack_leaves, lookup_stacked_linear
+from .stacked_linear import urtq1_stack_leaves, lookup_stacked_linear
 
 
 def _nonempty(value):
@@ -142,7 +144,7 @@ def _components(layer, prefix, mapping, leaves):
     if spec is not None:
         names = [parent + dot + part for part in spec.components]
         if prefix in leaves and names != [prefix] and any(n in leaves for n in names):
-            require(not any(leaves[n].quant_format == QUANT_FORMAT_UTQ1 for n in (prefix, *names) if n in leaves),
+            require(not any(leaves[n].quant_format == QUANT_FORMAT_URTQ1 for n in (prefix, *names) if n in leaves),
                     f"{prefix} ambiguous fused and split {spec.kind} leaves")
         return names, dict(partition_modes=spec.partition_modes, shard_id_map=spec.shard_id_map,
                            shard_groups=spec.shard_groups)
@@ -172,6 +174,138 @@ def _ring_method(layer, leaf, config):
     return ring.make_ring_embedding_method(spec, on_load=lambda k: config._record_shard(leaf, k, f"{leaf.name}.{k}"))
 
 
+def _normalize_cuda_device(dev: torch.device) -> torch.device:
+    if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return dev
+
+
+def _resolve_host_ram_exec_device(layer) -> torch.device:
+    explicit = getattr(layer, "_pqx_host_ram_exec_device", None)
+    if explicit is not None:
+        dev = torch.device(explicit)
+        if dev.type == "cuda":
+            return _normalize_cuda_device(dev)
+    cuda_devs = set()
+    for name, param in layer.named_parameters(recurse=False):
+        if name != "weight" and param.device.type == "cuda":
+            cuda_devs.add(param.device)
+    for _, buf in layer.named_buffers(recurse=False):
+        if buf.device.type == "cuda":
+            cuda_devs.add(buf.device)
+    if cuda_devs:
+        require(len(cuda_devs) == 1, f"host_ram embed_tokens ambiguous layer CUDA devices {sorted(map(str, cuda_devs))}")
+        return _normalize_cuda_device(next(iter(cuda_devs)))
+    default_dev = torch.get_default_device()
+    if default_dev.type == "cuda":
+        return _normalize_cuda_device(default_dev)
+    if explicit is not None:
+        dev = torch.device(explicit)
+        require(dev.type == "cpu", f"host_ram embed_tokens unsupported execution device {dev}")
+        return dev
+    if torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return torch.device("cpu")
+
+
+class _HostRamEmbeddingMethod:
+    """Keep an unquantized VocabParallelEmbedding table in pinned Host RAM on discrete GPUs (0 B VRAM),
+    gathered directly on CUDA/ROCm via zero-copy UVA Triton kernel (CUDA/HIP-Graph capturable, no CPU-sync fallback)."""
+
+    requires_device_loading = False
+
+    def create_weights(self, layer, input_size_per_partition, output_partition_sizes,
+                       input_size, output_size, params_dtype, **extra_weight_attrs):
+        from vllm.model_executor.utils import set_weight_attrs
+
+        exec_dev = torch.get_default_device()
+        require(exec_dev.type in ("cpu", "cuda"),
+                "host_ram embed_tokens requires cpu or cuda execution device; meta unsupported")
+        want_pin = exec_dev.type == "cuda" and torch.cuda.is_available()
+        weight = torch.nn.Parameter(
+            torch.empty((sum(output_partition_sizes), input_size_per_partition),
+                        dtype=params_dtype, device="cpu", pin_memory=want_pin),
+            requires_grad=False,
+        )
+        set_weight_attrs(weight, {"input_dim": 1, "output_dim": 0})
+        set_weight_attrs(weight, extra_weight_attrs)
+        layer.register_parameter("weight", weight)
+        layer._pqx_host_ram_exec_device = _normalize_cuda_device(exec_dev)
+        # Ensure TP>1 always routes through get_masked_input_and_mask + quant_method.embedding
+        # rather than passing CPU self.weight to vLLM's fused CUDA vocab_parallel_embedding op.
+        if hasattr(layer, "use_fused_embedding"):
+            layer.use_fused_embedding = False
+        ops.register_custom_ops()
+
+    def process_weights_after_loading(self, layer):
+        w = layer.weight
+        require(not w.is_meta and w.device.type == "cpu" and w.is_contiguous(),
+                "host_ram embed_tokens weight must remain contiguous on CPU")
+        if hasattr(layer, "use_fused_embedding"):
+            layer.use_fused_embedding = False
+        dev = _resolve_host_ram_exec_device(layer)
+        if dev.type == "cuda":
+            require(torch.cuda.is_available(),
+                    f"host_ram embed_tokens execution device {dev} requires CUDA/ROCm")
+            if not w.is_pinned():
+                pinned = torch.empty(w.shape, dtype=w.dtype, device="cpu", pin_memory=True)
+                pinned.copy_(w.data)
+                w.data = pinned
+            ops.invalidate_host_ram_uva_view(layer)
+            ops.ensure_host_ram_uva_view(layer, layer.weight, dev, freeze=True)
+
+    def embedding(self, layer, input_):
+        return ops.host_ram_embedding_forward(input_, layer.weight, owner=layer)
+
+    apply = embedding
+
+
+def _current_tp_size() -> int:
+    try:
+        from vllm.distributed import get_tensor_model_parallel_world_size
+
+        tp = get_tensor_model_parallel_world_size()
+        if type(tp) is int and tp > 1:
+            return tp
+    except Exception:
+        pass
+    return 1
+
+
+def _estimate_auto_embed_kv_bytes(topology) -> int:
+    """Estimate KV + unreserved-utilization headroom for non-Qwen4 PQX_EMBED_MODE=auto placement."""
+    min_kv = 1 << 30
+    cache_cfg = None
+    try:
+        from vllm.config import get_current_vllm_config
+
+        vllm_cfg = get_current_vllm_config()
+        cache_cfg = getattr(vllm_cfg, "cache_config", None)
+    except Exception:
+        cache_cfg = None
+    if cache_cfg is not None:
+        raw_kv = getattr(cache_cfg, "kv_cache_memory_bytes", None)
+        if type(raw_kv) is int and raw_kv > 0:
+            return raw_kv
+        util = getattr(cache_cfg, "gpu_memory_utilization", None)
+        total = getattr(topology, "device_total_bytes", None)
+        if (isinstance(util, (int, float)) and not isinstance(util, bool)
+                and 0.0 < util <= 1.0 and type(total) is int and total > 0):
+            requested = int(util * total)
+            unreserved = max(0, min(topology.device_free_bytes, total) - requested)
+            return min_kv + unreserved
+    return min_kv
+
+
+def _make_host_ram_embedding_method():
+    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+
+    class PqxHostRamEmbedding(_HostRamEmbeddingMethod, QuantizeMethodBase):
+        pass
+
+    return PqxHostRamEmbedding()
+
+
 class PqxConfig(QuantizationConfig):
     def __init__(self, raw_qcfg):
         super().__init__()
@@ -184,6 +318,7 @@ class PqxConfig(QuantizationConfig):
         self.written_keys = {}
         self._raw_leaves = {}
         self._excluded_leaves = {}
+        self._excluded_components = ()
         self._excluded_keys = set()
         self._excluded_written = set()
         self._stacked_raw = {}
@@ -192,15 +327,16 @@ class PqxConfig(QuantizationConfig):
         self._bound_sidecars = set()
         self.checkpoint = None
         self._ext_key_map = {}
-        self._remapped_utq1 = {}
-        self._remapped_utq1_values = {}
+        self._remapped_urtq1 = {}
+        self._remapped_urtq1_values = {}
         self._vllm_mappers = []
         self._claimed_leaves = set()
         self._claimed_modules = set()
-        self._utq_pool = ops.Utq1WorkspacePool()
+        self._urtq_pool = ops.Urtq1WorkspacePool()
         self._warm_moe_keys = set()
         self._expert_index = None
         self._hardware_profile = None
+        self._embed_placement_decision = None
         self._checked = self._tied = False
 
     @staticmethod
@@ -281,18 +417,19 @@ class PqxConfig(QuantizationConfig):
         self.native = NativeDelegationRegistry(ck.must_understand)
         self._raw_leaves = ck.leaves
         for leaf in ck.leaves.values():
-            if leaf.quant_format == QUANT_FORMAT_UTQ1:
+            if leaf.quant_format == QUANT_FORMAT_URTQ1:
                 suffix = leaf.trellis_suffix
             elif leaf.quant_format in NATIVE_FORMATS and leaf.plan.is_rotated:
                 suffix = leaf.plan.weight_name
             else:
                 continue
             prefix = leaf.raw_name + "."
-            destination = UTQ1_WEIGHT if leaf.quant_format == QUANT_FORMAT_UTQ1 else suffix.removeprefix("ext.")
+            destination = URTQ1_WEIGHT if leaf.quant_format == QUANT_FORMAT_URTQ1 else suffix.removeprefix("ext.")
             self._ext_key_map[prefix + suffix] = prefix + destination
         self.checkpoint, self.raw_qcfg = ck, ck.raw_qcfg
         self._tied = ck.tie_word_embeddings
         # A stripped checkpoint has no leaf below an excluded component; a full one keeps them out of consumption.
+        self._excluded_components = tuple(ck.excluded_components)
         for component in ck.excluded_components:
             self.exclude_components((component,), reason=f"excluded_component:{component}", allow_missing=True)
 
@@ -303,6 +440,11 @@ class PqxConfig(QuantizationConfig):
             leaves = self.checkpoint.leaves
             self.checkpoint.apply_rename_mapper(mapper)
             self._excluded_leaves = {leaves[n].name: reason for n, reason in self._excluded_leaves.items()}
+            if self._excluded_components:
+                mapped_comp = mapper.apply_dict({f"{c}.__component__": c for c in self._excluded_components})
+                self._excluded_components = tuple(dict.fromkeys(
+                    k.removesuffix(".__component__") for k in mapped_comp if k.endswith(".__component__")
+                ))
             self._claimed_leaves = {leaves[n].name for n in self._claimed_leaves}
             if self._claimed_modules:
                 mapped_mods = mapper.apply_dict({f"{m}.weight": m for m in self._claimed_modules})
@@ -337,7 +479,7 @@ class PqxConfig(QuantizationConfig):
         # Return a base WeightsMapper: vLLM AutoWeightsLoader combines mappers with `|=`,
         # whose __or__ copies only dataclass fields and drops subclass overrides.
         def _remap_ext_weights(weights):
-            if any(key.endswith("." + UTQ1_WEIGHT) for key in exact.values()):
+            if any(key.endswith("." + URTQ1_WEIGHT) for key in exact.values()):
                 self._exact_rules(exact, include_substr=True)
             else:
                 self.verify_complete_consumption()
@@ -347,29 +489,29 @@ class PqxConfig(QuantizationConfig):
                     continue
                 if key in exact:
                     dest = exact[key]
-                    if dest.endswith("." + UTQ1_WEIGHT):
-                        self._record_remapped_utq1(key, dest, tensor, invocation)
+                    if dest.endswith("." + URTQ1_WEIGHT):
+                        self._record_remapped_urtq1(key, dest, tensor, invocation)
                     yield dest, tensor
-                elif key.endswith("." + UTQ1_WEIGHT) and self._accept_remapped_utq1(key, tensor, invocation):
+                elif key.endswith("." + URTQ1_WEIGHT) and self._accept_remapped_urtq1(key, tensor, invocation):
                     yield key, tensor
-                elif ".ext." in key or key.endswith("." + UTQ1_WEIGHT):
+                elif ".ext." in key or key.endswith("." + URTQ1_WEIGHT):
                     raise ValueError(f"unvalidated extension key {key}")
                 else:
                     yield key, tensor
 
         return WeightsMapper(weights_transforms=[_remap_ext_weights], orig_to_new_prefix=drop_pads)
 
-    def _record_remapped_utq1(self, raw_key, dest, tensor, invocation):
-        """Record a validated ext.trellis -> utq1_trellis tensor so nested AutoWeightsLoader passes
+    def _record_remapped_urtq1(self, raw_key, dest, tensor, invocation):
+        """Record a validated ext.trellis -> urtq1_trellis tensor so nested AutoWeightsLoader passes
         (e.g. Qwen3ForCausalLM -> Qwen3Model) remain idempotent without admitting forged keys or leaking tensors."""
         leaf = self._raw_leaves.get(split_tensor_key(raw_key)[0])
-        allowed = (dest,) if leaf is None or leaf.name == leaf.raw_name else (dest, f"{leaf.name}.{UTQ1_WEIGHT}")
+        allowed = (dest,) if leaf is None or leaf.name == leaf.raw_name else (dest, f"{leaf.name}.{URTQ1_WEIGHT}")
         tid = id(tensor)
-        entry = self._remapped_utq1.get(tid)
+        entry = self._remapped_urtq1.get(tid)
         if entry is not None and entry[0]() is tensor:
             entry[1][dest] = [invocation, allowed]
             return
-        store = self._remapped_utq1
+        store = self._remapped_urtq1
 
         def _drop(ref, *, _tid=tid, _store=store):
             cur = _store.get(_tid)
@@ -379,12 +521,12 @@ class PqxConfig(QuantizationConfig):
         try:
             ref = weakref.ref(tensor, _drop)
         except TypeError:
-            self._remapped_utq1_values[dest] = [invocation, allowed, tensor]
+            self._remapped_urtq1_values[dest] = [invocation, allowed, tensor]
             return
         store[tid] = (ref, {dest: [invocation, allowed]})
 
-    def _accept_remapped_utq1(self, key, tensor, invocation):
-        suffix = "." + UTQ1_WEIGHT
+    def _accept_remapped_urtq1(self, key, tensor, invocation):
+        suffix = "." + URTQ1_WEIGHT
 
         def matches(allowed):
             if any(full == key or full.endswith("." + key) for full in allowed):
@@ -398,14 +540,14 @@ class PqxConfig(QuantizationConfig):
                 )
             return False
 
-        entry = self._remapped_utq1.get(id(tensor))
+        entry = self._remapped_urtq1.get(id(tensor))
         if entry is not None and entry[0]() is tensor:
             for state in entry[1].values():
                 if state[0] is not invocation and matches(state[1]):
                     state[0] = invocation
                     return True
             return False
-        for state in self._remapped_utq1_values.values():
+        for state in self._remapped_urtq1_values.values():
             if state[2] is tensor and state[0] is not invocation and matches(state[1]):
                 state[0] = invocation
                 return True
@@ -450,7 +592,7 @@ class PqxConfig(QuantizationConfig):
         for key in sorted(ck.physical_non_pad_keys - self._excluded_keys - active_exact.keys()):
             mid_key = pre(key)
             if mid_key is not None:
-                if mid_key in rules or mid_key.endswith("." + UTQ1_WEIGHT):
+                if mid_key in rules or mid_key.endswith("." + URTQ1_WEIGHT):
                     raise ValueError(f"ambiguous weight mapping for {mid_key}")
                 live_names.add(mid_key)
         for new in rules.values():
@@ -486,7 +628,7 @@ class PqxConfig(QuantizationConfig):
             self._excluded_written.add(raw_key)
 
     def _record_shard(self, leaf, kind, destination, shard_id=None):
-        if kind in ("trellis", UTQ1_WEIGHT):
+        if kind in ("trellis", URTQ1_WEIGHT):
             suffix = leaf.trellis_suffix
         elif leaf.quant_format in NATIVE_FORMATS and leaf.plan is not None and leaf.plan.is_rotated and kind == "weight":
             suffix = leaf.plan.weight_name
@@ -535,6 +677,7 @@ class PqxConfig(QuantizationConfig):
             names |= matched
         if names:
             self.exclude_leaves(sorted(names), reason=reason)
+        self._excluded_components = tuple(dict.fromkeys((*self._excluded_components, *components)))
         return tuple(sorted(names))
 
     def _destinations(self, raw_keys, *, buffers):
@@ -594,10 +737,10 @@ class PqxConfig(QuantizationConfig):
             self._verify_model(model)
 
     def _verify_model(self, model):
-        by_id, params, child_mappers = {}, set(), []
-        buffers = {name for name, _ in model.named_buffers(remove_duplicate=False)}
+        by_id, params, child_mappers = {}, {}, []
+        buffers = dict(model.named_buffers(remove_duplicate=False))
         for name, param in model.named_parameters(remove_duplicate=False):
-            params.add(name)
+            params[name] = param
             if param.numel() > 0:
                 by_id.setdefault(id(param), []).append(name)
         for prefix, module in model.named_modules():
@@ -609,8 +752,7 @@ class PqxConfig(QuantizationConfig):
         def mapped_key(leaf, key, targets):
             if key in self._stacked_raw:
                 return self._stacked_raw[key]
-            raw = self._ext_key_map.get(key, key)
-            direct = leaf.name + "." + extract_leaf_suffix(leaf.raw_name, raw)
+            direct = mapped_tensor_key(leaf, key, ext_key_map=self._ext_key_map)
             if direct not in targets:
                 for prefix, mapper in child_mappers:
                     if direct.startswith(prefix):
@@ -619,7 +761,7 @@ class PqxConfig(QuantizationConfig):
                             return target
             return direct
 
-        expected, missing = set(), []
+        expected, missing, seen_targets, seen_obj_ids = set(), [], {}, {}
         for name, leaf in self.checkpoint.leaves.items():
             if name in self._excluded_leaves:
                 continue
@@ -628,6 +770,25 @@ class PqxConfig(QuantizationConfig):
                 buffer = key in self._buffer_keys
                 targets = buffers if buffer else params
                 target = mapped_key(leaf, key, targets)
+                dest_id = (buffer, target)
+                prev = seen_targets.get(dest_id)
+                if prev is not None and not (key in self._stacked_raw and prev in self._stacked_raw):
+                    raise ValueError(f"duplicate model destination {target} for {prev} and {key}")
+                seen_targets[dest_id] = key
+                obj = targets.get(target)
+                if obj is not None:
+                    obj_key = id(obj)
+                    prev_obj = seen_obj_ids.get(obj_key)
+                    if prev_obj is not None and not (
+                        key in self._stacked_raw
+                        and prev_obj[0] in self._stacked_raw
+                        and target == prev_obj[1]
+                        and buffer == prev_obj[2]
+                    ):
+                        raise ValueError(
+                            f"duplicate model destination {target} (aliases {prev_obj[1]}) for {prev_obj[0]} and {key}"
+                        )
+                    seen_obj_ids[obj_key] = (key, target, buffer)
                 if not buffer:
                     expected.add(target)
                 if target not in targets and (buffer or key in self._stacked_raw or not claimed):
@@ -636,6 +797,12 @@ class PqxConfig(QuantizationConfig):
         extra = [names[0] for names in by_id.values()
                  if not any(p in expected or p.rpartition(".")[0] in self._claimed_modules for p in names)]
         require(not extra, f"uninitialized model parameters missing from checkpoint {sorted(extra)}")
+
+    def _is_stripped_excluded(self, prefix):
+        return (bool(self._excluded_components)
+                and prefix not in self._excluded_leaves
+                and not any(in_component(n, prefix) for n in self._excluded_leaves)
+                and any(in_component(prefix, c) for c in self._excluded_components))
 
     def get_quant_method(self, layer, prefix):
         if self.checkpoint is None:
@@ -648,12 +815,58 @@ class PqxConfig(QuantizationConfig):
         elif isinstance(layer, VocabParallelEmbedding):
             leaf = leaves.get(prefix)
             if leaf is None:
+                if self._is_stripped_excluded(prefix):
+                    return None
                 raise ValueError(f"{prefix} missing checkpoint embedding leaf")
             if leaf.quant_format in LEAF_TRELLIS_FORMATS or leaf.quant_format in NATIVE_FORMATS:
                 raise NotImplementedError(f"{prefix} unsupported quantized input embedding")
-            method = _ring_method(layer, leaf, self) if leaf.is_ring_embedding else None
+            embed_mode = parse_embed_mode(os.environ.get(EMBED_MODE_ENV))
+            if leaf.is_ring_embedding:
+                require(embed_mode != "host_ram", "ring token embeddings stay resident; host_ram refused")
+                method = _ring_method(layer, leaf, self)
+            elif embed_mode == "host_ram":
+                require(not self._tied, "host_ram embed_tokens requires tie_word_embeddings=false")
+                embed_bytes = sum(int(td["n_bytes"]) for td in leaf.stored_tensors.values())
+                exec_dev = torch.get_default_device()
+                topo = detect_host_topology(device=exec_dev) if exec_dev.type == "cuda" else detect_host_topology()
+                self._embed_placement_decision = select_embed_placement(
+                    topo, embed_bytes=embed_bytes, mode="host_ram", is_ring_embedding=False,
+                )
+                method = _make_host_ram_embedding_method()
+            elif embed_mode == "auto" and not self._tied and not self.checkpoint.has_ngram_sidecar:
+                exec_dev = torch.get_default_device()
+                if exec_dev.type in ("cpu", "cuda"):
+                    topo = detect_host_topology(device=exec_dev) if exec_dev.type == "cuda" else detect_host_topology()
+                    tp_size = _current_tp_size() if topo.is_uma is False else 1
+                    raw_embed_bytes = sum(int(td["n_bytes"]) for td in leaf.stored_tensors.values())
+                    embed_bytes = (raw_embed_bytes + tp_size - 1) // tp_size
+                    raw_body_bytes = (
+                        sum(
+                            int(td["n_bytes"])
+                            for name, lv in leaves.items()
+                            if lv is not leaf and not lv.is_ple_sidecar and name not in self._excluded_leaves
+                            for td in lv.stored_tensors.values()
+                        )
+                        if topo.is_uma is False else 0
+                    )
+                    body_bytes = (raw_body_bytes + tp_size - 1) // tp_size if raw_body_bytes else 0
+                    kv_bytes = _estimate_auto_embed_kv_bytes(topo) if topo.is_uma is False else None
+                    decision = select_embed_placement(
+                        topo,
+                        embed_bytes=embed_bytes,
+                        body_bytes=body_bytes,
+                        kv_bytes=kv_bytes,
+                        mode="auto",
+                        is_ring_embedding=False,
+                    )
+                    self._embed_placement_decision = decision
+                    method = _make_host_ram_embedding_method() if decision.mode == "host_ram" else None
+                else:
+                    method = None
+            else:
+                method = None
             self._claimed_leaves.add(prefix)
-            if method is not None:
+            if method is not None and leaf.is_ring_embedding:
                 self._claimed_modules.add(prefix)
             return method
         elif isinstance(layer, linear.LinearBase):
@@ -664,6 +877,10 @@ class PqxConfig(QuantizationConfig):
             return None
         missing = [n for n in names if n not in leaves]
         if missing:
+            if (len(missing) == len(names)
+                    and self._is_stripped_excluded(prefix)
+                    and all(self._is_stripped_excluded(n) for n in names)):
+                return None if head else linear.UnquantizedLinearMethod()
             raise ValueError(f"{prefix} missing checkpoint leaves {missing}")
         components = [leaves[n] for n in names]
         if any(s.is_ring_embedding for s in components):
@@ -691,13 +908,13 @@ class PqxConfig(QuantizationConfig):
                 else:
                     profile = self._hardware_profile or detect_hardware_profile()
                     plan_native_dispatch(s.delegate_key, profile, stock_supported=True)
-                    method = PqxLinearMethod(utq1_stack_leaves(components), is_lm_head=head, prefix=prefix,
+                    method = PqxLinearMethod(urtq1_stack_leaves(components), is_lm_head=head, prefix=prefix,
                                              config=self)
             else:
-                method = PqxLinearMethod(utq1_stack_leaves(components), is_lm_head=head, prefix=prefix,
+                method = PqxLinearMethod(urtq1_stack_leaves(components), is_lm_head=head, prefix=prefix,
                                          config=self, **(stacked or {}))
         elif trellis:
-            method = PqxLinearMethod(utq1_stack_leaves(components), is_lm_head=head, prefix=prefix,
+            method = PqxLinearMethod(urtq1_stack_leaves(components), is_lm_head=head, prefix=prefix,
                                      config=self, **(stacked or {}))
         else:
             method = None if head else linear.UnquantizedLinearMethod()
@@ -714,8 +931,17 @@ class PqxConfig(QuantizationConfig):
         if not isinstance(layer, RoutedExperts):
             return None
         group = self._expert_group(prefix)
+        partial_excluded = [c for c in self._excluded_components if c != prefix and in_component(c, prefix)]
         if not group:
+            if not partial_excluded and self._is_stripped_excluded(prefix):
+                from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
+                return UnquantizedFusedMoEMethod(layer.moe_config)
             raise ValueError(f"{prefix} missing checkpoint expert leaves")
+        if partial_excluded:
+            raise ValueError(f"{prefix} partial exclusion on expert group {partial_excluded}")
+        excluded_in_group = [n for n in group if n in self._excluded_leaves]
+        if excluded_in_group and len(excluded_in_group) < len(group):
+            raise ValueError(f"{prefix} partial exclusion on expert group {excluded_in_group}")
         if any(s.is_ring_embedding for s in group.values()):
             raise NotImplementedError(f"{prefix} ring embedding cannot serve an expert")
         has_native = any(s.quant_format in NATIVE_FORMATS for s in group.values())
