@@ -384,57 +384,123 @@ def test_an_expert_rank_keeps_its_own_experts_only(moe):
 
 
 class Source:
+    """A table that keeps one read, as RowTable does, and gives each row its own ID."""
+
     owner, rows, dim = "layers.0.engram.embed_tokens", 100, 4
 
+    def __init__(self):
+        self.open, self.ended, self.broken = None, [], False
+
     def start(self, row_ids, first_head=0):
-        self.heads = first_head, row_ids.size(1)
-        return row_ids.clone()
+        assert self.open is None, "the slabs still belong to an older read"
+        self.heads, self.open = (first_head, row_ids.size(1)), row_ids.clone()
+        return self.open
 
     def finish(self, ticket, out):
+        assert ticket is self.open
+        self.open = None
         out.copy_(ticket[..., None].expand_as(out))
 
+    def cancel(self, ticket):
+        assert ticket is self.open
+        self.open = None
+        self.ended.append(ticket)
+        if self.broken:
+            raise OSError("the read had failed")
 
-@pytest.mark.parametrize("tp, rank", [(1, 0), (2, 0), (2, 1), (4, 3)])
-def test_tiered_engram(monkeypatch, tp, rank):
-    breaks = []
-    for name, attrs in {"vllm": {}, "vllm.compilation": {}, "vllm.distributed": {
-            "get_tensor_model_parallel_world_size": lambda: tp, "get_tensor_model_parallel_rank": lambda: rank},
-            "vllm.compilation.breakable_cudagraph": {"eager_break_during_capture": lambda fn: breaks.append(fn.__name__) or fn}}.items():
-        monkeypatch.setitem(sys.modules, name, ModuleType(name))
-        vars(sys.modules[name]).update(attrs)
 
-    class Engram(torch.nn.Module):
-        def __init__(self, layout, index, *, prefix):
-            super().__init__()
-            self.embed_tokens = self._create_embedding(layout, index)
-            self.staged_rows = torch.zeros(8, self.embed_tokens.part_n_hash_cols, 4)
+@pytest.fixture
+def engram(monkeypatch):
+    """layer(tp, rank) -> (layer, source, steps) on a minimal copy of vLLM's Engram layer."""
+    def layer(tp=1, rank=0, prefix="language_model.model.layers.0.engram", rows=100):
+        for name, attrs in {"vllm": {}, "vllm.compilation": {}, "vllm.distributed": {
+                "get_tensor_model_parallel_world_size": lambda: tp, "get_tensor_model_parallel_rank": lambda: rank},
+                "vllm.compilation.breakable_cudagraph": {"eager_break_during_capture": lambda fn: breaks.append(fn.__name__) or fn}}.items():
+            monkeypatch.setitem(sys.modules, name, ModuleType(name))
+            vars(sys.modules[name]).update(attrs)
 
-        def embed(self, hash_ids):
-            return self._ready_rows(hash_ids.shape[0])
+        class Engram(torch.nn.Module):
+            def __init__(self, layout, index, *, prefix):
+                super().__init__()
+                self.embed_tokens = self._create_embedding(layout, index)
+                self.staged_rows = torch.zeros(8, self.embed_tokens.part_n_hash_cols, 4)
 
-    layout = SimpleNamespace(num_embeddings=(100,), head_dim=4, max_ngram_size=4, n_heads=2)
-    module = SimpleNamespace(Engram=Engram)
-    source = Source()
-    with dsv41.tiered_engram_layers(module, {source.owner: source}):
-        if tp == 4:
-            with pytest.raises(ValueError, match="6 hash heads for 4 ranks"):
-                module.Engram(layout, 0, prefix="model.layers.0.engram")
-            return
-        layer = module.Engram(layout, 0, prefix="model.layers.0.engram")
-        with pytest.raises(ValueError, match="no Engram source"):
-            module.Engram(layout, 0, prefix="model.layers.7.engram")
-        with pytest.raises(ValueError, match="rows and width"):
-            module.Engram(SimpleNamespace(**{**vars(layout), "num_embeddings": (99,)}), 0, prefix="model.layers.0.engram")
-    assert module.Engram is Engram and not list(layer.parameters())
-    ids = torch.randint(0, 100, (3, 6))
-    with pytest.raises(ValueError, match="no request"):
-        layer.embed(ids)
+            def embed(self, hash_ids):
+                return self._ready_rows(hash_ids.shape[0])
+
+        source, steps, breaks[:] = Source(), dsv41.Steps(), []
+        layout = SimpleNamespace(num_embeddings=(rows,), head_dim=4, max_ngram_size=4, n_heads=2)
+        return dsv41.tiered_engram(Engram, {source.owner: source}, steps)(layout, 0, prefix=prefix), source, steps
+
+    breaks = layer.breaks = []
+    return layer
+
+
+@pytest.mark.parametrize("prefix", ["layers.0.engram", "model.layers.0.engram", "language_model.model.layers.0.engram"])
+@pytest.mark.parametrize("tp, rank", [(1, 0), (2, 0), (2, 1)])
+def test_tiered_engram(engram, tp, rank, prefix):
+    layer, source, steps = engram(tp, rank, prefix)
+    assert not list(layer.parameters()) and steps.layers == [layer]
+    ids, part = torch.randint(0, 100, (3, 6)), 6 // tp
+    steps.begin()
     layer.prepare_embeddings(ids)
-    with pytest.raises(ValueError, match="unread request"):
-        layer.prepare_embeddings(ids)
-    part = 6 // tp
     assert torch.equal(layer.embed(ids)[..., 0], ids[:, rank * part:(rank + 1) * part].float())
-    assert source.heads == (rank * part, part) and breaks == ["prepare_embeddings", "_publish"]
+    assert source.heads == (rank * part, part) and engram.breaks == ["prepare_embeddings", "_publish"]
+
+
+def test_tiered_engram_refuses_another_table(engram):
+    with pytest.raises(ValueError, match="6 hash heads for 4 ranks"):
+        engram(4, 3)
+    with pytest.raises(ValueError, match="no Engram source"):
+        engram(prefix="model.layers.7.engram")
+    with pytest.raises(ValueError, match="rows and width"):
+        engram(rows=99)
+
+
+def test_a_dead_step_leaves_nothing_for_the_next_one(engram):
+    """The next step has as many tokens as the dead one, so a count alone could not tell their rows apart."""
+    layer, source, steps = engram()
+    old, new = torch.zeros(3, 6, dtype=torch.long), torch.randint(1, 100, (3, 6))
+    steps.begin()
+    layer.prepare_embeddings(old)                                    # the step dies before the layer reads its rows
+    steps.begin()
+    assert source.open is None and len(source.ended) == 1
+    with pytest.raises(ValueError, match="no request for 3 tokens of step 2, only 0 of step None"):
+        layer.embed(old)
+    layer.prepare_embeddings(new)
+    assert torch.equal(layer.embed(new)[..., 0], new.float())
+    layer.prepare_embeddings(old)                                    # a second start in one step also ends the first read
+    layer.prepare_embeddings(new)
+    assert torch.equal(layer.embed(new)[..., 0], new.float()) and len(source.ended) == 2
+
+
+@pytest.mark.parametrize("change, match", [("tokens", "no request for 2 tokens of step 1, only 3 of step 1"),
+                                           ("step", "no request for 3 tokens of step 2, only 3 of step 1")])
+def test_rows_of_another_request_are_ended_and_refused(engram, change, match):
+    layer, source, steps = engram()
+    ids = torch.randint(0, 100, (3, 6))
+    steps.begin()
     layer.prepare_embeddings(ids)
-    with pytest.raises(ValueError, match="no request for 2"):
-        layer.embed(ids[:2])
+    if change == "step":
+        steps.number += 1                                            # a replay whose start was lost
+    source.broken = True                                             # the reads have ended, so their error blocks nothing
+    with pytest.raises(ValueError, match=match):
+        layer.embed(ids[:2] if change == "tokens" else ids)
+    assert source.open is None and layer._ticket is None
+    layer.prepare_embeddings(ids)
+    assert torch.equal(layer.embed(ids)[..., 0], ids.float())
+
+
+def test_the_model_state_opens_each_step():
+    calls, steps = [], dsv41.Steps()
+
+    class State:
+        def prepare_inputs(self, batch, requests):
+            return calls.append(("inputs", steps.number)) or {"x": batch}
+
+        def prepare_dummy_inputs(self, num_reqs, num_tokens):
+            return calls.append(("dummy", steps.number)) or {}
+
+    state = dsv41.step_state(State, steps)()
+    assert state.prepare_inputs(1, 2) == {"x": 1} and state.prepare_dummy_inputs(1, num_tokens=2) == {} and state.prepare_inputs(1, 2)
+    assert calls == [("inputs", 1), ("dummy", 2), ("inputs", 3)]     # the step is open before vLLM prepares its inputs

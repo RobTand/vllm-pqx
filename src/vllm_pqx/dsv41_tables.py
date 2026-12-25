@@ -119,6 +119,9 @@ class FileRowSource:
                     f"{self.owner}: row IDs do not belong to the hash heads {heads.start}:{heads.stop}")
         return self.table.start(ids.masked_fill(dead, 0)), dead if bool(dead.any()) else None, heads
 
+    def cancel(self, ticket):
+        self.table.cancel(ticket[0])
+
     def finish(self, ticket, out):
         read, dead, heads = ticket
         rows = self.table.decode(self.table.finish(read), out.dtype, heads).view(out.shape)

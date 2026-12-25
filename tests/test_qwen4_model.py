@@ -314,6 +314,8 @@ def test_register_wires_qwen4_cuda_and_rocm_aliases(runtime, monkeypatch):
         ("Qwen4ExpForConditionalGeneration", "vllm_pqx.qwen4_model:PqxQwen4ExpForConditionalGeneration"),
         ("Qwen4ExpForCausalLM", "vllm_pqx.qwen4_model:PqxQwen4ExpForCausalLM"),
         ("Qwen4ExpMTP", "vllm_pqx.qwen4_model:PqxQwen4ExpMTP"),
+        ("DeepseekV41ForCausalLM", "vllm_pqx.dsv41_model:PqxDeepseekV41ForCausalLM"),
+        ("DeepseekV41ForConditionalGeneration", "vllm_pqx.dsv41_model:PqxDeepseekV41ForCausalLM"),
     ]
 
 

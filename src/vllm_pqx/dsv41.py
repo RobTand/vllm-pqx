@@ -1,6 +1,6 @@
 """DeepSeek-V4.1 on the vLLM model: the names of its fixed tensors, and Engram rows from a tiered source."""
 
-from contextlib import contextmanager
+import logging
 from typing import Protocol
 
 import torch
@@ -8,6 +8,8 @@ from torch import nn
 
 from .spec import AuxiliaryGroupSpec, AuxiliaryTensorSpec, register_model_auxiliary
 from .spec_ext import require
+
+logger = logging.getLogger(__name__)
 
 
 def auxiliary_groups(text):
@@ -24,9 +26,9 @@ def auxiliary_groups(text):
 
 
 class EngramRowSource(Protocol):
-    """One Engram table behind any tier (resident, NVMe, RDMA). WS-A implements it and owns the identity of the table bytes."""
+    """One Engram table behind any tier. dsv41_tables.FileRowSource implements it and owns the identity of the table bytes."""
 
-    owner: str                                                       # the exact checkpoint owner, `layers.1.engram.embed_tokens`
+    owner: str                                                       # the exact owner, `layers.1.engram.embed_tokens`
     rows: int
     dim: int
 
@@ -36,6 +38,26 @@ class EngramRowSource(Protocol):
 
     def finish(self, ticket: object, out: torch.Tensor) -> None:
         """Publish the rows of the ticket as BF16 [T, heads, dim] into out, in stream order, or raise."""
+
+    def cancel(self, ticket: object) -> None:
+        """End the read of a ticket that nobody will finish."""
+
+
+class Steps:
+    """The step that the engine runs. The model state opens it before each forward pass, outside of every graph, so a read
+    that an earlier step left is ended there, and no layer can publish rows of another step."""
+
+    def __init__(self):
+        self.number, self.layers = 0, []
+
+    def begin(self):
+        self.number += 1
+        self.abandon()
+
+    def abandon(self):
+        """End every read that a failed or cancelled step has started."""
+        for layer in self.layers:
+            layer.abandon()
 
 
 class TieredTable(nn.Module):
@@ -55,16 +77,18 @@ class TieredTable(nn.Module):
         self.head_start = get_tensor_model_parallel_rank() * self.part_n_hash_cols
 
 
-def tiered_engram(base, sources):
+def tiered_engram(base, sources, steps):
     """A subclass of the vLLM Engram layer that reads each table from sources[owner]. It keeps wkv, the gates and the staging buffer.
     In a breakable graph both file steps run between the segments. In a full graph the source refuses."""
     from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 
     class TieredEngram(base):
         def __init__(self, *args, prefix, **kwargs):
-            self.__dict__["_owner"] = prefix.removeprefix("model.") + ".embed_tokens"
+            # The owner is the artifact's name of the table: no model or wrapper prefix.
+            self.__dict__["_owner"] = prefix[prefix.rindex("layers."):] + ".embed_tokens"
             super().__init__(*args, prefix=prefix, **kwargs)
-            self._ticket = None
+            self._ticket = None                                      # (step, tokens, ticket of the source)
+            steps.layers.append(self)
 
         def _create_embedding(self, layout, layer_hash_index):
             source = sources.get(self._owner)
@@ -73,18 +97,30 @@ def tiered_engram(base, sources):
                     f"{self._owner} source has {(source.rows, source.dim)} rows and width")
             return TieredTable(source, (layout.max_ngram_size - 1) * layout.n_heads)
 
+        def abandon(self):
+            """End the open read, if there is one. Its slabs are free afterwards and its late bytes reach no one."""
+            ticket, self._ticket = self._ticket, None
+            if ticket is not None:
+                try:
+                    self.embed_tokens.source.cancel(ticket[2])
+                except Exception as exc:                              # the reads have ended, and nobody waits for their rows
+                    logger.warning("%s: an abandoned read had failed: %s", self._owner, exc)
+
         @eager_break_during_capture
         def prepare_embeddings(self, hash_ids):
-            require(self._ticket is None, f"{self._owner} has an unread request")
+            self.abandon()
             table = self.embed_tokens
             part = hash_ids[:, table.head_start:table.head_start + table.part_n_hash_cols]
-            self._ticket = len(part), table.source.start(part, table.head_start)
+            self._ticket = steps.number, len(part), table.source.start(part, table.head_start)
 
         @eager_break_during_capture
         def _publish(self, out):
-            ticket, self._ticket = self._ticket, None
-            require(ticket is not None and ticket[0] == len(out), f"{self._owner} has no request for {len(out)} tokens")
-            self.embed_tokens.source.finish(ticket[1], out)
+            step, tokens, ticket = self._ticket or (None, 0, None)
+            if (step, tokens) != (steps.number, len(out)):
+                self.abandon()
+                raise ValueError(f"{self._owner} has no request for {len(out)} tokens of step {steps.number}, only {tokens} of step {step}")
+            self._ticket = None
+            self.embed_tokens.source.finish(ticket, out)
 
         def _ready_rows(self, num_tokens):
             self._publish(out := self.staged_rows[:num_tokens])
@@ -93,15 +129,19 @@ def tiered_engram(base, sources):
     return TieredEngram
 
 
-@contextmanager
-def tiered_engram_layers(model_module, sources):
-    """Build the model inside this context: its Engram layers then read their tables from `sources`."""
-    base = model_module.Engram
-    model_module.Engram = tiered_engram(base, sources)
-    try:
-        yield
-    finally:
-        model_module.Engram = base
+def step_state(base, steps):
+    """The model state of vLLM's runner, which opens a step before each forward pass and before each capture."""
+
+    class PqxModelState(base):
+        def prepare_inputs(self, *args, **kwargs):
+            steps.begin()
+            return super().prepare_inputs(*args, **kwargs)
+
+        def prepare_dummy_inputs(self, *args, **kwargs):
+            steps.begin()
+            return super().prepare_dummy_inputs(*args, **kwargs)
+
+    return PqxModelState
 
 
 register_model_auxiliary("deepseek_v41", auxiliary_groups)

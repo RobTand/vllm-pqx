@@ -17,6 +17,8 @@ PLE_MODE_ENV = "PQX_PLE_MODE"
 MODES = ("auto", "resident", "streaming")
 EMBED_MODE_ENV = "PQX_EMBED_MODE"
 EMBED_MODES = ("auto", "resident", "host_ram", "nvme", "rdma")
+ENGRAM_MODE_ENV = "PQX_ENGRAM_MODE"
+ENGRAM_MODES = ("nvme", "rdma")  # A file tier in every case: 202.76 GB of tables fit in no Spark.
 PLE_SOURCE_ENV = "PQX_PLE_SOURCE"
 PLE_SOURCES = ("auto", "file", "pinned_ram", "rdma", "device")
 STREAMING_SOURCES = {"file": "fd_pread", "pinned_ram": "pinned_host", "rdma": "rdma"}  # Source -> transport.
@@ -68,6 +70,10 @@ def check_ple_source(mode, source):
 
 def parse_embed_mode(raw) -> Literal["auto", "resident", "host_ram", "nvme", "rdma"]:
     return _choice(EMBED_MODE_ENV, EMBED_MODES, raw)
+
+
+def parse_engram_mode(raw) -> Literal["nvme", "rdma"]:
+    return _choice(ENGRAM_MODE_ENV, ENGRAM_MODES, raw)
 
 
 def parse_allow_cudagraph(raw) -> bool:
