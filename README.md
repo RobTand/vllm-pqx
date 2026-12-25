@@ -135,6 +135,13 @@ Optional environment overrides:
 through one open descriptor, and `--load-format pqx` reads the weights from those same descriptors. A pinned release
 refuses every other load format.
 
+### KV cache files
+
+`vllm_pqx.kv_store` keeps KV blocks of a pinned release in files on local NVMe or an NFS-over-RDMA mount. It is off by
+default and is useful when many prompts share long prefixes. It needs an integrated GPU with `--kv-cache-host-pinned`.
+The module docstring has the full command. `vllm_pqx.nixl_fabric` selects the RDMA port that reaches a named peer for
+vLLM's `NixlConnector`.
+
 ## Stacked linear layers
 
 Set `layer.pqx_stacked_spec` or use `register_stacked_linear` from
