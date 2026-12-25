@@ -217,7 +217,45 @@ def test_urtq1_schema_constrains_stored_tensors_and_marker(tmp_path):
         {"proj.urtq1": {"dtype": "I32", "shape": [1], "n_bytes": 4}},
         {"proj.urtq1": {"dtype": "I32", "shape": [], "n_bytes": 8}},
         {"proj.urtq1": {"dtype": "I32", "shape": [], "n_bytes": 4, "extra": 1}},
+        {"proj.weight": {"dtype": "BF16", "shape": [16, 32], "n_bytes": 1024}},
     )
     for stored in bad_stored:
         bad = base | {"tensor_storage": {"proj": dict(desc, stored_tensors=stored)}}
-        assert not validator.is_valid(bad), f"expected schema rejection for stored_tensors={stored!r}"
+        assert not validator.is_valid(bad), f"expected schema rejection for tensor_storage stored_tensors={stored!r}"
+
+    # leaf_overrides must enforce the exact same .urtq1 marker and stored_tensors constraints
+    # both when quant_format="urtq1" is explicit on the override and when inherited from leaf_defaults.
+    default = {key: value for key, value in desc.items() if key != "bits_per_weight"}
+    checkpoint(tmp_path, payload("proj"), {"proj": {"bits_per_weight": 6.5}}, defaults=default)
+    ov_base = json.loads((tmp_path / "quantization_config.json").read_text())
+    validator.validate(ov_base)
+
+    for marker_dtype in ("I32", "torch.int32"):
+        valid_marker = {"proj.urtq1": {"dtype": marker_dtype, "shape": [], "n_bytes": 4}}
+        validator.validate(ov_base | {"leaf_overrides": {"proj": {"bits_per_weight": 6.5, "stored_tensors": valid_marker}}})
+        validator.validate(ov_base | {"leaf_overrides": {"proj": {
+            "quant_format": "urtq1", "bits_per_weight": 6.5, "stored_tensors": valid_marker,
+        }}})
+
+    # Non-URTQ1 leaf override (e.g., bf16 weight) remains valid under URTQ1 leaf_defaults.
+    validator.validate(ov_base | {"leaf_overrides": {"norm": {
+        "quant_format": "bf16",
+        "stored_tensors": {"norm.weight": {"dtype": "BF16", "shape": [16], "n_bytes": 32}},
+    }}})
+
+    for stored in bad_stored:
+        # Inherited quant_format="urtq1" from leaf_defaults:
+        bad_inherited = ov_base | {"leaf_overrides": {"proj": {"bits_per_weight": 6.5, "stored_tensors": stored}}}
+        assert not validator.is_valid(bad_inherited), f"expected inherited leaf_overrides rejection for {stored!r}"
+        # Explicit quant_format="urtq1" on the override:
+        bad_explicit = ov_base | {
+            "leaf_defaults": {"quant_format": "bf16"},
+            "leaf_overrides": {"proj": {"quant_format": "urtq1", "bits_per_weight": 6.5, "stored_tensors": stored}},
+        }
+        assert not validator.is_valid(bad_explicit), f"expected explicit leaf_overrides rejection for {stored!r}"
+    # Even on a non-URTQ1 override, a malformed .urtq1 marker descriptor is rejected.
+    bad_marker_other = ov_base | {"leaf_overrides": {"norm": {
+        "quant_format": "bf16",
+        "stored_tensors": {"norm.urtq1": {"dtype": "F32", "shape": [], "n_bytes": 4}},
+    }}}
+    assert not validator.is_valid(bad_marker_other)

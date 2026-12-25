@@ -699,10 +699,10 @@ class PqxConfig(QuantizationConfig):
             self._verify_model(model)
 
     def _verify_model(self, model):
-        by_id, params, child_mappers = {}, set(), []
-        buffers = {name for name, _ in model.named_buffers(remove_duplicate=False)}
+        by_id, params, child_mappers = {}, {}, []
+        buffers = dict(model.named_buffers(remove_duplicate=False))
         for name, param in model.named_parameters(remove_duplicate=False):
-            params.add(name)
+            params[name] = param
             if param.numel() > 0:
                 by_id.setdefault(id(param), []).append(name)
         for prefix, module in model.named_modules():
@@ -723,7 +723,7 @@ class PqxConfig(QuantizationConfig):
                             return target
             return direct
 
-        expected, missing, seen_targets = set(), [], {}
+        expected, missing, seen_targets, seen_obj_ids = set(), [], {}, {}
         for name, leaf in self.checkpoint.leaves.items():
             if name in self._excluded_leaves:
                 continue
@@ -737,6 +737,15 @@ class PqxConfig(QuantizationConfig):
                 if prev is not None and not (key in self._stacked_raw and prev in self._stacked_raw):
                     raise ValueError(f"duplicate model destination {target} for {prev} and {key}")
                 seen_targets[dest_id] = key
+                obj = targets.get(target)
+                if obj is not None:
+                    obj_key = (buffer, id(obj))
+                    prev_obj = seen_obj_ids.get(obj_key)
+                    if prev_obj is not None and not (key in self._stacked_raw and prev_obj[0] in self._stacked_raw):
+                        raise ValueError(
+                            f"duplicate model destination {target} (aliases {prev_obj[1]}) for {prev_obj[0]} and {key}"
+                        )
+                    seen_obj_ids[obj_key] = (key, target)
                 if not buffer:
                     expected.add(target)
                 if target not in targets and (buffer or key in self._stacked_raw or not claimed):
@@ -749,6 +758,7 @@ class PqxConfig(QuantizationConfig):
     def _is_stripped_excluded(self, prefix):
         return (bool(self._excluded_components)
                 and prefix not in self._excluded_leaves
+                and not any(in_component(n, prefix) for n in self._excluded_leaves)
                 and any(in_component(prefix, c) for c in self._excluded_components))
 
     def get_quant_method(self, layer, prefix):
@@ -847,11 +857,17 @@ class PqxConfig(QuantizationConfig):
         if not isinstance(layer, RoutedExperts):
             return None
         group = self._expert_group(prefix)
+        partial_excluded = [c for c in self._excluded_components if c != prefix and in_component(c, prefix)]
         if not group:
-            if self._is_stripped_excluded(prefix):
+            if not partial_excluded and self._is_stripped_excluded(prefix):
                 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
                 return UnquantizedFusedMoEMethod(layer.moe_config)
             raise ValueError(f"{prefix} missing checkpoint expert leaves")
+        if partial_excluded:
+            raise ValueError(f"{prefix} partial exclusion on expert group {partial_excluded}")
+        excluded_in_group = [n for n in group if n in self._excluded_leaves]
+        if excluded_in_group and len(excluded_in_group) < len(group):
+            raise ValueError(f"{prefix} partial exclusion on expert group {excluded_in_group}")
         if any(s.is_ring_embedding for s in group.values()):
             raise NotImplementedError(f"{prefix} ring embedding cannot serve an expert")
         has_native = any(s.quant_format in NATIVE_FORMATS for s in group.values())

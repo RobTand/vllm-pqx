@@ -697,7 +697,7 @@ def _host_ram_embedding(embed, *, copy=True, target_device=None, device_provider
         if input_ids.device.type == "cuda":
             require(input_ids.device == dest, "host_ram embed_tokens input_ids device mismatch")
             return ops.host_ram_embedding_forward(input_ids, w, owner=embed)
-        if ops._capturing_device(dest) or torch.compiler.is_compiling():
+        if torch.compiler.is_compiling() or ops._capturing_device(dest):
             raise RuntimeError(
                 "host_ram embed_tokens refuses CPU input_ids during CUDA/HIP graph capture or torch.compile"
             )

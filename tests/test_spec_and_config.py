@@ -2273,18 +2273,135 @@ def test_host_ram_embedding_uva_shared_slices_canary_capture_and_compiled_guard(
     assert mod.weight is param and mod.weight.data_ptr() != bound_ptr
     assert mod._pqx_uva_weight_cache.detached.data_ptr() == bound_ptr
 
-    # Frozen eager call refuses mutated storage.
+    # Frozen eager call refuses mutated storage, and invalidate refuses clearing frozen binding without allow_frozen=True.
     with pytest.raises(RuntimeError, match="binding is frozen"):
         ops.host_ram_embedding_forward(ids, mod.weight, owner=mod)
+    with pytest.raises(RuntimeError, match="allow_frozen=True"):
+        ops.invalidate_host_ram_uva_view(mod)
+    assert mod._pqx_uva_weight_cache is not None
+    ops.invalidate_host_ram_uva_view(mod, allow_frozen=True)
+    assert mod._pqx_uva_weight_cache is None
 
-    # Compiled call with real Parameter OR FakeTensor stand-in refuses mutated storage.
-    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    with pytest.raises(ValueError, match="storage changed"):
-        ops.host_ram_embedding_forward(ids, mod.weight, owner=mod)
-    fake_w = types.SimpleNamespace(is_meta=False, shape=mod.weight.shape, dtype=mod.weight.dtype)
-    monkeypatch.setattr(ops, "_is_fake_tensor", lambda t: t is fake_w)
-    with pytest.raises(ValueError, match="storage changed"):
-        ops.host_ram_embedding_forward(ids, fake_w, owner=mod)
+
+def test_host_ram_embedding_torch_compile_fullgraph_and_swap_rejection(runtime, monkeypatch):
+    import torch
+    from vllm_pqx import ops
+
+    # Register pqx_uva_embedding on a test-owned vllm custom-op library with a CPU gather double
+    # so real torch.compile(fullgraph=True) traces host_ram_embedding_forward with zero mocks of is_compiling.
+    lib = torch.library.Library("vllm", "FRAGMENT")
+
+    def _cpu_uva_embed(ids: torch.Tensor, w_uva: torch.Tensor, binding_id: str = "") -> torch.Tensor:
+        if binding_id:
+            ops._verify_uva_binding(binding_id)
+        flat = ids.reshape(-1).resolve_neg().resolve_conj()
+        v, d = w_uva.shape
+        out = torch.zeros((flat.numel(), d), dtype=w_uva.dtype, device=ids.device)
+        in_bounds = (flat >= 0) & (flat < v)
+        if in_bounds.any():
+            out[in_bounds] = w_uva.index_select(0, flat[in_bounds].long())
+        return out.reshape(*ids.shape, d)
+
+    def _op(name, fn, mutates_args, fake_impl):
+        lib.define(name + torch.library.infer_schema(fn, mutates_args=mutates_args))
+        impl_fn = _cpu_uva_embed if name == "pqx_uva_embedding" else fn
+        lib.impl(name, impl_fn, "CPU")
+        lib._register_fake(name, fake_impl)
+
+    runtime.module("vllm.utils.torch_utils", direct_register_custom_op=_op)
+    ops.register_custom_ops()
+
+    def _bind_cpu_entry(mod, *, freeze=True):
+        w = mod.weight
+        dev = torch.device("cpu")
+        key, storage = ops._uva_cache_key(w, dev)
+        bid = f"uva:{next(ops._UVA_BINDING_COUNTER)}"
+        entry = ops._UvaCacheEntry(
+            key=key,
+            view=w.detach().clone(),
+            detached=w.detach(),
+            storage=storage,
+            storage_cdata=getattr(storage, "_cdata", None),
+            param_ref=ops.weakref.ref(w),
+            owner_ref=ops.weakref.ref(mod),
+            weight_attr="weight",
+            binding_id=bid,
+            frozen=freeze,
+        )
+        mod._pqx_uva_weight_cache = entry
+        ops._register_uva_binding(entry)
+        return entry
+
+    try:
+        w_a = torch.arange(8 * 16, dtype=torch.bfloat16).reshape(8, 16).contiguous()
+        w_b = (torch.arange(8 * 16, dtype=torch.bfloat16) + 500).reshape(8, 16).contiguous()
+        ids = torch.tensor([0, 3, 7], dtype=torch.int64)
+
+        # 1. Real torch.compile(fullgraph=True) succeeds with ZERO graph breaks and 1 pqx_uva_embedding FX node.
+        mod = torch.nn.Module()
+        mod.register_parameter("weight", torch.nn.Parameter(w_a.clone(), requires_grad=False))
+        _bind_cpu_entry(mod, freeze=True)
+        graphs = []
+
+        def _backend(gm, inputs):
+            graphs.append(gm.graph)
+            return gm.forward
+
+        compiled = torch.compile(
+            lambda x: ops.host_ram_embedding_forward(x, mod.weight, owner=mod),
+            backend=_backend,
+            fullgraph=True,
+        )
+        out = compiled(ids)
+        assert torch.equal(out, w_a.index_select(0, ids))
+        calls = [str(n.target) for g in graphs for n in g.nodes if n.op == "call_function"]
+        assert len(graphs) == 1
+        assert sum("pqx_uva_embedding" in c for c in calls) == 1
+
+        # 2. Post-compile in-place weight.data swap (same Parameter identity) fails closed on next call!
+        mod.weight.data = w_b.clone()
+        with pytest.raises(ValueError, match="storage changed"):
+            compiled(ids)
+
+        # 3. Post-compile explicit frozen teardown invalidation also fails closed on BOTH
+        #    guardless compiled FX graph execution (vLLM graph-replay path) and Dynamo re-entry!
+        mod_inv = torch.nn.Module()
+        mod_inv.register_parameter("weight", torch.nn.Parameter(w_a.clone(), requires_grad=False))
+        entry_inv = _bind_cpu_entry(mod_inv, freeze=True)
+        captured_fms = []
+
+        def _capture_backend(gm, inputs):
+            captured_fms.append((gm, tuple(inputs)))
+            return gm.forward
+
+        compiled_inv = torch.compile(
+            lambda x: ops.host_ram_embedding_forward(x, mod_inv.weight, owner=mod_inv),
+            backend=_capture_backend,
+            fullgraph=True,
+        )
+        assert torch.equal(compiled_inv(ids), w_a.index_select(0, ids))
+        assert len(captured_fms) == 1
+        ops.invalidate_host_ram_uva_view(mod_inv, allow_frozen=True)
+        with pytest.raises(ValueError, match="missing or invalidated"):
+            captured_fms[0][0](ids, entry_inv.view)
+        with pytest.raises(Exception, match="requires pre-bound UVA view|missing or invalidated"):
+            compiled_inv(ids)
+
+        # 4. Pre-compile in-place weight.data swap is caught during torch.compile(fullgraph=True) tracing!
+        mod_pre = torch.nn.Module()
+        mod_pre.register_parameter("weight", torch.nn.Parameter(w_a.clone(), requires_grad=False))
+        _bind_cpu_entry(mod_pre, freeze=True)
+        mod_pre.weight.data = w_b.clone()
+        compiled_pre = torch.compile(
+            lambda x: ops.host_ram_embedding_forward(x, mod_pre.weight, owner=mod_pre),
+            backend=_backend,
+            fullgraph=True,
+        )
+        with pytest.raises(Exception, match="storage changed"):
+            compiled_pre(ids)
+    finally:
+        torch._dynamo.reset()
+        lib._destroy()
 
 
 def test_pqx_uva_embedding_normalizes_lazy_neg_view_ids(monkeypatch):
@@ -2416,3 +2533,82 @@ def test_partial_exclusion_on_fused_linear_fails_closed(runtime, tmp_path):
         cfg3.get_quant_method(runtime.linear.MergedColumnParallelLinear(), "vision_encoder.blocks.0.gate_up_proj"),
         runtime.linear.UnquantizedLinearMethod,
     )
+
+
+def test_verify_model_rejects_aliased_parameter_and_buffer_destinations(runtime, tmp_path):
+    import torch
+
+    # Two distinct parameter names aliasing the SAME nn.Parameter object fail closed unless stacked_raw.
+    p_dir = tmp_path / "alias_param"
+    p_dir.mkdir()
+    cfg = configured(runtime, write(p_dir, dense() | {
+        "a.weight": ("BF16", [4], bytes(8)),
+        "b.weight": ("BF16", [4], bytes(8)),
+    }))
+    cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
+    shared_param = torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
+    model = torch.nn.Module()
+    model.a = torch.nn.Module()
+    model.b = torch.nn.Module()
+    model.a.register_parameter("weight", shared_param)
+    model.b.register_parameter("weight", shared_param)
+    with pytest.raises(ValueError, match="duplicate model destination b.weight \\(aliases a.weight\\)"):
+        cfg.verify_complete_consumption(model)
+
+    # Two distinct buffer names aliasing the SAME buffer tensor also fail closed.
+    b_dir = tmp_path / "alias_buf"
+    b_dir.mkdir()
+    cfg_b = configured(runtime, write(b_dir, dense() | {
+        "a.weight": ("BF16", [4], bytes(8)),
+        "a.e_score_correction_bias": ("BF16", [4], bytes(8)),
+        "b.weight": ("BF16", [4], bytes(8)),
+        "b.e_score_correction_bias": ("BF16", [4], bytes(8)),
+    }))
+    cfg_b.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
+    cfg_b._buffer_keys.update(("a.e_score_correction_bias", "b.e_score_correction_bias"))
+    shared_buf = torch.zeros(4, dtype=torch.bfloat16)
+    model_b = torch.nn.Module()
+    model_b.a = torch.nn.Module()
+    model_b.b = torch.nn.Module()
+    model_b.a.register_parameter("weight", torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16)))
+    model_b.b.register_parameter("weight", torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16)))
+    model_b.a.register_buffer("e_score_correction_bias", shared_buf)
+    model_b.b.register_buffer("e_score_correction_bias", shared_buf)
+    with pytest.raises(
+        ValueError,
+        match="duplicate model destination b.e_score_correction_bias \\(aliases a.e_score_correction_bias\\)",
+    ):
+        cfg_b.verify_complete_consumption(model_b)
+
+
+def test_partial_exclusion_on_expert_group_fails_closed(runtime, tmp_path):
+    # Case 1: expert 0 excluded & stripped, expert 1 present (unquantized) -> fails closed!
+    r1 = tmp_path / "exp_partial_stripped"
+    r1.mkdir()
+    write(r1, dense() | {
+        "model.layers.0.mlp.experts.1.gate_proj.weight": ("BF16", [4, 4], bytes(32)),
+        "model.layers.0.mlp.experts.1.up_proj.weight": ("BF16", [4, 4], bytes(32)),
+        "model.layers.0.mlp.experts.1.down_proj.weight": ("BF16", [4, 4], bytes(32)),
+    }, changes=dict(excluded_components=["model.layers.0.mlp.experts.0"]))
+    cfg1 = configured(runtime, r1)
+    with pytest.raises(ValueError, match="partial exclusion on expert group"):
+        cfg1.get_quant_method(runtime.experts(), "model.layers.0.mlp.experts")
+
+    # Case 2: expert 0 excluded (present in checkpoint) & expert 1 active -> fails closed!
+    r2 = tmp_path / "exp_partial_unstripped"
+    r2.mkdir()
+    write(r2, dense() | {
+        "model.layers.0.mlp.experts.0.gate_proj.weight": ("BF16", [4, 4], bytes(32)),
+        "model.layers.0.mlp.experts.1.gate_proj.weight": ("BF16", [4, 4], bytes(32)),
+    }, changes=dict(excluded_components=["model.layers.0.mlp.experts.0"]))
+    cfg2 = configured(runtime, r2)
+    with pytest.raises(ValueError, match="partial exclusion on expert group"):
+        cfg2.get_quant_method(runtime.experts(), "model.layers.0.mlp.experts")
+
+    # Case 3: whole parent component excluded & all expert leaves stripped -> unquantized fallback allowed.
+    r3 = tmp_path / "exp_whole_excluded"
+    r3.mkdir()
+    write(r3, dense(), changes=dict(excluded_components=["model.vision_tower"]))
+    cfg3 = configured(runtime, r3)
+    method = cfg3.get_quant_method(runtime.experts(), "model.vision_tower.layers.0.mlp.experts")
+    assert method[0] == "plain"

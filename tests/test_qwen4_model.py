@@ -567,12 +567,17 @@ def test_qwen4_host_ram_defers_uva_canary_until_post_load_and_refuses_cpu_ids_in
     assert torch.equal(bind_snapshots[0][0], loaded)
     assert bind_snapshots[0][1] == dev0 and bind_snapshots[0][2] is True
 
-    # 3. Forward refuses CPU input_ids during CUDA/HIP graph capture or torch.compile.
+    # 3. Forward refuses CPU input_ids during CUDA/HIP graph capture or real torch.compile(fullgraph=True).
     cpu_ids = torch.tensor([0, 3], dtype=torch.int64)
     monkeypatch.setattr(ops, "_capturing_device", lambda d: True)
     with pytest.raises(RuntimeError, match="refuses CPU input_ids"):
         embed(cpu_ids)
     monkeypatch.setattr(ops, "_capturing_device", lambda d: False)
-    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    with pytest.raises(RuntimeError, match="refuses CPU input_ids"):
-        embed(cpu_ids)
+    # Restore real torch.cuda.is_available so TorchDynamo does not probe CUDA on CPU-only torch builds.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    try:
+        compiled_embed = torch.compile(lambda x: embed(x), backend="eager", fullgraph=True)
+        with pytest.raises(Exception, match="refuses CPU input_ids"):
+            compiled_embed(cpu_ids)
+    finally:
+        torch._dynamo.reset()

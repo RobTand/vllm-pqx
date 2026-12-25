@@ -1163,10 +1163,32 @@ def test_runtime_contract_declares_v2_activation_precision():
     assert ap["native_targets"]["gfx1201"] == ("bf16", "fp8_e4m3", "int8", "iu4")
 
 
+def _parse_pyproject_project_fallback(text: str) -> dict:
+    import ast
+    import re
+
+    section = re.search(r"(?ms)^\[project\]\s*\n(.*?)(?:^\[|\Z)", text)
+    assert section is not None, "[project] section missing from pyproject.toml"
+    body = section.group(1)
+    ver_match = re.search(r'(?m)^version\s*=\s*("[^"]*"|\'[^\']*\')', body)
+    deps_match = re.search(r"(?ms)^dependencies\s*=\s*(\[.*?\])", body)
+    assert ver_match is not None and deps_match is not None
+    return {
+        "version": ast.literal_eval(ver_match.group(1)),
+        "dependencies": ast.literal_eval(deps_match.group(1)),
+    }
+
+
 def test_pyproject_version_and_pqx_ext_urtq1_dependency():
     from pathlib import Path
-    import tomllib
 
-    project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())["project"]
-    assert project["version"] == "0.3.0"
-    assert any(dep.startswith("pqx-ext>=0.4.0,") for dep in project["dependencies"])
+    text = (Path(__file__).parents[1] / "pyproject.toml").read_text()
+    try:
+        import tomllib
+        project = tomllib.loads(text)["project"]
+    except ModuleNotFoundError:
+        project = _parse_pyproject_project_fallback(text)
+    fallback_project = _parse_pyproject_project_fallback(text)
+    for parsed in (project, fallback_project):
+        assert parsed["version"] == "0.3.0"
+        assert any(dep.startswith("pqx-ext>=0.4.0,") for dep in parsed["dependencies"])

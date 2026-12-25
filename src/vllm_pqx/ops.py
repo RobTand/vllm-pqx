@@ -154,11 +154,15 @@ def _get_uva_embed_kernel():
     return _UVA_EMBED_KERNEL
 
 
-def _uva_embedding_fake(ids: Tensor, w_uva: Tensor) -> Tensor:
+def _uva_embedding_fake(ids: Tensor, w_uva: Tensor, binding_id: str = "") -> Tensor:
+    if binding_id:
+        _verify_uva_binding(binding_id)
     return ids.new_empty((*ids.shape, w_uva.shape[1]), dtype=w_uva.dtype)
 
 
-def pqx_uva_embedding(ids: Tensor, w_uva: Tensor) -> Tensor:
+def pqx_uva_embedding(ids: Tensor, w_uva: Tensor, binding_id: str = "") -> Tensor:
+    if binding_id:
+        _verify_uva_binding(binding_id)
     require(ids.is_cuda and w_uva.is_cuda,
             "pqx_uva_embedding requires accelerator ids and UVA-mapped weight tensor (no CPU-sync fallback)")
     require(ids.device == w_uva.device,
@@ -185,7 +189,9 @@ def pqx_uva_embedding(ids: Tensor, w_uva: Tensor) -> Tensor:
     return out.reshape(*orig_shape, hidden_size)
 
 
-_UVA_CACHE_LOCK = threading.Lock()
+_UVA_CACHE_LOCK = threading.RLock()
+_UVA_BINDING_COUNTER = itertools.count(1)
+_UVA_BINDING_REGISTRY: dict[str, weakref.ref] = {}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -196,7 +202,70 @@ class _UvaCacheEntry:
     storage: object
     storage_cdata: object
     param_ref: object
+    owner_ref: object
+    weight_attr: Optional[str]
+    binding_id: str
     frozen: bool = False
+
+
+def _register_uva_binding(entry: _UvaCacheEntry) -> None:
+    bid = entry.binding_id
+
+    def _cleanup(dead_ref, key=bid):
+        with _UVA_CACHE_LOCK:
+            if _UVA_BINDING_REGISTRY.get(key) is dead_ref:
+                _UVA_BINDING_REGISTRY.pop(key, None)
+
+    ref = weakref.ref(entry, _cleanup)
+    with _UVA_CACHE_LOCK:
+        _UVA_BINDING_REGISTRY[bid] = ref
+
+
+def _unregister_uva_binding(binding_id: str) -> None:
+    if not binding_id:
+        return
+    with _UVA_CACHE_LOCK:
+        _UVA_BINDING_REGISTRY.pop(binding_id, None)
+
+
+def _verify_uva_binding(binding_id: str) -> None:
+    with _UVA_CACHE_LOCK:
+        ref = _UVA_BINDING_REGISTRY.get(binding_id)
+        entry = ref() if ref is not None else None
+    require(entry is not None, "host_ram embed_tokens UVA binding is missing or invalidated")
+    c_key = entry.key
+    c_storage = entry.storage
+    require(
+        int(entry.detached.data_ptr()) == c_key[0]
+        and int(c_storage.data_ptr()) == c_key[5]
+        and int(c_storage.nbytes()) == c_key[3],
+        "host_ram embed_tokens retained storage changed since UVA view binding",
+    )
+    live_owner = entry.owner_ref() if entry.owner_ref is not None else None
+    if live_owner is not None:
+        with _UVA_CACHE_LOCK:
+            cur_cached = getattr(live_owner, "_pqx_uva_weight_cache", None)
+        require(cur_cached is entry, "host_ram embed_tokens UVA binding was replaced or invalidated")
+        if entry.weight_attr is not None:
+            owner_weight = getattr(live_owner, entry.weight_attr, None)
+            require(
+                isinstance(owner_weight, torch.Tensor)
+                and not owner_weight.is_meta
+                and not _is_fake_tensor(owner_weight),
+                "host_ram embed_tokens storage changed since UVA view binding",
+            )
+            cur_key, cur_storage = _uva_cache_key(owner_weight, c_key[6])
+            require(
+                _uva_cache_matches(entry, cur_key, cur_storage),
+                "host_ram embed_tokens storage changed since UVA view binding",
+            )
+    live_weight = entry.param_ref() if entry.param_ref is not None else None
+    if isinstance(live_weight, torch.Tensor) and not live_weight.is_meta and not _is_fake_tensor(live_weight):
+        cur_key, cur_storage = _uva_cache_key(live_weight, c_key[6])
+        require(
+            _uva_cache_matches(entry, cur_key, cur_storage),
+            "host_ram embed_tokens storage changed since UVA view binding",
+        )
 
 
 def _make_canary_ids(rows, dev: torch.device) -> Tensor:
@@ -230,10 +299,17 @@ def _uva_cache_matches(entry: _UvaCacheEntry, key: tuple, storage) -> bool:
     return True
 
 
-def invalidate_host_ram_uva_view(owner) -> None:
+def invalidate_host_ram_uva_view(owner, *, allow_frozen: bool = False) -> None:
     if owner is None:
         return
     with _UVA_CACHE_LOCK:
+        cached = getattr(owner, "_pqx_uva_weight_cache", None)
+        if cached is not None:
+            if cached.frozen and not allow_frozen:
+                raise RuntimeError(
+                    "host_ram embed_tokens UVA binding is frozen; pass allow_frozen=True only during explicit teardown"
+                )
+            _UVA_BINDING_REGISTRY.pop(cached.binding_id, None)
         if hasattr(owner, "_pqx_uva_weight_cache"):
             owner._pqx_uva_weight_cache = None
 
@@ -246,7 +322,14 @@ def _is_fake_tensor(t) -> bool:
         return False
 
 
-def ensure_host_ram_uva_view(owner, weight: Tensor, target_device: torch.device, *, freeze: bool = False) -> Tensor:
+def ensure_host_ram_uva_view(
+    owner,
+    weight: Tensor,
+    target_device: torch.device,
+    *,
+    freeze: bool = False,
+    weight_attr: Optional[str] = None,
+) -> Tensor:
     """Validate pinned CPU weight and obtain/cache a device-mapped UVA tensor view via vLLM's native
     CUDA/ROCm helper (retains detached tensor + storage so CUDA/HIP Graph replay pointers stay valid)."""
     require(not weight.is_meta and weight.device.type == "cpu" and weight.ndim == 2,
@@ -268,7 +351,9 @@ def ensure_host_ram_uva_view(owner, weight: Tensor, target_device: torch.device,
             if cached is not None:
                 if _uva_cache_matches(cached, key, storage):
                     if freeze and not cached.frozen:
-                        owner._pqx_uva_weight_cache = dataclasses.replace(cached, frozen=True)
+                        frozen_entry = dataclasses.replace(cached, frozen=True)
+                        owner._pqx_uva_weight_cache = frozen_entry
+                        _register_uva_binding(frozen_entry)
                     return cached.view
                 if cached.frozen:
                     raise RuntimeError(
@@ -278,6 +363,7 @@ def ensure_host_ram_uva_view(owner, weight: Tensor, target_device: torch.device,
                     raise RuntimeError(
                         "host_ram embed_tokens UVA view must be bound and canary-verified outside graph capture"
                     )
+                _UVA_BINDING_REGISTRY.pop(cached.binding_id, None)
                 owner._pqx_uva_weight_cache = None
     if _capturing_device(dev):
         raise RuntimeError(
@@ -310,6 +396,13 @@ def ensure_host_ram_uva_view(owner, weight: Tensor, target_device: torch.device,
             param_ref = weakref.ref(weight)
         except TypeError:
             param_ref = None
+        try:
+            owner_ref = weakref.ref(owner)
+        except TypeError:
+            owner_ref = None
+        resolved_attr = weight_attr
+        if resolved_attr is None and getattr(owner, "weight", None) is weight:
+            resolved_attr = "weight"
         entry = _UvaCacheEntry(
             key=key,
             view=view,
@@ -317,6 +410,9 @@ def ensure_host_ram_uva_view(owner, weight: Tensor, target_device: torch.device,
             storage=storage,
             storage_cdata=getattr(storage, "_cdata", None),
             param_ref=param_ref,
+            owner_ref=owner_ref,
+            weight_attr=resolved_attr,
+            binding_id=f"uva:{next(_UVA_BINDING_COUNTER)}",
             frozen=bool(freeze),
         )
         with _UVA_CACHE_LOCK:
@@ -331,14 +427,18 @@ def ensure_host_ram_uva_view(owner, weight: Tensor, target_device: torch.device,
             if existing is not None:
                 if _uva_cache_matches(existing, key, storage):
                     if freeze and not existing.frozen:
-                        owner._pqx_uva_weight_cache = dataclasses.replace(existing, frozen=True)
+                        frozen_entry = dataclasses.replace(existing, frozen=True)
+                        owner._pqx_uva_weight_cache = frozen_entry
+                        _register_uva_binding(frozen_entry)
                     return existing.view
                 if existing.frozen:
                     raise RuntimeError(
                         "host_ram embed_tokens UVA binding is frozen; weight storage changed after load"
                     )
+                _UVA_BINDING_REGISTRY.pop(existing.binding_id, None)
             # Plain attribute (not Parameter/Buffer) so resident_tensors() never double-counts host RAM as VRAM.
             owner._pqx_uva_weight_cache = entry
+            _register_uva_binding(entry)
     return view
 
 
@@ -346,34 +446,17 @@ def host_ram_embedding_forward(ids: Tensor, weight: Tensor, *, owner=None) -> Te
     """Gather rows from a pinned Host-RAM embedding table: zero-copy UVA Triton kernel on CUDA/ROCm
     (0 B VRAM, CUDA/HIP-Graph capturable, torch.compile-clean, no CPU-sync fallback), or direct F.embedding on CPU."""
     if torch.compiler.is_compiling():
-        with _UVA_CACHE_LOCK:
-            cached = getattr(owner, "_pqx_uva_weight_cache", None) if owner is not None else None
+        # Zero locks / .data_ptr() / .untyped_storage() / weakref on the TorchDynamo trace path:
+        # _uva_embedding_fake (compile-time) and pqx_uva_embedding (runtime) verify binding_id.
+        cached = getattr(owner, "_pqx_uva_weight_cache", None) if owner is not None else None
         require(cached is not None,
                 "host_ram embed_tokens requires pre-bound UVA view before torch.compile")
         c_key = cached.key
-        c_storage = cached.storage
-        require(ids.is_cuda and ids.device == c_key[6],
+        require(ids.device == c_key[6],
                 f"host_ram embed_tokens compiled path requires ids on {c_key[6]}, got {ids.device}")
-        require(int(cached.detached.data_ptr()) == c_key[0]
-                and int(c_storage.data_ptr()) == c_key[5]
-                and int(c_storage.nbytes()) == c_key[3],
-                "host_ram embed_tokens retained storage changed since UVA view binding")
-        if not weight.is_meta and not _is_fake_tensor(weight):
-            cur_key, cur_storage = _uva_cache_key(weight, c_key[6])
-            require(_uva_cache_matches(cached, cur_key, cur_storage),
-                    "host_ram embed_tokens storage changed since UVA view binding")
-        else:
-            require(tuple(weight.shape) == c_key[1] and weight.dtype == c_key[2],
-                    "host_ram embed_tokens weight shape/dtype changed since UVA view binding")
-            live_weight = cached.param_ref() if cached.param_ref is not None else None
-            if live_weight is None:
-                live_weight = getattr(owner, "weight", None)
-            if (isinstance(live_weight, torch.Tensor)
-                    and not live_weight.is_meta and not _is_fake_tensor(live_weight)):
-                cur_key, cur_storage = _uva_cache_key(live_weight, c_key[6])
-                require(_uva_cache_matches(cached, cur_key, cur_storage),
-                        "host_ram embed_tokens storage changed since UVA view binding")
-        return torch.ops.vllm.pqx_uva_embedding(ids, cached.view)
+        require(tuple(weight.shape) == c_key[1] and weight.dtype == c_key[2],
+                "host_ram embed_tokens weight shape/dtype changed since UVA view binding")
+        return torch.ops.vllm.pqx_uva_embedding(ids, cached.view, cached.binding_id)
     require(not weight.is_meta and weight.device.type == "cpu" and weight.ndim == 2,
             "host_ram embed_tokens weight moved off CPU")
     dest = ids.device
