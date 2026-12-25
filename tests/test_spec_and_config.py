@@ -2025,7 +2025,8 @@ def test_generic_host_ram_embedding_discrete_vs_uma(runtime, tmp_path, monkeypat
         with pytest.raises(ValueError, match="discrete VRAM"):
             cfg.get_quant_method(runtime.embedding(), "model.embed_tokens")
 
-    # Discrete GPU succeeds: creates CPU parameter and gathers exact rows
+    # Discrete GPU succeeds: creates CPU parameter and gathers exact rows (control CUDA availability deterministically)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(cfg_mod, "detect_host_topology",
                         lambda: HostTopology(False, 8 << 30, 64 << 30))
     layer = runtime.embedding()
@@ -2041,6 +2042,23 @@ def test_generic_host_ram_embedding_discrete_vs_uma(runtime, tmp_path, monkeypat
     assert torch.equal(out, expected[idx])
     cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
     cfg.verify_complete_consumption()
+
+    # Multi-device bind uses the layer's explicit execution device rather than ambient current_device().
+    bound_calls = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(cfg_mod.ops, "ensure_host_ram_uva_view",
+                        lambda owner, weight, dev, *, freeze=False: bound_calls.append((owner, dev, freeze)))
+    layer2 = runtime.embedding()
+    layer2.register_parameter(
+        "weight",
+        torch.nn.Parameter(expected.clone(), requires_grad=False),
+    )
+    layer2._pqx_host_ram_exec_device = torch.device("cuda", 1)
+    monkeypatch.setattr(layer2.weight, "is_pinned", lambda: True)
+    method.process_weights_after_loading(layer2)
+    assert bound_calls == [(layer2, torch.device("cuda", 1), True)]
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
     # Tied embeddings must fail closed for host_ram
     tied_root = tmp_path / "tied"
@@ -2065,70 +2083,336 @@ def test_urtq1_workspace_pool_pickle_roundtrip():
     assert restored.dispatch == {"urtq1": {"native": 1, "fallback": 0, "plain": 0}}
 
 
-def test_host_ram_embedding_cuda_fails_closed_without_pinned_uva(monkeypatch):
+def _make_uva_test_types():
+    import torch
+
+    class _PinnedCpuTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, base: torch.Tensor):
+            return torch.Tensor._make_subclass(cls, base, require_grad=False)
+
+        def is_pinned(self, device=None):
+            return True
+
+        def detach(self):
+            return torch.Tensor._make_subclass(torch.Tensor, self, require_grad=False)
+
+    class _PinnedParameter(torch.nn.Parameter):
+        def is_pinned(self, device=None):
+            return True
+
+        def detach(self):
+            return torch.Tensor._make_subclass(torch.Tensor, self, require_grad=False)
+
+    class _FakeAcceleratorTensor:
+        """CPU-backed stand-in for an accelerator tensor so UVA gather/canary tests run real tensor math on CPU."""
+
+        def __init__(self, host: torch.Tensor, dev: torch.device):
+            self._host = host
+            self.device = dev
+            self.is_cuda = dev.type == "cuda"
+
+        @property
+        def shape(self):
+            return self._host.shape
+
+        @property
+        def dtype(self):
+            return self._host.dtype
+
+        @property
+        def ndim(self):
+            return self._host.ndim
+
+        def is_contiguous(self):
+            return self._host.is_contiguous()
+
+        def is_neg(self):
+            return self._host.is_neg()
+
+        def is_conj(self):
+            return self._host.is_conj()
+
+        def numel(self):
+            return self._host.numel()
+
+        def reshape(self, *shape):
+            return _FakeAcceleratorTensor(self._host.reshape(*shape), self.device)
+
+        def resolve_neg(self):
+            return _FakeAcceleratorTensor(self._host.resolve_neg(), self.device)
+
+        def resolve_conj(self):
+            return _FakeAcceleratorTensor(self._host.resolve_conj(), self.device)
+
+        def contiguous(self):
+            return _FakeAcceleratorTensor(self._host.contiguous(), self.device)
+
+        def cpu(self):
+            return self._host.clone()
+
+    return _PinnedCpuTensor, _PinnedParameter, _FakeAcceleratorTensor
+
+
+def _install_real_tensor_uva_harness(monkeypatch, ops, fake_cls, *, view_fn=None):
     import sys
+    import types
+    import torch
+
+    dev0 = torch.device("cuda", 0)
+    map_calls = []
+
+    def _default_view(w):
+        map_calls.append(w.data_ptr())
+        host = torch.Tensor._make_subclass(torch.Tensor, w, require_grad=False).clone()
+        return fake_cls(host, dev0)
+
+    def _mapper(w):
+        if view_fn is not None:
+            map_calls.append(w.data_ptr())
+            return view_fn(w)
+        return _default_view(w)
+
+    monkeypatch.setitem(sys.modules, "vllm.utils.torch_utils",
+                        types.SimpleNamespace(get_accelerator_view_from_cpu_tensor=_mapper))
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: ops.contextlib.nullcontext())
+    monkeypatch.setattr(ops, "_capturing_device", lambda dev: False)
+    monkeypatch.setattr(ops, "_make_canary_ids",
+                        lambda rows, dev: fake_cls(torch.tensor(rows, dtype=torch.int64), dev))
+
+    def _real_gather(ids, w_uva):
+        assert ids.is_cuda and w_uva.is_cuda and ids.device == w_uva.device
+        flat = ids._host.reshape(-1).resolve_neg().resolve_conj()
+        v, d = w_uva._host.shape
+        out = torch.zeros((flat.numel(), d), dtype=w_uva.dtype)
+        in_bounds = (flat >= 0) & (flat < v)
+        if in_bounds.any():
+            out[in_bounds] = w_uva._host.index_select(0, flat[in_bounds].long())
+        return fake_cls(out.reshape(*ids.shape, d), ids.device)
+
+    monkeypatch.setattr(ops, "pqx_uva_embedding", _real_gather)
+    return dev0, map_calls
+
+
+def test_host_ram_embedding_uva_shared_slices_canary_capture_and_compiled_guard(monkeypatch):
     import types
     import torch
     from vllm_pqx import ops
 
+    _PinnedCpuTensor, _PinnedParameter, _FakeAcceleratorTensor = _make_uva_test_types()
+    dev0, map_calls = _install_real_tensor_uva_harness(monkeypatch, ops, _FakeAcceleratorTensor)
+
+    # 1. Unpinned CPU weight fails closed.
     w_unpinned = torch.zeros((8, 16), dtype=torch.bfloat16, device="cpu")
-
-    class _FakeCudaTensor:
-        device = torch.device("cuda", 0)
-        is_cuda = True
-        dtype = torch.long
-        shape = (2,)
-
+    ids = _FakeAcceleratorTensor(torch.tensor([0, 3, 7], dtype=torch.int64), dev0)
     with pytest.raises(ValueError, match="pinned host memory"):
-        ops.host_ram_embedding_forward(_FakeCudaTensor(), w_unpinned)
+        ops.host_ram_embedding_forward(ids, w_unpinned)
 
-    called = {}
+    # 2. Two contiguous slices sharing the SAME pinned storage & shape/dtype must NOT collide in cache.
+    buf = torch.arange(16 * 16, dtype=torch.bfloat16).reshape(16, 16).contiguous()
+    s0 = _PinnedCpuTensor(buf[:8])
+    s1 = _PinnedCpuTensor(buf[8:])
+    assert s0.untyped_storage().data_ptr() == s1.untyped_storage().data_ptr()
+    assert s0.untyped_storage().nbytes() == s1.untyped_storage().nbytes()
+    assert s0.shape == s1.shape and s0.dtype == s1.dtype and s0.data_ptr() != s1.data_ptr()
 
-    class _FakeStorage:
-        def data_ptr(self):
-            return 0x12340000
-
-    class _FakePinnedWeight:
-        is_meta = False
-        device = torch.device("cpu")
-        ndim = 2
-        shape = (8, 16)
-        dtype = torch.bfloat16
-
-        def is_pinned(self):
-            return True
-
-        def is_contiguous(self):
-            return True
-
-        def is_neg(self):
-            return False
-
-        def is_conj(self):
-            return False
-
-        def untyped_storage(self):
-            return _FakeStorage()
-
-    class _FakeUvaView:
-        is_cuda = True
-        device = torch.device("cuda", 0)
-        shape = (8, 16)
-        dtype = torch.bfloat16
-
-    fake_view = _FakeUvaView()
-    fake_vllm_torch_utils = types.SimpleNamespace(get_accelerator_view_from_cpu_tensor=lambda w: fake_view)
-    monkeypatch.setitem(sys.modules, "vllm.utils.torch_utils", fake_vllm_torch_utils)
-    monkeypatch.setattr(torch.cuda, "device", lambda dev: ops.contextlib.nullcontext())
-
-    def _fake_uva(ids, w_uva):
-        called.update(ids=ids, w_uva=w_uva)
-        return "uva_ok"
-
-    monkeypatch.setattr(ops, "pqx_uva_embedding", _fake_uva)
-    fake_ids = _FakeCudaTensor()
     owner = types.SimpleNamespace()
-    assert ops.host_ram_embedding_forward(fake_ids, _FakePinnedWeight(), owner=owner) == "uva_ok"
-    assert called == {"ids": fake_ids, "w_uva": fake_view}
-    assert hasattr(owner, "_pqx_uva_weight_cache")
+    out0 = ops.host_ram_embedding_forward(ids, s0, owner=owner).cpu()
+    assert torch.equal(out0, buf[:8].index_select(0, ids._host))
+    assert len(map_calls) == 1
+    # Repeat on s0 hits cache without re-mapping.
+    assert torch.equal(ops.host_ram_embedding_forward(ids, s0, owner=owner).cpu(), out0)
+    assert len(map_calls) == 1
+    # Slice s1 on the SAME owner misses cache, runs canary on s1, and returns s1 rows (distinct from s0).
+    out1 = ops.host_ram_embedding_forward(ids, s1, owner=owner).cpu()
+    assert torch.equal(out1, buf[8:].index_select(0, ids._host))
+    assert not torch.equal(out1, out0)
+    assert len(map_calls) == 2
 
+    # 3. Broken UVA mapper returning s0's bytes when asked for s1 fails canary and never poisons cache.
+    bad_owner = types.SimpleNamespace()
+    _install_real_tensor_uva_harness(
+        monkeypatch, ops, _FakeAcceleratorTensor,
+        view_fn=lambda _w: _FakeAcceleratorTensor(buf[:8].clone(), dev0),
+    )
+    with pytest.raises(ValueError, match="UVA canary mismatch"):
+        ops.ensure_host_ram_uva_view(bad_owner, s1, dev0)
+    assert not hasattr(bad_owner, "_pqx_uva_weight_cache")
+
+    # 4. 3-point canary catches corrupted UVA table even when row 0 and last row (V-1) are zero-padded.
+    zero_ends = torch.zeros((8, 16), dtype=torch.bfloat16)
+    zero_ends[4] = 42.0  # Midpoint row V//2 is non-zero while endpoints 0 and 7 are zero.
+    w_mid = _PinnedCpuTensor(zero_ends)
+    _install_real_tensor_uva_harness(
+        monkeypatch, ops, _FakeAcceleratorTensor,
+        view_fn=lambda _w: _FakeAcceleratorTensor(torch.zeros((8, 16), dtype=torch.bfloat16), dev0),
+    )
+    with pytest.raises(ValueError, match="UVA canary mismatch"):
+        ops.ensure_host_ram_uva_view(types.SimpleNamespace(), w_mid, dev0)
+
+    # 5. Cache miss during graph capture fails closed BEFORE invoking native UVA mapper and never publishes cache.
+    _, cap_calls = _install_real_tensor_uva_harness(monkeypatch, ops, _FakeAcceleratorTensor)
+    monkeypatch.setattr(ops, "_capturing_device", lambda dev: True)
+    cap_owner = types.SimpleNamespace()
+    with pytest.raises(RuntimeError, match="outside graph capture"):
+        ops.ensure_host_ram_uva_view(cap_owner, s0, dev0)
+    assert cap_calls == []
+    assert not hasattr(cap_owner, "_pqx_uva_weight_cache")
+
+    # 6. Compiled & frozen path detects in-place Parameter.data swap on the SAME Parameter object.
+    dev0, _ = _install_real_tensor_uva_harness(monkeypatch, ops, _FakeAcceleratorTensor)
+    w_a = torch.arange(8 * 16, dtype=torch.bfloat16).reshape(8, 16).contiguous()
+    w_b = (torch.arange(8 * 16, dtype=torch.bfloat16) + 500).reshape(8, 16).contiguous()
+    mod = torch.nn.Module()
+    param = _PinnedParameter(w_a.clone(), requires_grad=False)
+    mod.register_parameter("weight", param)
+    bound_ptr = param.data_ptr()
+    ops.ensure_host_ram_uva_view(mod, mod.weight, dev0, freeze=True)
+    # In-place .data swap keeps exact same Parameter object identity while replacing backing storage!
+    mod.weight.data = w_b.clone()
+    assert mod.weight is param and mod.weight.data_ptr() != bound_ptr
+    assert mod._pqx_uva_weight_cache.detached.data_ptr() == bound_ptr
+
+    # Frozen eager call refuses mutated storage.
+    with pytest.raises(RuntimeError, match="binding is frozen"):
+        ops.host_ram_embedding_forward(ids, mod.weight, owner=mod)
+
+    # Compiled call with real Parameter OR FakeTensor stand-in refuses mutated storage.
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    with pytest.raises(ValueError, match="storage changed"):
+        ops.host_ram_embedding_forward(ids, mod.weight, owner=mod)
+    fake_w = types.SimpleNamespace(is_meta=False, shape=mod.weight.shape, dtype=mod.weight.dtype)
+    monkeypatch.setattr(ops, "_is_fake_tensor", lambda t: t is fake_w)
+    with pytest.raises(ValueError, match="storage changed"):
+        ops.host_ram_embedding_forward(ids, fake_w, owner=mod)
+
+
+def test_pqx_uva_embedding_normalizes_lazy_neg_view_ids(monkeypatch):
+    import torch
+    from vllm_pqx import ops
+
+    _, _, _FakeAcceleratorTensor = _make_uva_test_types()
+    dev0 = torch.device("cuda", 0)
+    table = torch.arange(8 * 4, dtype=torch.bfloat16).reshape(8, 4).contiguous()
+    w_uva = _FakeAcceleratorTensor(table, dev0)
+    orig_empty = torch.empty
+
+    def _fake_empty(size, *, dtype=None, device=None, **kwargs):
+        if device is not None and torch.device(device).type == "cuda":
+            return orig_empty(size, dtype=dtype, device="cpu", **kwargs)
+        return orig_empty(size, dtype=dtype, device=device, **kwargs)
+
+    seen_flats = []
+
+    class _FakeKernel:
+        def __getitem__(self, grid):
+            def _launch(flat, w, out, vocab_size, *, D, BLOCK_D, num_warps):
+                assert not flat.is_neg(), "Triton kernel received unresolved negative view"
+                assert not flat.is_conj() and flat.is_contiguous()
+                raw_ids = flat._host.clone()
+                seen_flats.append(raw_ids.tolist())
+                for r, tid in enumerate(raw_ids.tolist()):
+                    if 0 <= tid < vocab_size:
+                        out[r].copy_(w._host[tid])
+                    else:
+                        out[r].zero_()
+            return _launch
+
+    monkeypatch.setattr(torch, "empty", _fake_empty)
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: ops.contextlib.nullcontext())
+    monkeypatch.setattr(ops, "_get_uva_embed_kernel", lambda: _FakeKernel())
+
+    # torch._neg_view([-1, -3]) is contiguous with raw storage [-1, -3] but logical values [1, 3].
+    neg_valid = torch._neg_view(torch.tensor([-1, -3], dtype=torch.int64))
+    assert neg_valid.is_neg() and neg_valid.is_contiguous()
+    got_valid = ops.pqx_uva_embedding(_FakeAcceleratorTensor(neg_valid, dev0), w_uva)
+    assert torch.equal(got_valid, table.index_select(0, torch.tensor([1, 3])))
+
+    # torch._neg_view([1, 2]) has raw storage [1, 2] but logical values [-1, -2] (OOB -> must zero!).
+    neg_oob = torch._neg_view(torch.tensor([1, 2], dtype=torch.int64))
+    assert neg_oob.is_neg() and neg_oob.is_contiguous()
+    got_oob = ops.pqx_uva_embedding(_FakeAcceleratorTensor(neg_oob, dev0), w_uva)
+    assert torch.equal(got_oob, torch.zeros((2, 4), dtype=torch.bfloat16))
+    assert seen_flats == [[1, 3], [-1, -2]]
+
+
+def test_apply_rename_mapper_rejects_duplicate_tensor_destinations(runtime, tmp_path):
+    import torch
+
+    extra = {
+        "a.expert_bias": ("BF16", [16], bytes(32)),
+        "b.bias": ("BF16", [16], bytes(32)),
+    }
+    cfg = configured(runtime, write(tmp_path, dense() | extra))
+    before_names = dict((k, (v.name, v.mapped_key)) for k, v in cfg.checkpoint.leaves.items())
+    mapper = runtime.mapper({"a.expert_bias": "b.bias"})
+    with pytest.raises(ValueError, match="collided tensor destination b.bias"):
+        cfg.apply_vllm_mapper(mapper)
+    # Atomic failure: no leaf was partially renamed or mutated.
+    assert {k: (v.name, v.mapped_key) for k, v in cfg.checkpoint.leaves.items()} == before_names
+
+    # _verify_model also rejects duplicate destinations produced by child mappers, while permitting stacked_raw.
+    child_dir = tmp_path / "child_collision"
+    child_dir.mkdir()
+    cfg2 = configured(runtime, write(child_dir, dense() | {
+        "sub.a.weight": ("BF16", [4], bytes(8)),
+        "sub.b.weight": ("BF16", [4], bytes(8)),
+    }))
+    cfg2.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
+    model = torch.nn.Module()
+    model.sub = torch.nn.Module()
+    model.sub.hf_to_vllm_mapper = runtime.mapper({"a.weight": "b.weight"})
+    model.sub.b = torch.nn.Module()
+    model.sub.b.register_parameter("weight", torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16)))
+    with pytest.raises(ValueError, match="duplicate model destination sub.b.weight"):
+        cfg2.verify_complete_consumption(model)
+
+    # Stacked raw registration remains permitted when both keys are explicitly registered.
+    stacked_dir = tmp_path / "stacked_ok"
+    stacked_dir.mkdir()
+    cfg3 = configured(runtime, write(stacked_dir, dense() | {
+        "layer.down.weight": ("BF16", [4], bytes(8)),
+        "layer.inject.weight": ("BF16", [4], bytes(8)),
+    }))
+    cfg3.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
+    cfg3.register_stacked_raw("layer.fused.weight", ("layer.down.weight", "layer.inject.weight"))
+    model3 = torch.nn.Module()
+    model3.layer = torch.nn.Module()
+    model3.layer.fused = torch.nn.Module()
+    model3.layer.fused.register_parameter("weight", torch.nn.Parameter(torch.zeros(8, dtype=torch.bfloat16)))
+    cfg3.verify_complete_consumption(model3)
+
+
+def test_partial_exclusion_on_fused_linear_fails_closed(runtime, tmp_path):
+    # Case 1: gate_proj present, up_proj excluded & absent -> partial exclusion on fused gate_up_proj fails closed.
+    r1 = tmp_path / "partial"
+    r1.mkdir()
+    write(r1, dense("model.layers.0.mlp.gate_proj"),
+          changes=dict(excluded_components=["model.layers.0.mlp.up_proj"]))
+    cfg1 = configured(runtime, r1)
+    cfg1.packed_modules_mapping["gate_up_proj"] = ["gate_proj", "up_proj"]
+    with pytest.raises(ValueError, match="missing checkpoint leaves"):
+        cfg1.get_quant_method(runtime.linear.MergedColumnParallelLinear(), "model.layers.0.mlp.gate_up_proj")
+
+    # Case 2: both sub-projections excluded & absent individually, but fused module prefix itself is NOT excluded -> fails closed.
+    r2 = tmp_path / "both_sub_only"
+    r2.mkdir()
+    write(r2, dense(), changes=dict(excluded_components=[
+        "model.layers.0.mlp.gate_proj", "model.layers.0.mlp.up_proj",
+    ]))
+    cfg2 = configured(runtime, r2)
+    cfg2.packed_modules_mapping["gate_up_proj"] = ["gate_proj", "up_proj"]
+    with pytest.raises(ValueError, match="missing checkpoint leaves"):
+        cfg2.get_quant_method(runtime.linear.MergedColumnParallelLinear(), "model.layers.0.mlp.gate_up_proj")
+
+    # Case 3: entire parent component excluded & all components absent -> unquantized fallback allowed.
+    r3 = tmp_path / "whole_excluded"
+    r3.mkdir()
+    write(r3, dense(), changes=dict(excluded_components=["model.vision_tower"]))
+    cfg3 = configured(runtime, r3)
+    cfg3.packed_modules_mapping["gate_up_proj"] = ["gate_proj", "up_proj"]
+    cfg3.apply_vllm_mapper(runtime.mapper({"model.vision_tower.": "vision_encoder."}))
+    assert isinstance(
+        cfg3.get_quant_method(runtime.linear.MergedColumnParallelLinear(), "vision_encoder.blocks.0.gate_up_proj"),
+        runtime.linear.UnquantizedLinearMethod,
+    )

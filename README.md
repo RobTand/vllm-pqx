@@ -116,7 +116,7 @@ Optional environment overrides:
 - `PQX_PLE_MODE`: `auto` (default), `resident`, or `streaming`
 - `PQX_PLE_SOURCE`: `auto` (default), `device`, `pinned_ram`, `rdma`, or `file`
 - `PQX_EMBED_MODE`: `auto` (default), `resident`, or `host_ram`
-- `PQX_ALLOW_CUDAGRAPH`: `1` (default, requires all-resident PLE and `embed_tokens`) or `0`
+- `PQX_ALLOW_CUDAGRAPH`: `1` (default, requires resident PLE; `embed_tokens` may be resident or pinned `host_ram` UVA) or `0`
 - `PQX_RDMA_ROOT` / `PQX_RDMA_SHA256`: optional RDMA RAMdisk mirror directory and
   expected 64-hex SHA-256 digest for remote-RAM PLE streaming
 

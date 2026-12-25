@@ -194,3 +194,30 @@ def test_urtq1_leaf_with_a_format_that_has_no_urtq1_mode_is_refused_at_load(tmp_
     checkpoint(tmp_path, payload("proj"), {"proj": {**descriptor(6.5), "activation_format": fmt}}, tokens=("per_leaf_activation_precision_v2",))
     with pytest.raises(ValueError, match="activation_format"):
         spec.load_and_validate_checkpoint(tmp_path)
+
+
+def test_urtq1_schema_constrains_stored_tensors_and_marker(tmp_path):
+    schema_path = Path(__file__).parents[1] / "docs" / "pqx_config.schema.json"
+    validator = Draft202012Validator(json.loads(schema_path.read_text()))
+    desc = descriptor(6.5)
+    checkpoint(tmp_path, payload("proj"), {"proj": desc})
+    base = json.loads((tmp_path / "quantization_config.json").read_text())
+    validator.validate(base)  # Omitted stored_tensors remains valid.
+
+    for marker_dtype in ("I32", "torch.int32"):
+        good = base | {"tensor_storage": {"proj": dict(desc, stored_tensors={
+            "proj.urtq1": {"dtype": marker_dtype, "shape": [], "n_bytes": 4},
+        })}}
+        validator.validate(good)
+
+    bad_stored = (
+        None,
+        {},
+        {"proj.urtq1": {"dtype": "F32", "shape": [], "n_bytes": 4}},
+        {"proj.urtq1": {"dtype": "I32", "shape": [1], "n_bytes": 4}},
+        {"proj.urtq1": {"dtype": "I32", "shape": [], "n_bytes": 8}},
+        {"proj.urtq1": {"dtype": "I32", "shape": [], "n_bytes": 4, "extra": 1}},
+    )
+    for stored in bad_stored:
+        bad = base | {"tensor_storage": {"proj": dict(desc, stored_tensors=stored)}}
+        assert not validator.is_valid(bad), f"expected schema rejection for stored_tensors={stored!r}"

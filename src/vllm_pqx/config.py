@@ -20,8 +20,8 @@ from .linear import PqxLinearMethod
 from .native_dispatch import detect_hardware_profile, plan_native_dispatch
 from .qwen4_tiering import (EMBED_MODE_ENV, detect_host_topology, parse_embed_mode,
                             select_embed_placement)
-from .spec import (component_names, in_component, load_and_validate_checkpoint, register_auxiliary_group,
-                   validate_raw_quant_config)
+from .spec import (component_names, in_component, load_and_validate_checkpoint, mapped_tensor_key,
+                   register_auxiliary_group, validate_raw_quant_config)
 from .spec_ext import (URTQ1_WEIGHT, DEFAULT_ACTIVATION_BITS, LEAF_TRELLIS_FORMATS, NATIVE_FORMATS,
                        PAD_TENSOR_PREFIXES, QUANT_FORMAT_URTQ1, QUANT_METHOD, TORCH_TO_WIRE_DTYPE,
                        extract_leaf_suffix, is_pad_key, require, split_tensor_key)
@@ -174,6 +174,40 @@ def _ring_method(layer, leaf, config):
     return ring.make_ring_embedding_method(spec, on_load=lambda k: config._record_shard(leaf, k, f"{leaf.name}.{k}"))
 
 
+def _normalize_cuda_device(dev: torch.device) -> torch.device:
+    if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return dev
+
+
+def _resolve_host_ram_exec_device(layer) -> torch.device:
+    explicit = getattr(layer, "_pqx_host_ram_exec_device", None)
+    if explicit is not None:
+        dev = torch.device(explicit)
+        if dev.type == "cuda":
+            return _normalize_cuda_device(dev)
+    cuda_devs = set()
+    for name, param in layer.named_parameters(recurse=False):
+        if name != "weight" and param.device.type == "cuda":
+            cuda_devs.add(param.device)
+    for _, buf in layer.named_buffers(recurse=False):
+        if buf.device.type == "cuda":
+            cuda_devs.add(buf.device)
+    if cuda_devs:
+        require(len(cuda_devs) == 1, f"host_ram embed_tokens ambiguous layer CUDA devices {sorted(map(str, cuda_devs))}")
+        return _normalize_cuda_device(next(iter(cuda_devs)))
+    default_dev = torch.get_default_device()
+    if default_dev.type == "cuda":
+        return _normalize_cuda_device(default_dev)
+    if explicit is not None:
+        dev = torch.device(explicit)
+        require(dev.type == "cpu", f"host_ram embed_tokens unsupported execution device {dev}")
+        return dev
+    if torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return torch.device("cpu")
+
+
 class _HostRamEmbeddingMethod:
     """Keep an unquantized VocabParallelEmbedding table in pinned Host RAM on discrete GPUs (0 B VRAM),
     gathered directly on CUDA/ROCm via zero-copy UVA Triton kernel (CUDA/HIP-Graph capturable, no CPU-sync fallback)."""
@@ -196,6 +230,7 @@ class _HostRamEmbeddingMethod:
         set_weight_attrs(weight, {"input_dim": 1, "output_dim": 0})
         set_weight_attrs(weight, extra_weight_attrs)
         layer.register_parameter("weight", weight)
+        layer._pqx_host_ram_exec_device = _normalize_cuda_device(exec_dev)
         # Ensure TP>1 always routes through get_masked_input_and_mask + quant_method.embedding
         # rather than passing CPU self.weight to vLLM's fused CUDA vocab_parallel_embedding op.
         if hasattr(layer, "use_fused_embedding"):
@@ -208,13 +243,16 @@ class _HostRamEmbeddingMethod:
                 "host_ram embed_tokens weight must remain contiguous on CPU")
         if hasattr(layer, "use_fused_embedding"):
             layer.use_fused_embedding = False
-        if torch.cuda.is_available():
+        dev = _resolve_host_ram_exec_device(layer)
+        if dev.type == "cuda":
+            require(torch.cuda.is_available(),
+                    f"host_ram embed_tokens execution device {dev} requires CUDA/ROCm")
             if not w.is_pinned():
                 pinned = torch.empty(w.shape, dtype=w.dtype, device="cpu", pin_memory=True)
                 pinned.copy_(w.data)
                 w.data = pinned
-            dev = torch.device("cuda", torch.cuda.current_device())
-            ops.ensure_host_ram_uva_view(layer, layer.weight, dev)
+            ops.invalidate_host_ram_uva_view(layer)
+            ops.ensure_host_ram_uva_view(layer, layer.weight, dev, freeze=True)
 
     def embedding(self, layer, input_):
         return ops.host_ram_embedding_forward(input_, layer.weight, owner=layer)
@@ -676,11 +714,7 @@ class PqxConfig(QuantizationConfig):
         def mapped_key(leaf, key, targets):
             if key in self._stacked_raw:
                 return self._stacked_raw[key]
-            if leaf.mapped_key is not None and len(leaf.stored_tensors) == 1:
-                direct = leaf.mapped_key
-            else:
-                raw = self._ext_key_map.get(key, key)
-                direct = leaf.name + "." + extract_leaf_suffix(leaf.raw_name, raw)
+            direct = mapped_tensor_key(leaf, key, ext_key_map=self._ext_key_map)
             if direct not in targets:
                 for prefix, mapper in child_mappers:
                     if direct.startswith(prefix):
@@ -689,7 +723,7 @@ class PqxConfig(QuantizationConfig):
                             return target
             return direct
 
-        expected, missing = set(), []
+        expected, missing, seen_targets = set(), [], {}
         for name, leaf in self.checkpoint.leaves.items():
             if name in self._excluded_leaves:
                 continue
@@ -698,6 +732,11 @@ class PqxConfig(QuantizationConfig):
                 buffer = key in self._buffer_keys
                 targets = buffers if buffer else params
                 target = mapped_key(leaf, key, targets)
+                dest_id = (buffer, target)
+                prev = seen_targets.get(dest_id)
+                if prev is not None and not (key in self._stacked_raw and prev in self._stacked_raw):
+                    raise ValueError(f"duplicate model destination {target} for {prev} and {key}")
+                seen_targets[dest_id] = key
                 if not buffer:
                     expected.add(target)
                 if target not in targets and (buffer or key in self._stacked_raw or not claimed):
@@ -735,7 +774,9 @@ class PqxConfig(QuantizationConfig):
             elif embed_mode == "host_ram":
                 require(not self._tied, "host_ram embed_tokens requires tie_word_embeddings=false")
                 embed_bytes = sum(int(td["n_bytes"]) for td in leaf.stored_tensors.values())
-                select_embed_placement(detect_host_topology(), embed_bytes=embed_bytes, mode="host_ram",
+                exec_dev = torch.get_default_device()
+                topo = detect_host_topology(device=exec_dev) if exec_dev.type == "cuda" else detect_host_topology()
+                select_embed_placement(topo, embed_bytes=embed_bytes, mode="host_ram",
                                        is_ring_embedding=False)
                 method = _make_host_ram_embedding_method()
             else:
@@ -752,7 +793,9 @@ class PqxConfig(QuantizationConfig):
             return None
         missing = [n for n in names if n not in leaves]
         if missing:
-            if all(self._is_stripped_excluded(n) for n in missing):
+            if (len(missing) == len(names)
+                    and self._is_stripped_excluded(prefix)
+                    and all(self._is_stripped_excluded(n) for n in names)):
                 return None if head else linear.UnquantizedLinearMethod()
             raise ValueError(f"{prefix} missing checkpoint leaves {missing}")
         components = [leaves[n] for n in names]

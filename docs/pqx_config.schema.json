@@ -386,7 +386,22 @@
         "activation_bits": { "$ref": "#/$defs/activationBits" },
         "activation_format": { "$ref": "#/$defs/activationFormat" },
         "stored_tensors": {
+          "type": "object",
+          "minProperties": 1,
           "propertyNames": { "pattern": "\\.(ext\\.trellis|urtq1|su|sv|bias)$" },
+          "patternProperties": {
+            "\\.urtq1$": {
+              "type": "object",
+              "description": "Opaque 4-byte I32 scalar marker (0x31515455, little-endian bytes 55 54 51 31); physical bytes are verified by the reader.",
+              "required": ["shape", "n_bytes", "dtype"],
+              "properties": {
+                "dtype": { "enum": ["I32", "torch.int32"] },
+                "shape": { "type": "array", "maxItems": 0 },
+                "n_bytes": { "const": 4 }
+              },
+              "additionalProperties": false
+            }
+          },
           "additionalProperties": { "$ref": "#/$defs/strictStoredTensor" }
         }
       }

@@ -1161,3 +1161,12 @@ def test_runtime_contract_declares_v2_activation_precision():
     assert ap["census_api"] == "vllm_pqx.ops.urtq1_activation_census"
     assert ap["native_targets"]["sm_121a"] == ("bf16", "fp8_e4m3", "int8", "nvfp4")
     assert ap["native_targets"]["gfx1201"] == ("bf16", "fp8_e4m3", "int8", "iu4")
+
+
+def test_pyproject_version_and_pqx_ext_urtq1_dependency():
+    from pathlib import Path
+    import tomllib
+
+    project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())["project"]
+    assert project["version"] == "0.3.0"
+    assert any(dep.startswith("pqx-ext>=0.4.0,") for dep in project["dependencies"])

@@ -477,7 +477,9 @@ def install_pqx_ple_embedding(quant_config, layout, *, tp_size=None, ep_size=1, 
                             "host_ram embed_tokens requires cpu or cuda execution device; meta unsupported")
                     with torch.device("cpu"):
                         mod = vocab(*args, **kwargs)
-                    _host_ram_embedding(mod, copy=False, target_device=exec_dev)
+                    _allocate_host_ram_embedding(
+                        mod, copy=False, pin=(exec_dev.type == "cuda" and torch.cuda.is_available()),
+                    )
                     return mod
             return vocab(*args, **kwargs)
 
@@ -579,10 +581,12 @@ def _get_submodule_or_none(model, path):
 
 
 def _raw_destination(cfg, key, leaf, *, model=None):
-    suffix = key[len(leaf.raw_name):]
-    dest = leaf.name + suffix
     if key in cfg._stacked_raw:
         return cfg._stacked_raw[key], (DOWN, INJECT).index(leaf.raw_name.rsplit(".", 1)[1])
+    dest = spec.mapped_tensor_key(leaf, key, ext_key_map=cfg._ext_key_map)
+    if leaf.mapped_key is not None and len(leaf.stored_tensors) == 1:
+        return dest, None
+    suffix = key[len(leaf.raw_name):]
     # Packed unquantized MoE experts (e.g. experts.gate_up_proj, experts.down_proj).
     if (leaf.name == "experts" or leaf.name.endswith(".experts")) and suffix in (".gate_up_proj", ".down_proj"):
         param = "w13_weight" if suffix == ".gate_up_proj" else "w2_weight"
@@ -644,33 +648,41 @@ def record_raw_weights(cfg, raw_keys, loaded, *, model=None):
         cfg.record_write(key, dest, shard)
 
 
-def _host_ram_embedding(embed, *, copy=True, target_device=None, device_provider=None):
-    """Keep the one embed_tokens Parameter in host RAM; resolve the execution device dynamically."""
+def _allocate_host_ram_embedding(embed, *, copy=False, pin=False):
+    """Allocate/move embed_tokens storage on CPU (optionally pinned) without binding UVA or running canary."""
     param = embed.weight
     require(not param.is_meta, "host_ram embed_tokens does not support meta storage")
-    exec_dev = torch.device(param.device if target_device is None else target_device)
-    require(exec_dev.type in ("cpu", "cuda"), "host_ram embed_tokens requires cpu or cuda execution device")
     qm = getattr(embed, "quant_method", None)
     if qm is not None and getattr(qm, "requires_device_loading", False):
         embed.quant_method = shallow_copy(qm)
         embed.quant_method.requires_device_loading = False
-    want_pin = exec_dev.type == "cuda"
-    if getattr(embed, "_pqx_host_ram_target", None) is not None:
-        embed._pqx_host_ram_target = exec_dev
-        if device_provider is not None:
-            embed._pqx_exec_device_fn = device_provider
-        if param.device.type == "cpu" and param.is_pinned() == want_pin:
-            return
-    if not (not copy and param.device.type == "cpu" and param.is_pinned() == want_pin):
+    want_pin = bool(pin)
+    if not (param.device.type == "cpu" and param.is_contiguous() and param.is_pinned() == want_pin):
         host = torch.empty(param.shape, dtype=param.dtype, device="cpu", pin_memory=want_pin)
         if copy:
             host.copy_(param.data)
         param.data = host
+        ops.invalidate_host_ram_uva_view(embed)
     if hasattr(embed, "use_fused_embedding"):
         embed.use_fused_embedding = False
+
+
+def _host_ram_embedding(embed, *, copy=True, target_device=None, device_provider=None):
+    """Finalize post-load Host-RAM embedding: ensure pinned CPU storage, run definitive UVA bind + canary
+    on the explicit execution device, freeze binding, and install the runtime forward."""
+    param = embed.weight
+    require(not param.is_meta, "host_ram embed_tokens does not support meta storage")
+    exec_dev = torch.device(param.device if target_device is None else target_device)
+    require(exec_dev.type in ("cpu", "cuda"), "host_ram embed_tokens requires cpu or cuda execution device")
+    if exec_dev.type == "cuda" and exec_dev.index is None and torch.cuda.is_available():
+        exec_dev = torch.device("cuda", torch.cuda.current_device())
+    want_pin = exec_dev.type == "cuda"
+    _allocate_host_ram_embedding(embed, copy=copy, pin=want_pin)
     ops.register_custom_ops()
     if exec_dev.type == "cuda":
-        ops.ensure_host_ram_uva_view(embed, embed.weight, exec_dev)
+        # Unconditionally bind, canary-verify loaded weights, and freeze (no pin-state early return).
+        ops.invalidate_host_ram_uva_view(embed)
+        ops.ensure_host_ram_uva_view(embed, embed.weight, exec_dev, freeze=True)
 
     def forward(input_ids):
         w = embed.weight
@@ -680,9 +692,17 @@ def _host_ram_embedding(embed, *, copy=True, target_device=None, device_provider
         require(dest.type in ("cpu", "cuda"), "host_ram embed_tokens invalid execution device")
         if dest.type == "cpu":
             return F.embedding(input_ids, w)
+        if dest.index is None and torch.cuda.is_available():
+            dest = torch.device("cuda", torch.cuda.current_device())
         if input_ids.device.type == "cuda":
             require(input_ids.device == dest, "host_ram embed_tokens input_ids device mismatch")
             return ops.host_ram_embedding_forward(input_ids, w, owner=embed)
+        if ops._capturing_device(dest) or torch.compiler.is_compiling():
+            raise RuntimeError(
+                "host_ram embed_tokens refuses CPU input_ids during CUDA/HIP graph capture or torch.compile"
+            )
+        require(input_ids.device.type == "cpu",
+                f"host_ram embed_tokens unsupported input_ids device {input_ids.device}")
         return ops.host_ram_embedding_forward(input_ids.to(dest), w, owner=embed)
 
     embed._pqx_host_ram_target = exec_dev
@@ -991,7 +1011,9 @@ class _PqxQwen4Model:
                                                         mode=embed_mode, is_ring_embedding=ring_embed)
             else:
                 embed_decision = replace(pre_embed_decision, weight_bytes=embed_bytes)
-            _host_ram_embedding(embed, copy=False, target_device=table.weight.device)
+            _allocate_host_ram_embedding(
+                embed, copy=False, pin=(table.weight.device.type == "cuda" and torch.cuda.is_available()),
+            )
         # Load body shards first so post-body device headroom is measured before selecting PLE placement.
         loaded = super().load_weights(active())
         record_raw_weights(cfg, raw_keys, loaded, model=self)

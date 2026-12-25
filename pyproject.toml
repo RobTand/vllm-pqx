@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vllm-pqx"
-version = "0.2.0"
+version = "0.3.0"
 description = "Out-of-tree vLLM plugin for PQX v1.0 trellis and mixed-precision quantization"
 readme = "README.md"
 license = "MIT"
@@ -27,7 +27,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    'pqx-ext>=0.3.0,<1; sys_platform == "linux"',
+    'pqx-ext>=0.4.0,<1; sys_platform == "linux"',
     'zstandard>=0.22; python_version < "3.14"',
 ]
 

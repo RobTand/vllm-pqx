@@ -155,6 +155,8 @@ class CheckpointSpec:
 
     def apply_rename_mapper(self, mapper):
         mapped = {}
+        new_mapped_keys = {}
+        seen_keys = {}
         for name, leaf in self.leaves.items():
             suffixes = [extract_leaf_suffix(leaf.raw_name, key) for key in leaf.stored_tensors] or ["weight"]
             is_plain_singleton = (
@@ -172,6 +174,9 @@ class CheckpointSpec:
             parents = set()
             new_mapped_key = None
             for key, suffix in renamed.items():
+                if key in seen_keys:
+                    raise ValueError(f"mapper collided tensor destination {key} ({seen_keys[key]} and {name})")
+                seen_keys[key] = name
                 if key.endswith("." + suffix) and len(key) > len(suffix) + 1:
                     parents.add(key.removesuffix("." + suffix))
                 elif is_plain_singleton and isinstance(key, str) and key and not key.startswith(".") and not key.endswith("."):
@@ -182,11 +187,21 @@ class CheckpointSpec:
             require(len(parents) == 1, f"{name} mapper split leaf")
             parent, = parents
             require(parent not in mapped, f"mapper merged leaves at {parent}")
-            leaf.mapped_key = new_mapped_key
             mapped[parent] = leaf
+            new_mapped_keys[parent] = new_mapped_key
         for name, leaf in mapped.items():
             leaf.name = name
+            leaf.mapped_key = new_mapped_keys[name]
         self.leaves = mapped
+
+
+def mapped_tensor_key(leaf: LeafSpec, key: str, *, ext_key_map=None) -> str:
+    """Resolve the post-mapper destination key for one physical tensor of a leaf."""
+    if leaf.mapped_key is not None and len(leaf.stored_tensors) == 1:
+        require(key in leaf.stored_tensors, f"{key} does not belong to leaf {leaf.raw_name}")
+        return leaf.mapped_key
+    raw = ext_key_map.get(key, key) if ext_key_map else key
+    return leaf.name + "." + extract_leaf_suffix(leaf.raw_name, raw)
 
 
 def in_component(name, component):

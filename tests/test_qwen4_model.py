@@ -511,3 +511,68 @@ def test_native_qwen4_end_to_end_uma_and_discrete(runtime, tmp_path, monkeypatch
     )
     kv_tight = qm._estimate_kv_bytes(vllm_cfg_tight, spark_post, pre_load_free=100 * GB)
     assert tiering.select_ple_placement(spark_post, ple_bytes=10 * GB, kv_bytes=kv_tight).mode == "streaming"
+
+
+def test_qwen4_raw_destination_uses_singleton_mapped_key(runtime, tmp_path):
+    from _checkpoint import NAME, configured, dense, write
+
+    cfg = configured(runtime, write(tmp_path, dense() | {"a.expert_bias": ("BF16", [16], bytes(32))}))
+    cfg.apply_vllm_mapper(runtime.mapper({"a.expert_bias": "b.bias"}))
+    leaf = cfg._raw_leaves["a"]
+    assert leaf.mapped_key == "b.bias"
+    assert qm._raw_destination(cfg, "a.expert_bias", leaf) == ("b.bias", None)
+
+    mod = nn.Module()
+    mod.b = nn.Module()
+    mod.b.register_parameter("bias", nn.Parameter(torch.zeros(16, dtype=torch.bfloat16)))
+    cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
+    for k in dense():
+        cfg.record_write(k, k.replace(".ext.trellis", ".urtq1_trellis"))
+    qm.record_raw_weights(cfg, ["a.expert_bias"], {"b.bias"}, model=mod)
+    cfg.verify_complete_consumption(mod, require_writes=True)
+
+
+def test_qwen4_host_ram_defers_uva_canary_until_post_load_and_refuses_cpu_ids_in_capture(monkeypatch):
+    from vllm_pqx import ops
+
+    dev0 = torch.device("cuda", 0)
+    bind_snapshots = []
+
+    def _spy_uva(owner, weight, target_device, *, freeze=False):
+        bind_snapshots.append((weight.detach().clone(), target_device, freeze))
+        return "view"
+
+    monkeypatch.setattr(ops, "register_custom_ops", lambda: None)
+    monkeypatch.setattr(ops, "ensure_host_ram_uva_view", _spy_uva)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    class _PinnedParam(nn.Parameter):
+        def is_pinned(self, device=None):
+            return True
+
+    embed = nn.Module()
+    embed.register_parameter("weight", _PinnedParam(torch.zeros((8, 16), dtype=torch.bfloat16), requires_grad=False))
+
+    # 1. Pre-load allocation helper must NOT call ensure_host_ram_uva_view on uninitialized zeros.
+    qm._allocate_host_ram_embedding(embed, copy=False, pin=True)
+    assert bind_snapshots == []
+
+    # 2. Simulate checkpoint weight loading, then post-load definitive bind: MUST run canary/bind on loaded bytes
+    #    even though weight was already CPU + pinned (no pin-state early return).
+    loaded = torch.arange(8 * 16, dtype=torch.bfloat16).reshape(8, 16)
+    embed.weight.data.copy_(loaded)
+    qm._host_ram_embedding(embed, copy=True, target_device=dev0, device_provider=lambda: dev0)
+    assert len(bind_snapshots) == 1
+    assert torch.equal(bind_snapshots[0][0], loaded)
+    assert bind_snapshots[0][1] == dev0 and bind_snapshots[0][2] is True
+
+    # 3. Forward refuses CPU input_ids during CUDA/HIP graph capture or torch.compile.
+    cpu_ids = torch.tensor([0, 3], dtype=torch.int64)
+    monkeypatch.setattr(ops, "_capturing_device", lambda d: True)
+    with pytest.raises(RuntimeError, match="refuses CPU input_ids"):
+        embed(cpu_ids)
+    monkeypatch.setattr(ops, "_capturing_device", lambda d: False)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    with pytest.raises(RuntimeError, match="refuses CPU input_ids"):
+        embed(cpu_ids)
