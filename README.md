@@ -126,6 +126,12 @@ Optional environment overrides:
   expected 64-hex SHA-256 digest for remote-RAM PLE streaming. The mount must carry NFS over RDMA. Without
   measurements, local NVMe is preferred to it.
 
+### Pinned releases
+
+`PQX_RELEASE_SHA256` is the SHA-256 of the `SHA256SUMS` file in the checkpoint directory. With it, every file is hashed
+through one open descriptor, and `--load-format pqx` reads the weights from those same descriptors. A pinned release
+refuses every other load format.
+
 ## Stacked linear layers
 
 Set `layer.pqx_stacked_spec` or use `register_stacked_linear` from

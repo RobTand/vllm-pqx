@@ -1,5 +1,6 @@
 """Validate effective PQX v1.0 metadata against physical tensor descriptors."""
 
+import io
 import json
 import math
 import os
@@ -244,12 +245,13 @@ def _json(data):
     return obj
 
 
-def read_metadata(path):
+def read_metadata(path, data=None):
+    """Parse a metadata file. data holds its bytes when the caller has hashed them, so nobody reads the path twice."""
     limit = MAX_METADATA_BYTES
     message = f"{path.name} exceeds metadata limit of {limit} bytes"
-    with path.open("rb") as raw:
+    with (path.open("rb") if data is None else io.BytesIO(data)) as raw:
+        require((os.fstat(raw.fileno()).st_size if data is None else len(data)) <= limit, message)
         if path.suffix == ".json":
-            require(os.fstat(raw.fileno()).st_size <= limit, message)
             data = raw.read(limit + 1)
             require(len(data) <= limit, message)
             return _json(data)

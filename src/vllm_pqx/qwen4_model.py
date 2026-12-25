@@ -1102,6 +1102,8 @@ class _PqxQwen4Model:
         mtp_bytes = _prepare_native_qwen4_config(cfg, root, mc, speculative_config=spec_cfg)
         path = root / SIDECAR_NGRAM
         layout = read_and_validate_ple_companions(path, mc.hf_text_config)
+        if cfg.release is not None:
+            cfg.release.require_same(SIDECAR_NGRAM, layout.file_id)
         token_leaf = cfg._raw_leaves[EMBED]
         pre_embed_decision = None
         if embed_mode == "host_ram":

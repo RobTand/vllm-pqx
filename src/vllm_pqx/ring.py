@@ -138,7 +138,8 @@ def validate_ple_sidecar_header(metadata, ordered_tensors, *, require_strict_for
 
 
 def inspect_ple_sidecar_with_tensors(path, *, require_strict_format=False) -> tuple[PleSidecarSpec, dict]:
-    with open(path, "rb", buffering=0) as file:
+    """path may be an open binary file at its start. It is closed."""
+    with path if hasattr(path, "readinto") else open(path, "rb", buffering=0) as file:
         metadata, tensors, _ = read_header(file)
     require(not any(map(is_pad_key, tensors)), "pad tensors forbidden in PLE sidecar")
     spec = validate_ple_sidecar_header(metadata, tensors, require_strict_format=require_strict_format)

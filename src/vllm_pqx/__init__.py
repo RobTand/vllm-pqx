@@ -8,6 +8,7 @@ def register():
     if _REGISTERED:
         return
     from vllm.model_executor.layers import quantization
+    from . import loader  # Registers --load-format pqx.
     from .config import PqxConfig
     from .qwen4_model import register_qwen4
     from .spec_ext import QUANT_METHOD

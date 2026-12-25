@@ -1411,7 +1411,7 @@ def test_parallel_shards(tmp_path, monkeypatch):
     calls, read = [], spec._read_shard
     monkeypatch.setattr(spec, "_read_shard", lambda path, **kw: calls.append((path.name, kw)) or read(path, **kw))
     tensors, _, pads, locations = spec._physical(tmp_path, {"compat_profile": spec.COMPAT_PQX})
-    assert sorted(calls) == [(name, {"parallel_markers": False}) for name in data]
+    assert sorted(calls) == [(name, {"parallel_markers": False, "release": None}) for name in data]
     assert not pads and list(tensors) == [k for t in data.values() for k in t]
     for i, (name, t) in enumerate(data.items()):
         stored = descriptors(t)[f"layer{i}"]["stored_tensors"]
@@ -1423,7 +1423,7 @@ def test_parallel_shards(tmp_path, monkeypatch):
     one.mkdir()
     calls.clear()
     spec._physical(write(one), {"compat_profile": spec.COMPAT_PQX})
-    assert calls == [(MODEL, {"parallel_markers": True})]
+    assert calls == [(MODEL, {"parallel_markers": True, "release": None})]
 
 
 def test_parallel_shard_errors_keep_serial_order(tmp_path, monkeypatch):

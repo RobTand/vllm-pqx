@@ -18,6 +18,7 @@ from . import ops, ring
 from .delegate import NativeDelegationRegistry, _stock_config, declared_activation_bits
 from .linear import PqxLinearMethod
 from .native_dispatch import detect_hardware_profile, plan_native_dispatch
+from .release import LOAD_FORMAT, RELEASE_ENV, Release
 from .tiering import (EMBED_MODE_ENV, detect_host_topology, parse_embed_mode,
                             select_embed_placement)
 from .spec import (component_names, in_component, load_and_validate_checkpoint, mapped_tensor_key,
@@ -325,7 +326,7 @@ class PqxConfig(QuantizationConfig):
         self._buffer_keys = set()
         self._sidecar_bindings = {}
         self._bound_sidecars = set()
-        self.checkpoint = None
+        self.checkpoint = self.release = None
         self._ext_key_map = {}
         self._remapped_urtq1 = {}
         self._remapped_urtq1_values = {}
@@ -411,7 +412,8 @@ class PqxConfig(QuantizationConfig):
         self._reset_checkpoint()
         if not os.path.isdir(model_name):
             raise ValueError("PQX requires a local checkpoint directory for physical shard validation")
-        ck = load_and_validate_checkpoint(model_name, hf_config=hf_config,
+        self.release = Release.from_environ(model_name)
+        ck = load_and_validate_checkpoint(model_name, hf_config=hf_config, release=self.release,
                                           auxiliary_groups=self._auxiliary_groups.values())
         self._sidecar_bindings = _resolve_sidecars(model_name, ck, self._sidecar_override)
         self.native = NativeDelegationRegistry(ck.must_understand)
@@ -718,6 +720,8 @@ class PqxConfig(QuantizationConfig):
         conflicts = (self._excluded_leaves.keys() & self._claimed_leaves) | self._excluded_written
         require(not conflicts, f"excluded leaves claimed or written {sorted(conflicts)}")
         if require_writes:
+            if self.release is not None:
+                self.release.recheck()
             active = self.checkpoint.physical_non_pad_keys - excluded
             mismatch = active ^ self.written_keys.keys()
             require(not mismatch, f"missing or unexpected writes {sorted(mismatch)}")
@@ -807,6 +811,12 @@ class PqxConfig(QuantizationConfig):
     def get_quant_method(self, layer, prefix):
         if self.checkpoint is None:
             raise ValueError("PQX needs a local snapshot to verify physical shard headers")
+        if self.release is not None:
+            from vllm.config import get_current_vllm_config
+
+            found = get_current_vllm_config().load_config.load_format
+            require(found == LOAD_FORMAT, f"a release pinned by {RELEASE_ENV} loads only with --load-format {LOAD_FORMAT}, not "
+                                          f"{found}: another loader opens the files again by path")
         leaves = self.checkpoint.leaves
         head = isinstance(layer, ParallelLMHead)
         stacked = None

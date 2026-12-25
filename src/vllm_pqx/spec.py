@@ -16,7 +16,7 @@ from .delegate import DelegateKey
 from .spec_ext import (
     ALLOWED_HEADER_ALIGNS, ALLOWED_TENSOR_ALIGNS, CODEBOOKS, COMPAT_PQX, DEFAULT_ACTIVATION_BITS,
     DEFAULT_NATIVE_ROTATION, DEFAULT_TRELLIS_ROTATION, FLOAT_DTYPES, FORMAT_VERSION, LEAF_TRELLIS_FORMATS,
-    NATIVE_FORMATS, NONE_CODEBOOK, PAD_TO, QUANT_FORMAT_URTQ1, QUANT_METHOD,
+    MAX_METADATA_BYTES, NATIVE_FORMATS, NONE_CODEBOOK, PAD_TO, QUANT_FORMAT_URTQ1, QUANT_METHOD,
     RESERVED_MUST_UNDERSTAND_TOKENS, RING_CODEBOOK, SIDECAR_NGRAM, TORCH_TO_WIRE_DTYPE,
     URTQ1_ACTIVATION_FORMATS, URTQ1_ACTIVATION_PRECISION_TOKEN, URTQ1_CODEBOOK, URTQ1_MARKER, URTQ1_WEIGHT,
     WIRE_WIDTH, extract_leaf_suffix, is_pad_key, native_rotation_tokens, read_header, read_metadata,
@@ -145,6 +145,7 @@ class CheckpointSpec:
     sidecar_files: dict[str, str] = field(default_factory=dict)
     excluded_components: tuple[str, ...] = ()
     sidecar_sha256: str = ""
+    key_files: dict[str, str] = field(default_factory=dict, repr=False)  # Tensor key -> shard name.
 
     def __post_init__(self):
         """sidecar_specs holds every n-gram table in declared order. sidecar_spec is the only table, or None with
@@ -288,7 +289,7 @@ def check_parity(a, b):
     require(summary(a) == summary(b), "quantization_config mismatch")
 
 
-def _config(root, cfg, supported_tokens):
+def _config(root, cfg, supported_tokens, release=None):
     paths = [root / name for name in SIDECAR_CONFIG_NAMES]
     found = [p for p in paths if p.exists() or p.is_symlink()]
     require(len(found) <= 1, f"ambiguous quantization_config sidecar files: {', '.join(p.name for p in found)}")
@@ -302,8 +303,13 @@ def _config(root, cfg, supported_tokens):
     if found:
         path, = found
         require(path.is_file(), f"invalid sidecar {path.name}")
-        sidecar_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
-        q = validate_raw_quant_config(read_metadata(path), supported_tokens=supported_tokens)
+        if release is None:
+            with path.open("rb") as file:
+                raw = file.read(MAX_METADATA_BYTES + 1)  # read_metadata refuses the extra byte.
+        else:
+            raw = release.read(path.name)
+        sidecar_sha256 = hashlib.sha256(raw).hexdigest()
+        q = validate_raw_quant_config(read_metadata(path, raw), supported_tokens=supported_tokens)
         if summary is not None:
             check_parity(summary, q)
     require(q is not None, "missing quantization_config")
@@ -373,9 +379,9 @@ def _check_markers(file, markers, parallel=True):
         raise ValueError(f"{first[1]} invalid marker")
 
 
-def _read_shard(path, *, parallel_markers=True):
+def _read_shard(path, *, parallel_markers=True, release=None):
     require(path.is_file(), f"missing shard {path.name}")
-    with path.open("rb", buffering=0) as file:
+    with path.open("rb", buffering=0) if release is None else release.file(path.name) as file:
         _, tensors, header_end = read_header(file)
         cursor = header_end
         pads, markers = [], []
@@ -396,9 +402,9 @@ def _read_shard(path, *, parallel_markers=True):
     return tensors, header_end
 
 
-def _read_named_shard(root, filename, parallel_markers=True):
+def _read_named_shard(root, filename, parallel_markers=True, release=None):
     require(Path(filename).name == filename and filename.endswith(".safetensors"), "invalid shard name")
-    return _read_shard(root / filename, parallel_markers=parallel_markers)
+    return _read_shard(root / filename, parallel_markers=parallel_markers, release=release)
 
 
 def _sidecar_paths(root, q, indexed):
@@ -417,14 +423,14 @@ def _sidecar_paths(root, q, indexed):
     return declared
 
 
-def _physical(root, q):
+def _physical(root, q, release=None):
     index = root / "model.safetensors.index.json"
     indexed = index.is_file()
     sidecars = _sidecar_paths(root, q, indexed)
     profile = q["compat_profile"]
     align = q.get("shard_alignment", {})
     if indexed:
-        obj = read_metadata(index)
+        obj = read_metadata(index, release and release.read(index.name))
         weights = obj.get("weight_map")
         require(isinstance(weights, dict) and weights, "invalid weight_map")
         require(all(isinstance(s, str) for s in weights.values()), "invalid shard names")
@@ -458,8 +464,8 @@ def _physical(root, q):
         from concurrent.futures import ThreadPoolExecutor
         pool = ThreadPoolExecutor(max_workers=min(_SHARD_READ_WORKERS, len(names)))
     try:
-        reads = (pool.map(lambda name: _read_named_shard(root, name, False), names) if pool
-                 else map(lambda name: _read_named_shard(root, name), names))
+        reads = (pool.map(lambda name: _read_named_shard(root, name, False, release), names) if pool
+                 else map(lambda name: _read_named_shard(root, name, release=release), names))
         for filename, (new, cursor) in zip(names, reads):
             path = root / filename
             require(cursor % align.get("header_align_bytes", 1) == 0, f"{filename} header_align_bytes")
@@ -480,7 +486,7 @@ def _physical(root, q):
         require(type(total) is int and total == sum(t["n_bytes"] for t in tensors.values()), "total_size")
     tables = {}
     for rel in sidecars:
-        table, new = ring.inspect_ple_sidecar_with_tensors(root / rel)
+        table, new = ring.inspect_ple_sidecar_with_tensors(root / rel if release is None else release.file(rel))
         require(table.prefix not in tables, f"duplicate sidecar prefix {table.prefix}")
         require(all(t.keys().isdisjoint(new) for t in (tensors, *(t for _, _, t in tables.values()))),
                 "duplicate sidecar key")
@@ -703,11 +709,15 @@ def _tied(cfg, hf_config, leaves):
 
 
 def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=SUPPORTED_TOKENS,
-                                 auxiliary_groups=None) -> CheckpointSpec:
+                                 auxiliary_groups=None, release=None) -> CheckpointSpec:
+    """release (release.Release) binds every byte to one outside digest. Metadata is parsed from verified bytes. The
+    headers, pads and markers of each shard and sidecar are read from the descriptor that is then hashed in full."""
     root = Path(model_dir)
-    cfg = read_metadata(root / "config.json")
-    q, sidecar_sha256 = _config(root, cfg, supported_tokens)
-    shards, tables, pads, _ = _physical(root, q)
+    cfg = read_metadata(root / "config.json", release and release.read("config.json"))
+    q, sidecar_sha256 = _config(root, cfg, supported_tokens, release)
+    shards, tables, pads, locations = _physical(root, q, release)
+    if release is not None:
+        release.verify(sorted({path.name for path, _ in locations.values()} | {rel for rel, _, _ in tables.values()}))
     excluded = tuple(q.get("excluded_components", ()))
     covered = sorted(p for p in tables for c in excluded if in_component(p, c))
     require(not covered, f"excluded_components cover sidecars {covered}")
@@ -743,4 +753,5 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
                           sidecar_specs=tuple(table for _, table, _ in tables.values()),
                           sidecar_files={prefix: rel for prefix, (rel, _, _) in tables.items()},
                           excluded_components=excluded,
-                          sidecar_sha256=sidecar_sha256)
+                          sidecar_sha256=sidecar_sha256,
+                          key_files={key: path.name for key, (path, _) in locations.items()})
