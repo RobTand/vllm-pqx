@@ -10,10 +10,11 @@ group rules. This module adds what its file path lacks: a name space bound to th
 representation of every layer cache of the whole model, a digest in each file that covers the block's own name and bytes,
 proof of the storage tier, and transfers between the file and the KV pages past the page cache.
 
-Run the engine in its own process, as `vllm serve` does. With VLLM_ENABLE_V1_MULTIPROCESSING=0 the engine polls for the
-load without a pause and holds the interpreter lock, so the transfer threads almost stop.
+The engine must run in its own process, as `vllm serve` does. With VLLM_ENABLE_V1_MULTIPROCESSING=0 the engine polls for
+the load without a pause and holds the interpreter lock, so the transfer threads almost stop. The connector refuses that.
 """
 
+import contextlib
 import ctypes
 import hashlib
 import json
@@ -37,7 +38,7 @@ from vllm.v1.kv_offload.fs.worker import ThreadPoolFSWorker
 
 from .release import RELEASE_ENV
 from .spec_ext import require
-from .tiering import require_tier, statx, storage_of
+from .tiering import require_tier, statx, storage_of, submit
 
 logger = logging.getLogger(__name__)
 ALIGN = 4096  # Every page starts at a multiple of this in the file, so any drive accepts the offset and the length.
@@ -107,6 +108,8 @@ class PqxKVConnector(OffloadingConnector):
     config and the pin come from the release that this engine verified and that its loader reads."""
 
     def __init__(self, vllm_config, role, kv_cache_config):
+        require(os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING", "1").strip() != "0",
+                "KV store: the engine must run in its own process; unset VLLM_ENABLE_V1_MULTIPROCESSING or set it to 1")
         transfer, quant = vllm_config.kv_transfer_config, getattr(vllm_config, "quant_config", None)
         extra, release = transfer.kv_connector_extra_config, getattr(quant, "release", None)
         require(release is not None and set(quant.checkpoint.key_files.values()) <= release.verified,
@@ -290,14 +293,37 @@ class PinnedKVWorker(ThreadPoolFSWorker):
 
     @staticmethod
     def _discard(file_path, fd):
-        """Remove the file that was read, but not a newer one that has taken its name."""
-        bad = os.fstat(fd)
+        """Remove the file that was read. A writer can replace it at any time, so nothing is deleted under its name: the
+        rename takes the file that has the name now, and only then can the identity check and the removal see one file. A
+        newer file gets its name back, unless a still newer one has it."""
+        taken = f"{file_path}.{uuid.uuid4().hex}.bad"
         try:
-            now = os.stat(file_path)
-            if (now.st_dev, now.st_ino) == (bad.st_dev, bad.st_ino):
-                os.unlink(file_path)
+            os.rename(file_path, taken)
         except FileNotFoundError:
-            pass
+            return
+        bad, now = os.fstat(fd), os.stat(taken)
+        if (now.st_dev, now.st_ino) != (bad.st_dev, bad.st_ino):
+            with contextlib.suppress(FileExistsError):
+                os.link(taken, file_path)
+        os.unlink(taken)
+
+    def submit_io(self, file_ops, is_store, ready_event):
+        """Every file of a job, or none: vLLM registers a job only after all of its files are submitted, so a file that is
+        already in flight when a later submit fails must end here."""
+        move = self.write_block if is_store else self._load_block
+
+        def transfer(path, ops):
+            ready_event.synchronize()
+            move(path, ops)
+
+        started = []
+        try:
+            for path, ops in file_ops:
+                started.append(submit(self._pool, transfer, path, ops))
+        except BaseException:
+            self._end(started)
+            raise
+        return started
 
     @staticmethod
     def _settle(completions):
@@ -313,13 +339,19 @@ class PinnedKVWorker(ThreadPoolFSWorker):
         for completion in completions:
             completion.result()
 
+    @staticmethod
+    def _end(completions):
+        """Cancel what has not started and wait for the rest, however long it takes: the caller frees the KV pages next."""
+        started = [c for c in completions if not c.cancel()]
+        while late := futures_wait(started, timeout=DRAIN_SECONDS).not_done:
+            logger.error("KV store: %d transfers still use KV pages after %s s; waiting for them", len(late), DRAIN_SECONDS)
+        return started
+
     def shutdown(self):
         """get_finished reports a failed job. A stop only ends the I/O, so it does not raise that error again."""
-        completions = [c for t in self._transfers.values() for c in t.completions]
+        started = self._end([c for t in self._transfers.values() for c in t.completions])
         self._transfers.clear()
-        self._pool.shutdown(wait=False, cancel_futures=True)
-        started = [c for c in completions if not c.cancelled()]  # A cancelled one never tells a waiter.
-        self._settle(started)
+        self._pool.shutdown(wait=True)
         if failed := sum(c.exception() is not None for c in started):
             logger.warning("KV store: %d transfers had failed when the worker stopped", failed)
         self.shutdown_backend()

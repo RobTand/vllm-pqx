@@ -62,6 +62,7 @@ class Native:
 
     def __init__(self):
         self.jobs, self.fail, self.landed, self.inline, self.gate = {}, set(), [], [], threading.Event()
+        self.waited = threading.Event()  # A caller has entered the wait of a read.
         self.gate.set()
 
     def ngram_gather_start_cpu(self, fd, base, width, ids, first, rows, out, inline_runs=0):
@@ -84,6 +85,7 @@ class Native:
         return key
 
     def ngram_gather_wait_cpu(self, key):
+        self.waited.set()
         self.jobs.pop(key).join() if key in self.jobs else pytest.fail(f"handle {key} was waited for twice")
         self.jobs[f"done {key}"] = None  # Keeps the numbers unique.
         if key in self.fail:
@@ -203,13 +205,19 @@ def test_stale_foreign_and_repeated_ops_are_refused(tmp_path):
         a.start(ids)
 
 
-def blocked(call):
-    """Run call on another thread and show that it cannot end before the reads do."""
+def blocked(call, waited):
+    """Run call on another thread and show that it waits for the reads. waited is set at the entry of that wait."""
     result = []
-    thread = threading.Thread(target=lambda: result.append(call()))
+
+    def run():
+        try:
+            result.append(call())
+        except Exception as exc:
+            result.append(exc)
+
+    thread = threading.Thread(target=run)
     thread.start()
-    thread.join(0.05)
-    assert not result and thread.is_alive()
+    assert waited.wait(30) and not result
     return lambda: (thread.join(30), result)[1]
 
 
@@ -221,7 +229,8 @@ def test_late_reads_end_before_the_slabs_are_used_again(tmp_path, how):
     table = opened(path, spec, sha, budget_bytes=4 * 66 * 2, ext=native)
     native.gate.clear()
     late, fd = table.start(torch.arange(8)), table._io.table.fd
-    finish = blocked({"cancel": lambda: table.cancel(late), "close": table.close, "next step": lambda: table.start(torch.arange(20, 28))}[how])
+    finish = blocked({"cancel": lambda: table.cancel(late), "close": table.close, "next step": lambda: table.start(torch.arange(20, 28))}[how],
+                     native.waited)
     assert native.landed == [] and os.fstat(fd)
     native.gate.set()
     op, = finish()
@@ -264,6 +273,32 @@ def test_a_launch_that_fails_after_the_first_plane_keeps_no_read(tmp_path):
         table.start(torch.arange(4))
     assert native.landed == [1] and table._io.op is None
     del native.ngram_gather_start_cpu
+    assert torch.equal(table.finish(table.start(torch.arange(4)))[:, :64], values[:4])
+    table.close()
+
+
+def test_a_read_that_a_failed_submit_left_in_the_queue_never_runs(tmp_path, monkeypatch, one_pool_thread):
+    """The second submit queues its read, then finds no thread. The first read still writes to the slab."""
+    path, sha, spec, values, _ = raw_engram(tmp_path)
+    table, held, waited, ran = opened(path, spec, sha), threading.Event(), threading.Event(), []
+    read, settle = rt._Io._read, rt.settle
+
+    def slow(io, view, rows, k, *args):
+        assert held.wait(30)
+        read(io, view, rows, k, *args)
+        ran.append(k)
+
+    monkeypatch.setattr(rt._Io, "_read", slow)
+    monkeypatch.setattr(rt, "settle", lambda futures: waited.set() or settle(futures))
+    finish = blocked(lambda: table.start(torch.arange(4)), waited)
+    slab = table._io.slabs[0][0]
+    held.set()
+    error, = finish()
+    assert "can't start new thread" in str(error) and ran == [0] and table._io.op is None
+    slab.fill_(7)  # The next step owns the slab.
+    table._io.pool.submit(int).result(30)  # The one thread has passed the queue entry of the refused read.
+    assert ran == [0] and (slab == 7).all()
+    one_pool_thread.undo()
     assert torch.equal(table.finish(table.start(torch.arange(4)))[:, :64], values[:4])
     table.close()
 
@@ -355,7 +390,7 @@ def test_garbage_collection_waits_for_reads_in_flight(tmp_path):
     fd = table._io.table.fd
     native.gate.clear()
     table.start(torch.arange(3))
-    threading.Timer(0.05, native.gate.set).start()
+    native.waited.set = native.gate.set  # The reads land only after the collector waits for them.
     del table
     import gc
     gc.collect()

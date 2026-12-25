@@ -17,7 +17,7 @@ import torch
 from .release import hash_fd, identity, pread_exact
 from .ring import _decode, validate_ple_sidecar_header
 from .spec_ext import MAX_SAFETENSORS_HEADER_BYTES, WIRE_WIDTH, read_header, require
-from .tiering import _pinned_alloc_bytes, fadvise, require_tier, run_all, settle
+from .tiering import _pinned_alloc_bytes, fadvise, require_tier, run_all, settle, submit
 
 PAGE = 4096
 E8M0_GROUP = 32
@@ -152,7 +152,7 @@ class _Io:
                 self.pool = self.pool or ThreadPoolExecutor(8, thread_name_prefix="row-table")
                 view, rows = memoryview(dst.numpy()).cast("B"), ids.tolist()
                 for k in range(min(8, len(rows))):
-                    handles.append(self.pool.submit(self._read, view, rows, k, offset, width))
+                    handles.append(submit(self.pool, self._read, view, rows, k, offset, width))
             op.launched += len(ids) * width
 
     def _read(self, view, rows, k, offset, width):

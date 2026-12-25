@@ -210,6 +210,33 @@ def test_the_repair_keeps_a_newer_file(kv, tmp_path, monkeypatch):
     assert torch.equal(pages[1], pages[0])
 
 
+@pytest.mark.parametrize("call", ("rename", "stat", "link", "unlink"))
+def test_the_cleanup_never_deletes_a_file_that_a_writer_has_replaced(kv, tmp_path, monkeypatch, call):
+    """The writer publishes a repaired block right before each system call of the cleanup, so also between check and removal."""
+    pages = random_pages(4, PAGE)
+    w, path, published = worker(kv, tmp_path, pages), f"{tmp_path}/x.bin", []
+    w.write_block(path, ops(pages, 0))
+    good, real = open(path, "rb").read(), getattr(os, call)
+    open(path, "wb").write(bytes(len(good)))
+
+    def replaced(*args, **kwargs):
+        published.append(1)
+        open(path + ".new", "wb").write(good)
+        os.replace(path + ".new", path)
+        return real(*args, **kwargs)
+
+    if call == "link":  # Only a cleanup that has taken a newer file comes here, and then a still newer one appears.
+        rename = os.rename
+        monkeypatch.setattr(os, "rename", lambda *a: (open(path + ".n", "wb").write(good), os.replace(path + ".n", path), rename(*a))[2])
+    monkeypatch.setattr(os, call, replaced)
+    with pytest.raises(OSError, match="digest mismatch"):
+        w.read_block(path, ops(pages, 1))
+    monkeypatch.undo()
+    assert published and os.listdir(tmp_path) == ["x.bin"]
+    w.read_block(path, ops(pages, 1))
+    assert torch.equal(pages[1], pages[0])
+
+
 def test_refusals_leave_no_file(kv, tmp_path, monkeypatch):
     pages = random_pages(3, PAGE)
     path = f"{tmp_path}/b.bin"
@@ -304,7 +331,7 @@ def engine(verified=("a.safetensors",), **extra):
               kv_transfer_config=NS(kv_load_failure_policy="recompute", kv_connector_extra_config=extra))
 
 
-def test_the_connector_takes_model_and_config_from_the_verified_release(kv):
+def test_the_connector_takes_model_and_config_from_the_verified_release(kv, monkeypatch):
     made = kv.PqxKVConnector(engine(), "worker", plan())
     assert made.extra["descriptor"] == {"release": "p" * 64} | kv.describe(TEXT, plan())
     for change, match in ((lambda e: setattr(e, "quant_config", None), "serve a PQX release"),
@@ -315,6 +342,12 @@ def test_the_connector_takes_model_and_config_from_the_verified_release(kv):
         change(bad)
         with pytest.raises(ValueError, match=match):
             kv.PqxKVConnector(bad, "worker", plan())
+    with monkeypatch.context() as patch:
+        patch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+        with pytest.raises(ValueError, match="unset VLLM_ENABLE_V1_MULTIPROCESSING"):
+            kv.PqxKVConnector(engine(), "worker", plan())
+        patch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
+        kv.PqxKVConnector(engine(), "worker", plan())
     for value in ("false", "true", 0, 1, None):
         with pytest.raises(ValueError, match="must be true or false"):
             kv.PqxKVConnector(engine(allow_window_replay=value), "worker", plan(windows=()))
@@ -525,7 +558,7 @@ def test_the_block_path_makes_three_system_calls(kv, tmp_path, monkeypatch):
     assert calls == ["open", "preadv", "close"] and flags[0] & os.O_DIRECT
 
 
-def test_a_failed_file_ends_the_job_only_after_its_other_files(kv, tmp_path):
+def test_a_failed_file_ends_the_job_only_after_its_other_files(kv, tmp_path, monkeypatch):
     """vLLM's wait raises at the first bad file while the others still write to KV pages."""
     w, gate, landed = worker(kv, tmp_path, random_pages(1, PAGE)), threading.Event(), []
 
@@ -533,7 +566,8 @@ def test_a_failed_file_ends_the_job_only_after_its_other_files(kv, tmp_path):
         raise OSError("digest mismatch")
 
     w.submit(3, [(bad,), (lambda: (gate.wait(30), landed.append(1)),)])
-    result = []
+    result, waited, real = [], threading.Event(), kv.futures_wait
+    monkeypatch.setattr(kv, "futures_wait", lambda *a, **k: waited.set() or real(*a, **k))
 
     def wait():
         try:
@@ -543,8 +577,7 @@ def test_a_failed_file_ends_the_job_only_after_its_other_files(kv, tmp_path):
 
     thread = threading.Thread(target=wait)
     thread.start()
-    thread.join(0.05)
-    assert not result
+    assert waited.wait(30) and not result
     gate.set()
     thread.join(30)
     assert result == [("digest mismatch", [1])]
@@ -554,15 +587,53 @@ def test_a_failed_file_ends_the_job_only_after_its_other_files(kv, tmp_path):
     assert w.stopped and not w._transfers
 
 
-def test_a_transfer_that_never_ends_is_fatal(kv, tmp_path, monkeypatch):
+def test_a_late_transfer_fails_the_wait_and_holds_the_stop(kv, tmp_path, monkeypatch):
     monkeypatch.setattr(kv, "DRAIN_SECONDS", 0.05)
-    w, gate = worker(kv, tmp_path, random_pages(1, PAGE), io_threads=1), threading.Event()
-    w.submit(1, [(gate.wait, 30), (gate.wait, 30)])
+    w, gate, landed, began = worker(kv, tmp_path, random_pages(1, PAGE), io_threads=1), threading.Event(), [], threading.Event()
+    transfer = lambda n: (began.set(), gate.wait(30), landed.append(n))
+    w.submit(1, [(transfer, 1), (transfer, 2)])
+    assert began.wait(30)
     with pytest.raises(RuntimeError, match="2 transfers did not end"):
         w.wait({1})
-    with pytest.raises(RuntimeError, match="1 transfers did not end"):  # The queued one was cancelled.
-        w.shutdown()
-    gate.set()
+    monkeypatch.setattr(kv.logger, "error", lambda text, late, seconds: gate.set() if late == 1 else pytest.fail(text))
+    w.shutdown()  # It reports the transfer that it waits for, and returns only after that one. The queued one was cancelled.
+    assert landed == [1] and w.stopped and not w._transfers
+
+
+def test_a_failed_submit_ends_the_files_in_flight(kv, tmp_path, monkeypatch, one_pool_thread):
+    """vLLM registers a job only after its last submit, so nobody else can find the first file."""
+    pages, paths = random_pages(4, PAGE), [f"{tmp_path}/{i}.bin" for i in range(2)]
+    w, held, waited, result = worker(kv, tmp_path, pages, io_threads=4), threading.Event(), threading.Event(), []
+    for i, path in enumerate(paths):
+        w.write_block(path, ops(pages, i))
+    untouched, load, real = pages[3].clone(), w._load_block, kv.futures_wait
+    w._load_block = lambda path, block: (held.wait(30), load(path, block))
+    monkeypatch.setattr(kv, "futures_wait", lambda *a, **k: waited.set() or real(*a, **k))
+
+    def job():
+        try:
+            w.submit_io([(path, ops(pages, 2 + i)) for i, path in enumerate(paths)], False, NS(synchronize=lambda: None))
+        except RuntimeError as exc:
+            result.append((str(exc), torch.equal(pages[2], pages[0])))
+
+    thread = threading.Thread(target=job)
+    thread.start()
+    assert waited.wait(30) and not result
+    held.set()
+    thread.join(30)
+    assert result == [("can't start new thread", True)]
+    w.shutdown()
+    assert torch.equal(pages[3], untouched) and w.stopped  # The queued file never reached its page.
+
+
+def test_a_job_moves_every_file(kv, tmp_path):
+    pages, order = random_pages(4, PAGE), []
+    w, ready = worker(kv, tmp_path, pages), NS(synchronize=lambda: order.append(1))
+    for store, rows in ((True, (0, 1)), (False, (2, 3))):
+        for done in w.submit_io([(f"{tmp_path}/{i}.bin", ops(pages, row)) for i, row in enumerate(rows)], store, ready):
+            done.result(30)
+    assert torch.equal(pages[2:], pages[:2]) and len(order) == 4
+    w.shutdown()
 
 
 def test_nixl_uses_the_port_that_reaches_the_peer(monkeypatch):

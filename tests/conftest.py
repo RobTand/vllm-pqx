@@ -1,7 +1,9 @@
 """Only the vLLM interfaces used by the plugin."""
 
 import os
+import re
 import sys
+import threading
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -16,6 +18,21 @@ def isolate_runtime_settings(monkeypatch):
     for key in tuple(os.environ):
         if key.startswith(("PQX_", "VLLM_PQX_")) and key != "PQX_TEST_TRACKED_FILES":
             monkeypatch.delenv(key)
+
+
+@pytest.fixture
+def one_pool_thread(monkeypatch):
+    """The system gives each executor its first thread and refuses the next ones. CPython has queued the work by then."""
+    real = threading.Thread.start
+
+    def start(self):
+        if re.fullmatch(r"(ThreadPoolExecutor-\d+|row-table|ple-pread)_[1-9]\d*", self.name):
+            raise RuntimeError("can't start new thread")
+        real(self)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", start)
+        yield patch
 
 
 @pytest.fixture

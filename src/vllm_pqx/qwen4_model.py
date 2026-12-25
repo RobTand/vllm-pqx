@@ -1223,7 +1223,7 @@ class _PqxQwen4Model:
             if moved_from_gpu and torch.cuda.is_available():
                 torch.cuda.empty_cache()
         bind = table.bind_streaming_sidecar if decision.mode == "streaming" else table.load_from_sidecar
-        extra = dict(placement=decision) if decision.mode == "streaming" else {}
+        extra = dict(placement=decision, release_sha256=cfg.release and cfg.release.digest(SIDECAR_NGRAM)) if decision.mode == "streaming" else {}
         bind(path, config=cfg, mapped_owner=owner, ple_embedding=parent, **extra)
         if decision.active_transport != table.active_transport:
             decision = replace(decision, active_transport=table.active_transport)

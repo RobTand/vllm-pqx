@@ -7,7 +7,7 @@ import os
 import struct
 import threading
 import weakref
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as futures_wait
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -746,9 +746,13 @@ class RdmaRowSource:
     @classmethod
     def from_mount(cls, endpoint, sidecar_path, layout, *, ext=None, fadvise_dontneed=False,
                    expected_file_sha256=None, remote_path=None):
-        """Open the mirror inside mount_root, verify its digest and identity. OSError means: use local rows."""
+        """Open the mirror inside mount_root, verify its digest and identity. OSError means: use local rows.
+        expected_file_sha256 is the digest of the sidecar in a pinned release. Another PQX_RDMA_SHA256 is then refused."""
         if endpoint is None or not endpoint.reachable or endpoint.mount_root is None:
             raise OSError(errno.ENODEV, "RDMA mount unavailable")
+        pins = {parse_rdma_sha256(d) for d in (expected_file_sha256, endpoint.expected_file_sha256) if d is not None}
+        _check(len(pins) <= 1, f"{RDMA_SHA256_ENV} names another file than the pinned release")
+        digest = next(iter(pins), None)
         resolved_root = Path(endpoint.mount_root).resolve(strict=True)
         if not resolved_root.is_dir():
             raise OSError(errno.ENOTDIR, "RDMA mount_root is not a directory")
@@ -768,9 +772,6 @@ class RdmaRowSource:
         try:
             require_tier(fd, "rdma", RDMA_ROOT_ENV)
             fid = file_identity(fd)
-            digest = expected_file_sha256 if expected_file_sha256 is not None else endpoint.expected_file_sha256
-            if digest is not None:
-                digest = parse_rdma_sha256(digest)
             if fid != layout.file_id:
                 _check(digest is not None, "distinct RDMA mirror requires expected_file_sha256")
                 _check(fid[2] == layout.file_id[2], "RDMA mirror size differs from the PLE sidecar")
@@ -834,6 +835,33 @@ def settle(futures):
         future.result()
 
 
+def submit(pool, call, *args) -> Future:
+    """pool.submit for a call that writes to memory its caller owns. An executor queues a call before it starts a thread, so
+    a submit that raises can leave the call behind for a thread that already runs. The future here is older than the
+    queue entry: when this raises, the call has ended or never starts."""
+    future = Future()
+
+    def run():
+        if future.set_running_or_notify_cancel():
+            try:
+                result = call(*args)
+            except BaseException as exc:
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
+
+    try:
+        pool.submit(run)
+    except BaseException:
+        if not future.cancel():
+            try:
+                settle([future])
+            except Exception:
+                pass  # The error of the submit is already on its way to the caller.
+        raise
+    return future
+
+
 def fadvise(fd, offset, length, advice):
     if hasattr(os, "posix_fadvise"):
         os.posix_fadvise(fd, offset, length, getattr(os, advice))
@@ -871,7 +899,7 @@ class FdPreadRowSource:
         if self.ext is not None:
             return self.ext.ngram_gather_start_cpu(self.fd, self.base, self.width, row_ids, 0, self.rows, dst_buf)
         self._pool = self._pool or ThreadPoolExecutor(1, thread_name_prefix="ple-pread")
-        return self._pool.submit(self._read, row_ids.tolist(), memoryview(dst_buf.numpy()).cast("B"))
+        return submit(self._pool, self._read, row_ids.tolist(), memoryview(dst_buf.numpy()).cast("B"))
 
     def _finish(self, job):
         if self.ext is not None:

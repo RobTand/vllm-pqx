@@ -1,5 +1,6 @@
 """CPU unit tests for clean-room Qwen4 registration, ROCm aliasing, and native pqx-1.0 model loading."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,8 @@ from torch import nn
 from _checkpoint import MODEL
 from _qwen4 import SMALL_TEXT_CONFIG, fake_ngram_ext, write_native_qwen4_checkpoint
 import vllm_pqx
-from vllm_pqx import qwen4_model as qm, qwen4_ple as ple, tiering, spec, stacked_linear
+from test_release import seal
+from vllm_pqx import qwen4_model as qm, qwen4_ple as ple, release, tiering, spec, stacked_linear
 
 GB = 1 << 30
 
@@ -975,3 +977,66 @@ def test_streaming_ngram_upstream_ids_opaque_custom_op_compile_and_companion_imm
         lib._destroy()
 
     model.close()
+
+
+def test_an_rdma_mirror_is_the_sidecar_of_the_pinned_release(runtime, tmp_path, monkeypatch):
+    """A mirror with one other trellis word has the same layout and companions, and PQX_RDMA_SHA256 can name its bytes."""
+    monkeypatch.setattr(spec, "_AUXILIARY_GROUPS", {})
+    monkeypatch.setattr(stacked_linear, "_REGISTRY", {})
+    monkeypatch.setattr(tiering, "require_tier", lambda *a: None)
+    qm.build_qwen4_model_classes.cache_clear()
+    qm.register_gdn_auxiliary_groups(text_config=SMALL_TEXT_CONFIG)
+    qm.register_qwen4_stacked_linears()
+    qm.register_qwen4_sidecar()
+    _install_fake_qwen4_backend(runtime)
+    runtime.module("vllm.platforms", current_platform=SimpleNamespace(is_rocm=lambda: False))
+    runtime.module("vllm.config", get_current_vllm_config=lambda: SimpleNamespace(load_config=SimpleNamespace(load_format="pqx")))
+    root, mount = tmp_path / "release", tmp_path / "mount"
+    mount.mkdir()
+    write_native_qwen4_checkpoint(root, text_config=SMALL_TEXT_CONFIG)
+    monkeypatch.setenv(release.RELEASE_ENV, seal(root))
+    monkeypatch.setenv(tiering.RDMA_ROOT_ENV, str(mount))
+    monkeypatch.setenv(tiering.PLE_SOURCE_ENV, "rdma")
+    good = (root / spec.SIDECAR_NGRAM).read_bytes()
+    with open(root / spec.SIDECAR_NGRAM, "rb") as file:
+        _, tensors, at = spec.read_header(file)
+    for name, desc in tensors.items():
+        if name.endswith(".trellis"):
+            break
+        at += desc["n_bytes"]
+    other = bytearray(good)
+    other[at + 2] ^= 1  # The first code word of row 0.
+    other = bytes(other)
+
+    def serve(mirror, digest):
+        (mount / spec.SIDECAR_NGRAM).write_bytes(mirror)
+        monkeypatch.setenv(tiering.RDMA_SHA256_ENV, digest) if digest else monkeypatch.delenv(tiering.RDMA_SHA256_ENV, raising=False)
+        cfg = runtime.config.from_config(json.loads((root / "config.json").read_text())["quantization_config"])
+        cfg.packed_modules_mapping.update({"in_proj_ba": ["in_proj_b", "in_proj_a"], "kv_proj": ["key_proj", "value_proj"]})
+        cfg.maybe_update_config(str(root))
+        cls, _ = qm.build_qwen4_model_classes()
+        cfg.apply_vllm_mapper(cls.hf_to_vllm_mapper)
+        engine = SimpleNamespace(
+            quant_config=cfg, cache_config=SimpleNamespace(kv_cache_memory_bytes=1 << 20, gpu_memory_utilization=0.9),
+            scheduler_config=SimpleNamespace(max_num_seqs=4),
+            parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1, enable_expert_parallel=False,
+                                            use_sequence_parallel_moe=False),
+            model_config=SimpleNamespace(model=str(root), hf_config=SimpleNamespace(), hf_text_config=SimpleNamespace(**SMALL_TEXT_CONFIG),
+                                         enforce_eager=True, max_model_len=2048, multimodal_config=SimpleNamespace(language_model_only=True)))
+        model = cls(vllm_config=engine)
+        model._pqx_ple_topology = tiering.HostTopology(True, GB, GB, rdma_store=tiering.probe_configured_rdma())
+        table = model.language_model.model.layers[1].ple.ple_embedding.ngram_embedding
+        table.ext = fake_ngram_ext()
+        model.load_weights(_read_shard_weights(root / MODEL))
+        assert table.active_transport == "rdma"
+        model.close()
+
+    sha = lambda raw: hashlib.sha256(raw).hexdigest()
+    with pytest.raises(ValueError, match="PQX_RDMA_SHA256 names another file than the pinned release"):
+        serve(other, sha(other))
+    with pytest.raises(ValueError, match="mirror sha256 mismatch"):
+        serve(other, None)
+    with pytest.raises(ValueError, match="mirror sha256 mismatch"):
+        serve(other, sha(good))
+    serve(good, None)
+    serve(good, sha(good).upper())

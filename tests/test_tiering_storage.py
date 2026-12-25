@@ -195,6 +195,21 @@ class Held:
         self.events.append("transport closed")
 
 
+class Contended:
+    """A lock that reports a caller that has to wait for it."""
+
+    def __init__(self, lock, blocked):
+        self.lock, self.blocked = lock, blocked
+
+    def __enter__(self):
+        if not self.lock.acquire(blocking=False):
+            self.blocked.set()
+            self.lock.acquire()
+
+    def __exit__(self, *exc):
+        self.lock.release()
+
+
 @pytest.mark.parametrize("kind", ("transport", "descriptor", "mirror"))
 def test_close_waits_for_a_gather_that_another_thread_waits_for(tmp_path, kind):
     held, endpoint = Held(), tiering.RdmaEndpoint("r", "rdma://r", 0)
@@ -214,9 +229,11 @@ def test_close_waits_for_a_gather_that_another_thread_waits_for(tmp_path, kind):
     waiter = threading.Thread(target=source.wait_gather, args=(handle,))
     waiter.start()
     assert held.waiting.wait(30)
+    blocked, gathers = threading.Event(), source._inner._gathers if kind == "mirror" else source._gathers
+    gathers.lock = Contended(gathers.lock, blocked)
     closer = threading.Thread(target=lambda: (source.close(), held.events.append("closed")))
     closer.start()
-    closer.join(0.05)  # Without the lock the close would end here.
+    assert blocked.wait(30)  # The close has found the lock of the waiting thread.
     assert held.events == ["start"] and all(r() is not None for r in held.refs)
     held.done.set()
     waiter.join(30), closer.join(30)
@@ -267,6 +284,21 @@ def test_an_interrupted_wait_returns_only_after_the_read_ended(monkeypatch):
         tiering.settle([future])
     assert landed == [1] and len(calls) == 2
     pool.shutdown()
+
+
+def test_a_failed_submit_waits_for_the_call_that_it_started(monkeypatch):
+    began, release, landed, real = threading.Event(), threading.Event(), [], tiering.futures_wait
+
+    class Pool:
+        def submit(self, run):  # A free thread takes the queue entry before the executor finds that it cannot start another.
+            threading.Thread(target=run).start()
+            assert began.wait(30)
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(tiering, "futures_wait", lambda futures: release.set() or real(futures))
+    with pytest.raises(RuntimeError, match="can't start"):
+        tiering.submit(Pool(), lambda: (began.set(), release.wait(30), landed.append(1)))
+    assert landed == [1]
 
 
 def test_fabric_is_found_by_route(tmp_path, monkeypatch):
