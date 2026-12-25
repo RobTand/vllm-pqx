@@ -9,7 +9,7 @@ from vllm.model_executor.utils import set_weight_attrs
 
 from . import ops
 from .runtime_contract import SLAB_ALIGNMENT as _MOE_SLAB_ALIGN, aligned_slab_slot
-from .spec_ext import MOE_REFERENCE_TOKEN, QUANT_FORMAT_URTQ1, TILE, URTQ1_WEIGHT, require
+from .spec_ext import MOE_BOUNDARY_TOKENS, MOE_REFERENCE_TOKEN, QUANT_FORMAT_URTQ1, TILE, URTQ1_WEIGHT, require
 from .tp_spans import require_tp
 
 # Native MoE kernels implement tanh-approximate GELU (not exact erf GELU).
@@ -123,8 +123,14 @@ class PqxMoEMethod(FusedMoEMethodBase):
             raise NotImplementedError(f"{self.prefix} swiglu_limit requires silu activation")
         self.swiglu_limit = next(iter(limits.values()), None)
         self.act_limit = self.swiglu_limit or 0.0
-        self.reference = self.config is not None and MOE_REFERENCE_TOKEN in self.config.checkpoint.must_understand
-        require(not self.reference or self.act_name == "silu" and self.act_limit, f"{self.prefix} {MOE_REFERENCE_TOKEN} needs clamped silu")
+        self.boundary = next(iter(self.config.checkpoint.must_understand & MOE_BOUNDARY_TOKENS), None) if self.config else None
+        if self.boundary:
+            require(self.act_name == "silu" and self.gated and self.act_limit == 10.0, f"{self.prefix} {self.boundary} needs gated silu with a limit of 10")
+            require(getattr(self.moe, "in_dtype", torch.bfloat16) == torch.bfloat16, f"{self.prefix} {self.boundary} needs BF16 inputs")
+            require(self.config.joins_moe_fp32, f"{self.prefix} {self.boundary} needs a model that adds the expert sums in FP32")
+            require(self.boundary != MOE_REFERENCE_TOKEN or getattr(self.moe, "tp_size", 1) == 1,
+                    f"{self.prefix} {MOE_REFERENCE_TOKEN} rounds complete expert outputs, and a TP rank holds a part of each. Use expert or "
+                    f"pipeline parallelism, or an artifact with another boundary")
         up = getattr(layer, "ckpt_up_proj_name", "up_proj" if self.gated else None)
         if self.gated != (up is not None) or self.gated != self.moe.is_act_and_mul:
             raise ValueError(f"{self.prefix} activation and up projection disagree")
@@ -174,7 +180,9 @@ class PqxMoEMethod(FusedMoEMethodBase):
         require_tp(rank, size)
         if not self.shards:
             self.bind(layer)
-        require(params_dtype in _INPUT_DTYPES, f"{self.prefix} expected FP16 or BF16 params_dtype")
+        require(params_dtype in ((torch.bfloat16,) if self.boundary else _INPUT_DTYPES), f"{self.prefix} expected FP16 or BF16 params_dtype")
+        if self.boundary:
+            ops.require_keywords(ops.get_urtq_ext(torch.get_default_device()).Urtq1MoePlan, "reference", "round_expert_bf16")
         self._params_dtype = params_dtype
         width = intermediate_size_per_partition
         if num_experts != self.local_num_experts or type(width) is not int or width <= 0:
@@ -195,6 +203,9 @@ class PqxMoEMethod(FusedMoEMethodBase):
             for kind in kinds:
                 params[group, kind] = ops.WIRE_DTYPES[kind]
         self._expert_map = self._read_expert_map(layer)
+        if self.config:
+            self.config.assign_remote((k for (_, e), (s, _) in self.shards.items() if self._expert_map[e] == -1 for k in s.stored_tensors),
+                                      "another expert rank")
         layer._pqx_ready = False
         self.loaded, self._plane_views = set(), {}
         role_order = ("w1", "w3", "w2") if self.gated else ("w1", "w2")
@@ -340,7 +351,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
                 t = ops.load_shard(param, loaded_weight, s, kind, norm, dim,
                                    ((self.first, self.first + self.inter_logical),), alloc=alloc)
             if self.config:
-                self.config._record_shard(s, kind, f"{self.prefix}.{group}_{kind}", shard_id)
+                self.config._record_shard(s, kind, f"{self.prefix}.{group}_{kind}", shard_id, held=None if kind == "urtq1" else t)
             if kind != "urtq1":
                 # A plain attribute: the slab buffer owns the storage, so state_dict and named_buffers skip it.
                 self._plane_views[key] = t
@@ -400,7 +411,8 @@ class PqxMoEMethod(FusedMoEMethodBase):
             trellises, su, sv, codecs, rates, rotations, g2l_tensor,
             self.hidden_size, self.inter_logical, self.topk,
             self._native_activation, self.act_limit, self._urtq_pool,
-            names=names, rows=rows, codecs=("urtq1",), reference=self.reference,
+            names=names, rows=rows, codecs=("urtq1",), reference=bool(self.boundary),
+            round_expert_bf16=self.boundary in (None, MOE_REFERENCE_TOKEN),
             sidecar_sha256=sidecar_sha256, prefix=self.prefix,
             tp_rank=0 if tp_rank is None else tp_rank,
             tp_size=1 if tp_size is None else tp_size,
@@ -411,7 +423,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
         ops.register_custom_ops()
         # vLLM also warms each capture bucket on its capture stream.
         warm_key = ("urtq1", self.hidden_size, self.inter_logical, self.local_num_experts, self.topk,
-                    self._native_activation, self.act_limit, self.reference, self._params_dtype, ("urtq1",),
+                    self._native_activation, self.act_limit, self.boundary, self._params_dtype, ("urtq1",),
                     device, ops.stream_id(device))
         seen = self.config._warm_moe_keys if self.config else None
         if seen is None or warm_key not in seen:
@@ -420,7 +432,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
                     x = param.new_zeros((m, self.hidden_size), dtype=self._params_dtype)
                     ids = x.new_full((m, self.topk), self._active_experts[0], dtype=torch.int64)
                     ops.pqx_urtq1_moe_fwd(x, ids, torch.full_like(ids, 1 / self.topk, dtype=torch.float32),
-                                         self._urtq_handle.plan_id)
+                                         self._urtq_handle.plan_id, bool(self.boundary))
             if seen is not None:
                 seen.add(warm_key)
         layer._pqx_routes = tuple(routes)
@@ -428,12 +440,15 @@ class PqxMoEMethod(FusedMoEMethodBase):
     def apply(self, layer, x, topk_weights, topk_ids, shared_experts=None, shared_experts_input=None):
         if not self._ready or not layer._pqx_ready:
             raise ValueError(f"{self.prefix} weights are not ready")
-        if x.ndim != 2 or x.shape[1] != self.hidden_size or x.dtype not in _INPUT_DTYPES:
-            raise ValueError(f"{self.prefix} expected FP16 or BF16 input of width {self.hidden_size}")
+        if x.ndim != 2 or x.shape[1] != self.hidden_size or x.dtype not in _INPUT_DTYPES or self.boundary and x.dtype != torch.bfloat16:
+            raise ValueError(f"{self.prefix} expected {'BF16' if self.boundary else 'FP16 or BF16'} input of width {self.hidden_size}")
         if self._urtq_handle is None:
             require(x.device == self._device and topk_ids.device == topk_weights.device == x.device
                     and topk_ids.shape == topk_weights.shape == (x.shape[0], self.topk),
                     f"{self.prefix} invalid empty rank routing inputs")
-            return torch.zeros_like(x)
+            return torch.zeros_like(x, dtype=torch.float32 if self.boundary else x.dtype)
         kernel = torch.ops.vllm if torch.compiler.is_compiling() else ops
-        return kernel.pqx_urtq1_moe_fwd(x, topk_ids, topk_weights, self._urtq_handle.plan_id)
+        if self.boundary:  # The plan adds in route order. The reference adds in the order of the global expert IDs.
+            topk_ids, order = topk_ids.sort(dim=1)
+            topk_weights = topk_weights.gather(1, order)
+        return kernel.pqx_urtq1_moe_fwd(x, topk_ids, topk_weights, self._urtq_handle.plan_id, bool(self.boundary))

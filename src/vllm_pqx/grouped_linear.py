@@ -30,6 +30,7 @@ def group_leaves(leaves, prefix):
     for leaf in group:
         require(leaf.quant_format == QUANT_FORMAT_URTQ1 and not leaf.has_bias, f"{leaf.name} must be a urtq1 leaf without bias")
     require(len({leaf.logical_shape for leaf in group}) == 1, f"{prefix} group shapes differ")
+    ops.require_a16_role(prefix, "grouped projections", group)
     return group
 
 
@@ -58,16 +59,19 @@ class PqxGroupedLinearMethod(LinearMethodBase):
                 method.create_weights(child, self.k, [self.width], self.k, self.width, params_dtype)
             else:
                 self._discard_weights(child, leaf)
+        ops.require_keywords(ops.get_urtq_ext(torch.get_default_device()).Urtq1LinearPlan, "grouped")
         layer.grouped_forward = partial(self.grouped_forward, layer)
 
     def _owns(self, g):
         return self.first <= g < self.first + self.local
 
     def _discard_weights(self, child, leaf):
-        """Check and record the tensors of a group of another rank, and keep none of their bytes."""
+        """Check the tensors of a group of another rank and record them as discarded. None of their bytes stay."""
+        self.config.expect_discards(leaf.stored_tensors)
+
         def loader(kind, norm, param, loaded_weight):
             ops.load_shard(param, loaded_weight, leaf, kind, norm, 1, ((0, self.width),), discard=True)
-            self.config._record_shard(leaf, kind, f"{leaf.name}.{kind}")
+            self.config._record_shard(leaf, kind, f"{leaf.name}.{kind}", discard=True)
 
         for kind, norm in ops.wire_kinds(leaf).items():
             param = nn.Parameter(torch.empty(0, dtype=ops.WIRE_DTYPES[kind]), requires_grad=False)
@@ -88,7 +92,7 @@ class PqxGroupedLinearMethod(LinearMethodBase):
             leaves, children = zip(*own[a:a + PLAN_LEAVES])
             planes = [[getattr(child, f"_pqx_{p}_0") for child in children] for p in ("trellis", "suh", "svh")]
             handles.append(ops.prepare_urtq1_linear(
-                *planes, [leaf.plan.k2 for leaf in leaves], ["bf16"] * len(leaves), pool, names=[leaf.name for leaf in leaves], rows=rows,
+                *planes, [leaf.plan.k2 for leaf in leaves], [ops.urtq1_activation_format(leaf) for leaf in leaves], pool, names=[leaf.name for leaf in leaves], rows=rows,
                 grouped=True, sidecar_sha256=self.config.checkpoint.sidecar_sha256, prefix=f"{self.prefix}[{a}]", tp_rank=layer.tp_rank,
                 tp_size=layer.tp_size))
         layer._pqx_urtq1_plans, layer._pqx_urtq1_workspace = tuple(handles), pool

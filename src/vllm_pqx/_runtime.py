@@ -10,6 +10,21 @@ _URTQ1_METHODS = {
 }
 
 
+def require_keywords(plan, *names):
+    """Refuse an older pqx_ext before a weight is read. pybind11 writes the signature of a constructor in its docstring."""
+    import inspect
+    import re
+
+    try:
+        parameters = inspect.signature(plan).parameters
+        missing = [n for n in names if n not in parameters and not any(p.kind is p.VAR_KEYWORD for p in parameters.values())]
+    except ValueError:
+        text = getattr(plan.__init__, "__doc__", None) or ""
+        missing = [n for n in names if not re.search(rf"\b{n}: ", text)]
+    if missing:
+        raise ImportError(f"pqx_ext.{getattr(plan, '__name__', plan)} has no {', '.join(missing)}; install pqx-ext>=0.4.1")
+
+
 def get_ext():
     try:
         import pqx_ext

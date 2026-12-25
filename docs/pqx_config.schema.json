@@ -25,6 +25,7 @@
       "type": "string",
       "enum": [
         "moe_reference_boundaries",
+        "moe_tp_fp32_partial",
         "per_expert_mixed_k",
         "split_gate_up_k",
         "urtq1",

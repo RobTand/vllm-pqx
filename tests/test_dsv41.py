@@ -7,9 +7,10 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
+import _native
 from _checkpoint import configured, ple_table, shard
 from _urtq1 import checkpoint, descriptor, payload, tensors, weight
-from test_urtq1_runtime import ReferenceLinear, ReferenceMoe
+from test_urtq1_runtime import ReferenceLinear
 from vllm_pqx import dsv41, ops, spec
 
 GROUPS, HEADS, K, N = 8, 8, 32, 16                                     # 8 groups of one 32-wide head, rank 16
@@ -47,7 +48,7 @@ class GroupedLinear(ReferenceLinear):
 
     def __init__(self, *args, grouped=False):
         super().__init__(*args)
-        assert grouped and 1 <= len(self.views) <= 4
+        assert grouped and 1 <= len(self.views) <= 4 and set(self.act) == {"bf16"}
 
     def result(self, x):
         return torch.cat([((part.float() * u.float()) @ code) * v.float()
@@ -56,16 +57,8 @@ class GroupedLinear(ReferenceLinear):
 
 @pytest.fixture
 def ext(monkeypatch):
-    made = SimpleNamespace(moe=[])
-
-    def moe(*args, **kwargs):
-        made.moe.append(kwargs)
-        return ReferenceMoe(*args)
-
-    module = SimpleNamespace(URTQ1_ABI_VERSION=1, Urtq1LinearPlan=GroupedLinear, Urtq1MoePlan=moe)
-    monkeypatch.setattr(ops, "get_urtq_ext", lambda device: module)
+    monkeypatch.setattr(ops, "get_urtq_ext", lambda device: _native.extension(linear=GroupedLinear))
     monkeypatch.setattr(ops, "urtq1_capture_bounds", lambda: ((1, 2), 8))
-    return made
 
 
 def grouped_layer(runtime, size=1, rank=0):
@@ -111,7 +104,9 @@ def test_each_group_reads_its_own_heads(runtime, ext, tmp_path, rows):
                                     rope_dim=K, o_lora_rank=N, einsum_recipe=None, tma_aligned_scales=None)
         assert got.shape == (rows, GROUPS // size, N) and got.dtype == torch.bfloat16
         parts.append(got)
-        assert {k for k in cfg.written_keys} == data.keys()          # a rank reads and checks the groups that it discards
+        # A rank checks the groups of the other rank and drops them. They are never its own writes.
+        assert cfg.written_keys.keys() | cfg.discarded_keys.keys() == data.keys() and not cfg.written_keys.keys() & cfg.discarded_keys.keys()
+        assert {int(k.split(".g")[1][0]) for k in cfg.written_keys} == set(range(rank * heads, (rank + 1) * heads))
         held = {g for g in range(GROUPS) if any(True for _ in getattr(layer, f"g{g}").buffers())}
         assert held == set(range(rank * heads, (rank + 1) * heads)) and len(layer._pqx_urtq1_plans) == GROUPS // size // 4
         with pytest.raises(RuntimeError, match="one input per group"):
@@ -214,30 +209,178 @@ def test_vision_router_bias(tmp_path):                               # G9
     assert "layers.0.ffn.gate" in spec.load_and_validate_checkpoint(artifact(tmp_path, data)).leaves
 
 
-@pytest.mark.parametrize("token", [False, True])
-def test_routed_boundaries(runtime, ext, tmp_path, token):           # G13 and the audit item A2
-    ffn, roles = "layers.0.ffn.experts", ("w1", "w3", "w2")
-    names = [f"{ffn}.{e}.{r}" for e in range(2) for r in roles]
-    data = groups() | fixed() | {k: v for i, n in enumerate(names) for k, v in payload(n, 128, 128, 2, seed=i).items()}
-    leaves = {f"{WO_A}.g{g}": descriptor(rate) for g, rate in enumerate(RATES)} | {n: descriptor(2) for n in names}
-    cfg = configured(runtime, artifact(tmp_path, data, leaves, tokens=("moe_reference_boundaries",) if token else ()))
-    layer = runtime.experts()
-    layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name = roles
-    if token:
-        with pytest.raises(ValueError, match="needs clamped silu"):
-            cfg.get_quant_method(layer, ffn)
-    layer.swiglu_limit = 10.0
-    method = cfg.get_quant_method(layer, ffn)
-    c = layer.moe_config
-    method.create_weights(layer, 2, 128, 128, torch.bfloat16)
-    for key, value in tensors({k: v for k, v in data.items() if k.startswith(ffn)}).items():
-        e, role, kind = key.removeprefix(ffn + ".").split(".", 2)
+@pytest.mark.parametrize("group", [0, 3, 4, 7])
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("declared", [dict(activation_bits=8), dict(activation_bits=4), dict(activation_bits=8, activation_format="int8")])
+def test_a_low_bit_group_is_refused_on_every_rank(runtime, ext, tmp_path, group, rank, declared):
+    """Also a rank that would only drop the group refuses it, and no leaf is claimed before that."""
+    leaves = {f"{WO_A}.g{g}": descriptor(rate) | (declared if g == group else {}) for g, rate in enumerate(RATES)}
+    cfg = configured(runtime, artifact(tmp_path, leaves=leaves, tokens=("per_leaf_activation_precision_v2",)))
+    with pytest.raises(ValueError, match=rf"grouped projections run A16 activations, but {WO_A}.g{group} declares"):
+        cfg.get_quant_method(grouped_layer(runtime, 2, rank), WO_A)
+    assert not cfg._claimed_leaves
+
+
+def test_the_census_reports_the_declared_group_activations(runtime, ext, tmp_path):
+    leaves = {f"{WO_A}.g{g}": descriptor(rate) | (dict(activation_bits=16, activation_format="bf16") if g % 2 else {}) for g, rate in enumerate(RATES)}
+    layer = grouped_layer(runtime)
+    bind(configured(runtime, artifact(tmp_path, leaves=leaves)), layer, groups())
+    assert [h.plan.act for h in layer._pqx_urtq1_plans] == [["bf16"] * 4] * 2
+    for rows in (-1, 1, 257, 4096):                                  # long calls are where a low-bit plan would leave A16
+        assert ops.urtq1_activation_census(layer, rows) == {f"{WO_A}.g{g}": ("bf16", "bf16") for g in range(GROUPS)}
+    with pytest.raises(ValueError, match="grouped plan needs A16"):  # the plan builder does not trust its caller
+        planes = [[getattr(layer.g0, f"_pqx_{p}_0")] for p in ("trellis", "suh", "svh")]
+        ops.prepare_urtq1_linear(*planes, [2], ["int8"], ops.Urtq1WorkspacePool(), rows=1, grouped=True)
+
+
+def test_an_older_extension_is_refused_before_the_load(runtime, ext, tmp_path, monkeypatch):
+    old = SimpleNamespace(Urtq1LinearPlan=ReferenceLinear)
+    monkeypatch.setattr(ops, "get_urtq_ext", lambda device: old)
+    layer = grouped_layer(runtime)
+    method = configured(runtime, artifact(tmp_path)).get_quant_method(layer, WO_A)
+    with pytest.raises(ImportError, match=r"ReferenceLinear has no grouped; install pqx-ext>=0.4.1"):
+        method.create_weights(layer, K, [GROUPS * N], K, GROUPS * N, torch.bfloat16)
+
+    class Bound:                                                     # a pybind11 class shows its signature only in the docstring
+        __signature__ = "not a signature"
+
+        def __init__(self):
+            """__init__(self: m.Urtq1MoePlan, limit: float, reference: bool = False) -> None"""
+
+    monkeypatch.setattr("inspect.signature", lambda cls: (_ for _ in ()).throw(ValueError("no signature")))
+    ops.require_keywords(Bound, "reference")
+    with pytest.raises(ImportError, match="Bound has no round_expert_bf16;"):
+        ops.require_keywords(Bound, "reference", "round_expert_bf16")
+
+
+FFN, ROLES, REFERENCE, PARTIAL = "layers.0.ffn.experts", ("w1", "w3", "w2"), "moe_reference_boundaries", "moe_tp_fp32_partial"
+
+
+@pytest.fixture
+def moe(runtime, monkeypatch, tmp_path):
+    """routed(token) -> (config, layer, method, tensors) of three URTQ1 experts with different rates."""
+    monkeypatch.setattr(ops, "get_urtq_ext", lambda device: _native.extension(linear=GroupedLinear))
+    monkeypatch.setattr(ops, "urtq1_capture_bounds", lambda: ((1, 2), 8))
+
+    def routed(token, *, plain=(), expert_map=None, limit=10.0, joins=True, **moe_config):
+        names = {f"{FFN}.{e}.{r}": 1 + e / 2 for e in range(3) for r in ROLES}
+        data = groups() | fixed()
+        for i, (n, rate) in enumerate(names.items()):
+            data |= floats(f"{n}.weight", 128, 128) if n in plain else payload(n, 128, 128, rate, seed=i)
+        leaves = {f"{WO_A}.g{g}": descriptor(rate) for g, rate in enumerate(RATES)} | {n: descriptor(r) for n, r in names.items() if n not in plain}
+        cfg = configured(runtime, artifact(tmp_path, data, leaves, tokens=("per_expert_mixed_k", *((token,) if token else ()))))
+        cfg.joins_moe_fp32, layer = joins, runtime.experts(num_experts=3, topk=3, expert_map=expert_map)
+        layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name = ROLES
+        layer.swiglu_limit = limit
+        vars(layer.moe_config).update(moe_config)
+        return cfg, layer, tensors({k: v for k, v in data.items() if k.startswith(FFN)})
+
+    return routed
+
+
+def fill(cfg, layer, stored, width=128, local=3):
+    method = cfg.get_quant_method(layer, FFN)
+    method.create_weights(layer, local, 128, width, torch.bfloat16)
+    for key, value in stored.items():
+        e, role, kind = key.removeprefix(FFN + ".").split(".", 2)
         name = ("w2_" if role == "w2" else "w13_") + kind.replace("ext.trellis", "urtq1_trellis")
         param = getattr(layer, name)
         param.weight_loader(param=param, loaded_weight=value, weight_name=name, shard_id=role, expert_id=int(e))
-    cfg.get_quant_method(grouped_layer(runtime), WO_A)               # claims the other quantized leaves
+    cfg.get_quant_method(grouped_layer(SimpleNamespace(linear=sys.modules["vllm.model_executor.layers.linear"])), WO_A)
     method.process_weights_after_loading(layer)
-    assert ext.moe[-1] == ({"reference": True} if token else {}) and method.act_limit == 10.0 and c.activation == "silu"
+    return method
+
+
+def expert_sum(stored, x, ids, weights, token):
+    """model.py, MoE.forward: complete experts in the order of their IDs. w is applied before w2 and never after it."""
+    matrix = lambda e, r: _native.matrix(*(stored[f"{FFN}.{e}.{r}.{s}"] for s in ("ext.trellis", "su", "sv")))
+    cast = lambda t: t.to(torch.bfloat16).float()
+    out = torch.zeros(x.shape)
+    for t, row in enumerate(x):
+        for e, w in sorted(zip(ids[t].tolist(), weights[t].tolist())):
+            gate, up = cast(row.float() @ matrix(e, "w1")).clamp(max=10), cast(row.float() @ matrix(e, "w3")).clamp(-10, 10)
+            y = cast(w * (torch.nn.functional.silu(gate) * up)) @ matrix(e, "w2")
+            out[t] += cast(y) if token == REFERENCE else y
+    return out
+
+
+@pytest.mark.parametrize("token", [None, REFERENCE, PARTIAL])
+def test_mixed_rate_experts_keep_the_declared_boundaries(moe, token):  # G13 and the audit item A2
+    cfg, layer, stored = moe(token)
+    method = fill(cfg, layer, stored)
+    plan = method._urtq_handle.plan
+    assert (plan.reference, plan.rounds) == {None: (False, True), REFERENCE: (True, True), PARTIAL: (True, False)}[token]
+    x = (torch.randn(4, 128, generator=torch.Generator().manual_seed(3)) * 3).to(torch.bfloat16)
+    ids = torch.tensor([[2, 0, 1], [1, 2, 0], [0, 1, 2], [2, 1, 0]])
+    weights = torch.tensor([[0.7, 0.5, 0.3], [0.9, 0.2, 0.4], [0.5, 0.5, 0.5], [1.1, 0.3, 0.1]])
+    got = method.apply(layer, x, weights, ids)
+    if token is None:
+        assert got.dtype == torch.bfloat16
+        return
+    assert got.dtype == torch.float32 and torch.equal(got, expert_sum(stored, x, ids, weights, token))
+    for change in (lambda: (x.half(), weights, ids), lambda: (x.float(), weights, ids)):
+        with pytest.raises(ValueError, match="expected BF16 input"):
+            method.apply(layer, *change())
+
+
+def test_terms_are_added_in_the_order_of_the_expert_ids(moe, monkeypatch):
+    """2^24, 1 and -2^24 add to 0 in this order and to 1 in the order of the routes."""
+    cfg, layer, stored = moe(REFERENCE)
+    method = fill(cfg, layer, stored)
+    terms = {0: 2.0 ** 24, 1: 1.0, 2: -2.0 ** 24}
+    monkeypatch.setattr(method._urtq_handle.plan, "expert", lambda x, local, w: torch.full((128,), terms[local]))
+    x, share = torch.ones(1, 128, dtype=torch.bfloat16), torch.ones(1, 3)
+    assert not method.apply(layer, x, share, torch.tensor([[2, 0, 1]])).any() and not method.apply(layer, x, share, torch.tensor([[1, 2, 0]])).any()
+
+
+@pytest.mark.parametrize("case, match", [
+    (dict(limit=None), "needs gated silu with a limit of 10"), (dict(limit=8.0), "needs gated silu with a limit of 10"),
+    (dict(activation="gelu_tanh", limit=None), "needs gated silu"), (dict(in_dtype=torch.float16), "needs BF16 inputs"),
+    (dict(joins=False), "needs a model that adds the expert sums in FP32"),
+    (dict(plain={f"{FFN}.1.{r}" for r in ROLES}), "only URTQ1 experts have these BF16 boundaries"),
+    (dict(plain={f"{FFN}.1.w2"}), "only URTQ1 experts have these BF16 boundaries"),
+    (dict(plain={f"{FFN}.{e}.{r}" for e in range(3) for r in ROLES}), "only URTQ1 experts have these BF16 boundaries")])
+@pytest.mark.parametrize("token", [REFERENCE, PARTIAL])
+def test_a_boundary_that_a_method_cannot_keep_is_refused_before_a_claim(moe, case, match, token):
+    cfg, layer, _ = moe(token, **case)
+    with pytest.raises(ValueError, match=match):
+        cfg.get_quant_method(layer, FFN)
+    assert not cfg._claimed_leaves
+
+
+def test_a_split_expert_has_no_reference_boundary(moe):
+    cfg, layer, _ = moe(REFERENCE, tp_size=2, intermediate_size_per_partition=64)
+    with pytest.raises(ValueError, match="rounds complete expert outputs, and a TP rank holds a part of each"):
+        cfg.get_quant_method(layer, FFN)
+    assert not cfg._claimed_leaves
+
+
+def test_partial_sums_of_two_tensor_ranks_add_up(moe):
+    x = (torch.randn(3, 128, generator=torch.Generator().manual_seed(4)) * 3).to(torch.bfloat16)
+    ids, weights = torch.tensor([[2, 0, 1]] * 3), torch.tensor([[0.7, 0.5, 0.3]] * 3)
+    parts = []
+    for rank in range(2):
+        cfg, layer, stored = moe(PARTIAL, tp_size=2, tp_rank=rank, intermediate_size_per_partition=64)
+        parts.append(fill(cfg, layer, stored, width=64).apply(layer, x, weights, ids))
+    assert all(p.dtype == torch.float32 for p in parts)
+    assert torch.allclose(sum(parts), expert_sum(stored, x, ids, weights, PARTIAL), rtol=1e-4, atol=1e-6)
+    with pytest.raises(ValueError, match="partial sums need an FP32 output"):
+        ops.pqx_urtq1_moe_fwd(x, ids, weights, layer._pqx_urtq1_plans[0].plan_id)
+
+
+def test_an_expert_rank_keeps_its_own_experts_only(moe):
+    cfg, layer, stored = moe(REFERENCE, expert_map=[-1, 0, 1])
+    method = fill(cfg, layer, stored, local=2)
+    remote = {k for k in stored if k.startswith(f"{FFN}.0.")}
+    assert cfg._remote_keys.keys() == remote and not remote & cfg.written_keys.keys()
+    with pytest.raises(ValueError, match="which another expert rank keeps"):
+        cfg.record_write(next(iter(remote)), "elsewhere")
+    x, ids, weights = torch.ones(1, 128, dtype=torch.bfloat16), torch.tensor([[2, 0, 1]]), torch.tensor([[0.7, 0.5, 0.3]])
+    here = [[2, 1]], [[0.7, 0.3]]
+    assert torch.equal(method.apply(layer, x, weights, ids), expert_sum(stored, x, *map(torch.tensor, here), REFERENCE))
+    empty = moe(REFERENCE, expert_map=[-1, -1, -1])
+    out = fill(*empty, local=0).apply(empty[1], x, weights, ids)
+    assert out.dtype == torch.float32 and not out.any()
 
 
 class Source:

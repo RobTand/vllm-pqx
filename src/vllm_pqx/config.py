@@ -3,6 +3,8 @@
 import bisect
 import dataclasses
 import inspect
+import logging
+import math
 import os
 import re
 import weakref
@@ -26,10 +28,13 @@ from .tiering import (EMBED_MODE_ENV, NVME_ROOT_ENV, RDMA_ROOT_ENV, EmbedPlaceme
                       parse_embed_mode, select_embed_placement, storage_of)
 from .spec import (component_names, in_component, load_and_validate_checkpoint, mapped_tensor_key,
                    register_auxiliary_group, validate_raw_quant_config)
-from .spec_ext import (URTQ1_WEIGHT, DEFAULT_ACTIVATION_BITS, LEAF_TRELLIS_FORMATS, NATIVE_FORMATS,
+from .spec_ext import (URTQ1_WEIGHT, DEFAULT_ACTIVATION_BITS, LEAF_TRELLIS_FORMATS, MOE_BOUNDARY_TOKENS, NATIVE_FORMATS,
                        PAD_TENSOR_PREFIXES, PLE_SIDECAR_OWNER, QUANT_FORMAT_URTQ1, QUANT_METHOD, TORCH_TO_WIRE_DTYPE,
                        extract_leaf_suffix, is_pad_key, require, split_tensor_key)
 from .stacked_linear import urtq1_stack_leaves, lookup_stacked_linear
+
+
+logger = logging.getLogger(__name__)
 
 
 def _nonempty(value):
@@ -340,6 +345,14 @@ def _streamed_embedding(cfg, leaf, prefix, mode):
                                      eager_break_during_capture)
 
 
+def host_steps_can_run(vllm_config):
+    """True when host code can run inside each step: in eager mode, and between the segments of breakable CUDA graphs. A
+    full graph has no such place."""
+    graphs, mode = vllm_config.compilation_config, vllm_config.compilation_config.cudagraph_mode
+    return bool(vllm_config.model_config.enforce_eager or mode is None or mode.name == "NONE"
+                or graphs.use_breakable_cudagraph and not mode.has_full_cudagraphs())
+
+
 def _embed_can_stream(cfg, leaf):
     """What auto needs before it may stream: a pinned release, one BF16 table, and an engine without full CUDA graphs."""
     from vllm.config import get_current_vllm_config
@@ -347,10 +360,7 @@ def _embed_can_stream(cfg, leaf):
     desc = next(iter(leaf.stored_tensors.values()))
     if cfg.release is None or len(leaf.stored_tensors) != 1 or desc["dtype"] not in ("BF16", "bfloat16"):
         return False
-    vllm_config = get_current_vllm_config()
-    graphs, mode = vllm_config.compilation_config, vllm_config.compilation_config.cudagraph_mode
-    return bool(vllm_config.model_config.enforce_eager or mode is None or mode.name == "NONE"
-                or graphs.use_breakable_cudagraph and not mode.has_full_cudagraphs())
+    return host_steps_can_run(get_current_vllm_config())
 
 
 def _current_tp_size() -> int:
@@ -408,7 +418,15 @@ class PqxConfig(QuantizationConfig):
         self._reset_checkpoint()
 
     def _reset_checkpoint(self):
-        self.written_keys = {}
+        # What this rank does with each stored tensor. No set counts for another one: verify_complete_consumption needs a
+        # write for every key that is not remote, discarded or excluded.
+        self.written_keys = {}  # key -> (destination, shard): bytes that stay on this rank, whole or as its slice
+        self.held_elements = {}  # key -> how many elements of it stay here, 0 for a marker
+        self.discarded_keys = {}  # key -> destination: checked here and dropped, because another tensor rank keeps it
+        self._expected_discards = set()
+        self._remote_keys = {}  # key -> who keeps it: another pipeline stage or expert rank. This rank never writes it.
+        self._stage_leaves = set()  # leaves of other pipeline stages. No layer here may claim one.
+        self.joins_moe_fp32 = False  # The model adds the routed and shared experts in FP32 and casts the sum once.
         self._raw_leaves = {}
         self._excluded_leaves = {}
         self._excluded_components = ()
@@ -430,6 +448,7 @@ class PqxConfig(QuantizationConfig):
         self._expert_index = None
         self._hardware_profile = None
         self._embed_placement_decision = None
+        self._streamed_keys = set()
         self._checked = self._tied = False
 
     @staticmethod
@@ -497,7 +516,7 @@ class PqxConfig(QuantizationConfig):
                 and binding.tensor_keys == frozenset(tensor_keys), f"{owner} missing, invalid or duplicate sidecar binding")
         require(not binding.tensor_keys.intersection(self.written_keys), "duplicate sidecar write")
         for key in binding.tensor_keys:
-            self.record_write(key, owner)
+            self.record_write(key, owner, held=0)
         self._bound_sidecars.add(owner)
 
     def maybe_update_config(self, model_name, hf_config=None, revision=None):
@@ -540,6 +559,7 @@ class PqxConfig(QuantizationConfig):
                     k.removesuffix(".__component__") for k in mapped_comp if k.endswith(".__component__")
                 ))
             self._claimed_leaves = {leaves[n].name for n in self._claimed_leaves}
+            self._stage_leaves = {leaves[n].name for n in self._stage_leaves}
             if self._claimed_modules:
                 mapped_mods = mapper.apply_dict({f"{m}.weight": m for m in self._claimed_modules})
                 require(len(mapped_mods) == len(self._claimed_modules)
@@ -714,14 +734,64 @@ class PqxConfig(QuantizationConfig):
                 raise ValueError(f"ambiguous substring weight mapping for {old}")
         return rules
 
-    def record_write(self, raw_key, destination, shard_id=None):
+    def assign_remote(self, keys, owner):
+        """Raw keys that another rank keeps, because of its expert map."""
+        keys = set(keys)
+        require(keys <= self._require_checkpoint().physical_non_pad_keys and not keys & (self.written_keys.keys() | self.discarded_keys.keys()),
+                f"unknown or written keys assigned to {owner}")
+        self._remote_keys.update(dict.fromkeys(keys, owner))
+
+    def assign_stage(self, names, owner):
+        """Leaves of other pipeline stages. The layers of this stage must not claim them, and no tensor of them is written."""
+        leaves, names = self._require_checkpoint().leaves, set(names)
+        require(names <= leaves.keys() and not names & self._claimed_leaves, f"unknown or claimed leaves assigned to {owner}")
+        self._stage_leaves |= names
+        self.assign_remote((k for n in names for k in leaves[n].stored_tensors), owner)
+        self._checked = False
+
+    def expect_discards(self, keys):
+        """Raw keys that this rank checks and drops: whole groups of another tensor rank."""
+        self._expected_discards.update(keys)
+
+    def _claim(self, names):
+        names = tuple(names)
+        other = self._stage_leaves.intersection(names)
+        require(not other, f"{sorted(other)[:3]} belong to another pipeline stage")
+        self._claimed_leaves.update(names)
+
+    def record_write(self, raw_key, destination, shard_id=None, *, held=None, discard=False):
+        """held is the number of elements that stay on this rank. None means the whole tensor."""
         require(_nonempty(raw_key) and _nonempty(destination), "invalid write key or destination")
-        require(raw_key not in self.written_keys, f"duplicate write {raw_key}")
+        require(raw_key not in self._remote_keys, f"write of {raw_key}, which {self._remote_keys.get(raw_key)} keeps")
+        require(raw_key not in self.written_keys and raw_key not in self.discarded_keys, f"duplicate write {raw_key}")
+        if discard:
+            require(raw_key in self._expected_discards, f"{raw_key} was dropped, but this rank must keep it")
+            self.discarded_keys[raw_key] = destination
+            return
         self.written_keys[raw_key] = destination, shard_id
+        self.held_elements[raw_key] = self._elements(raw_key) if held is None else held
         if raw_key in self._excluded_keys:
             self._excluded_written.add(raw_key)
 
-    def _record_shard(self, leaf, kind, destination, shard_id=None):
+    def _elements(self, raw_key):
+        if self.checkpoint is None or raw_key not in self.checkpoint.physical_non_pad_keys:
+            return 0
+        return math.prod(self._raw_leaves[split_tensor_key(raw_key)[0]].stored_tensors[raw_key]["shape"])
+
+    def rank_ledger(self):
+        """raw key -> (what this rank does with it, elements that it keeps, elements stored). ledger.reconcile compares ranks."""
+        out = {}
+        for key in self._require_checkpoint().physical_non_pad_keys:
+            held = self.held_elements.get(key, 0)
+            external = any(key in b.tensor_keys for o, b in self._sidecar_bindings.items() if o in self._bound_sidecars)
+            how = ("excluded" if key in self._excluded_keys else "remote" if key in self._remote_keys else
+                   "discarded" if key in self.discarded_keys else "missing" if key not in self.written_keys else
+                   "external" if external or key in self._streamed_keys else "held")
+            out[key] = how, held, self._elements(key)
+        return out
+
+    def _record_shard(self, leaf, kind, destination, shard_id=None, *, held=None, discard=False):
+        """held is the tensor that stays on this rank, or None for a marker."""
         if kind in ("trellis", URTQ1_WEIGHT):
             suffix = leaf.trellis_suffix
         elif leaf.quant_format in NATIVE_FORMATS and leaf.plan is not None and leaf.plan.is_rotated and kind == "weight":
@@ -730,7 +800,7 @@ class PqxConfig(QuantizationConfig):
             suffix = kind
         raw = f"{leaf.raw_name}.{suffix}"
         if raw in leaf.stored_tensors:
-            self.record_write(raw, destination, shard_id)
+            self.record_write(raw, destination, shard_id, held=0 if held is None else held.numel(), discard=discard)
 
     def _require_checkpoint(self):
         require(self.checkpoint is not None,
@@ -803,7 +873,8 @@ class PqxConfig(QuantizationConfig):
         self._buffer_keys.update(self._destinations(raw_keys, buffers=True))
 
     def verify_complete_consumption(self, model=None, *, require_writes=False):
-        """Check declared destinations; require_writes=True is per-rank for PP=1, EP=1 runs."""
+        """Check declared destinations. require_writes=True checks this rank: a write for every key that it must keep, a check
+        for every key that it drops, and nothing for the keys of other pipeline stages and expert ranks."""
         ck = self._require_checkpoint()
         if self._checked and model is None and not require_writes and not self._excluded_leaves:
             return
@@ -814,21 +885,21 @@ class PqxConfig(QuantizationConfig):
         if require_writes:
             if self.release is not None:
                 self.release.recheck()
-            active = self.checkpoint.physical_non_pad_keys - excluded
-            mismatch = active ^ self.written_keys.keys()
+            local = self.checkpoint.physical_non_pad_keys - excluded - self._remote_keys.keys()
+            mismatch = (local - self._expected_discards) ^ self.written_keys.keys() | self._expected_discards ^ self.discarded_keys.keys()
             require(not mismatch, f"missing or unexpected writes {sorted(mismatch)}")
         if not self._checked or model is not None or require_writes:
             declared = self._stacked_raw.keys() | self._buffer_keys
             missing = [n for n, leaf in leaves.items()
                        if n not in self._claimed_leaves and n not in self._excluded_leaves
-                       and n not in bindings
+                       and n not in bindings and n not in self._stage_leaves
                        and (leaf.quant_format in LEAF_TRELLIS_FORMATS or leaf.quant_format in NATIVE_FORMATS
                             or leaf.is_ring_embedding)
                        and not (leaf.stored_tensors and leaf.stored_tensors.keys() <= declared)]
             require(not missing, f"unclaimed checkpoint leaves {missing}")
             self._checked = True
         if model is not None:
-            unbound = sorted(bindings.keys() - self._bound_sidecars)
+            unbound = sorted(bindings.keys() - self._bound_sidecars - self._stage_leaves)
             require(not unbound, f"registered sidecar binding was not bound: {unbound}")
             self._verify_model(model)
 
@@ -859,7 +930,7 @@ class PqxConfig(QuantizationConfig):
 
         expected, missing, seen_targets, seen_obj_ids = set(), [], {}, {}
         for name, leaf in self.checkpoint.leaves.items():
-            if name in self._excluded_leaves:
+            if name in self._excluded_leaves or name in self._stage_leaves:
                 continue
             claimed = name in self._claimed_leaves or name in self._sidecar_bindings
             for key in leaf.stored_tensors:
@@ -978,13 +1049,17 @@ class PqxConfig(QuantizationConfig):
                     method = None
             else:
                 method = None
-            self._claimed_leaves.add(prefix)
+            self._claim((prefix,))
+            if self._embed_placement_decision is not None:
+                logger.info("%s: %s (%s)", prefix, self._embed_placement_decision.mode, self._embed_placement_decision.reason)
+            if isinstance(method, _StreamedEmbeddingMethod):
+                self._streamed_keys.update(leaf.stored_tensors)
             if method is not None and leaf.is_ring_embedding:
                 self._claimed_modules.add(prefix)
             return method
         elif is_grouped_linear(layer):
             group = group_leaves(leaves, prefix)
-            self._claimed_leaves.update(leaf.name for leaf in group)
+            self._claim(leaf.name for leaf in group)
             return PqxGroupedLinearMethod(group, prefix=prefix, config=self)
         elif isinstance(layer, linear.LinearBase):
             names, stacked = _components(layer, prefix, self.packed_modules_mapping, leaves)
@@ -1035,7 +1110,7 @@ class PqxConfig(QuantizationConfig):
                                      config=self, **(stacked or {}))
         else:
             method = None if head else linear.UnquantizedLinearMethod()
-        self._claimed_leaves.update(names)
+        self._claim(names)
         if stacked is not None or native:
             self._claimed_modules.add(prefix)
         return method
@@ -1063,6 +1138,9 @@ class PqxConfig(QuantizationConfig):
             raise NotImplementedError(f"{prefix} ring embedding cannot serve an expert")
         has_native = any(s.quant_format in NATIVE_FORMATS for s in group.values())
         quantized = {s.quant_format in LEAF_TRELLIS_FORMATS for s in group.values()}
+        boundary = self.checkpoint.must_understand & MOE_BOUNDARY_TOKENS
+        require(not boundary or not has_native and quantized == {True},
+                f"{prefix} {sorted(boundary)}: only URTQ1 experts have these BF16 boundaries, and this group has other formats")
         if has_native or len(quantized) > 1:
             from .moe_mixed import PqxMixedMoEMethod
             method = PqxMixedMoEMethod(layer.moe_config, group, prefix=prefix, config=self)
@@ -1074,7 +1152,7 @@ class PqxConfig(QuantizationConfig):
         else:
             from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
             method = UnquantizedFusedMoEMethod(layer.moe_config)
-        self._claimed_leaves.update(group)
+        self._claim(group)
         self._claimed_modules.add(prefix)
         self._claimed_modules.add(f"{prefix}.routed_experts")
         return method

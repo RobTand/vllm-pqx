@@ -13,7 +13,7 @@ from typing import Optional
 import torch
 from torch import Tensor
 
-from ._runtime import get_ext, get_urtq_ext
+from ._runtime import get_ext, get_urtq_ext, require_keywords
 from .native_dispatch import get_native_fp
 from .ring import _decode as _ring_decode, _embedding_forward
 from .runtime_contract import SLAB_ALIGNMENT, urtq1_moe_table_bytes
@@ -1019,7 +1019,7 @@ def prepare_urtq1_linear(trellises, su, sv, k2, act, pool, *, names=(), rows, he
     device = _urtq1_operands(trellises, su, sv, k2)
     require(1 <= len(k2) <= 4 and all(rate in URTQ1_K2 for rate in k2) and len({u.numel() for u in su}) == 1
             and (not head or len(k2) == 1) and len(act) == len(k2), "URTQ1 invalid linear plan geometry")
-    require(not head or act[0] == "bf16", f"{prefix} URTQ1 head needs A16 activations")
+    require(not (head or grouped) or all(a == "bf16" for a in act), f"{prefix} URTQ1 {'head' if head else 'grouped plan'} needs A16 activations")
     ext = get_urtq_ext(device)
     plan = ext.Urtq1LinearPlan(trellises, su, sv, k2, act, **({"grouped": True} if grouped else {}))
     executed = tuple(plan.activation_formats())  # of each leaf: the declared format, or bf16 when this GPU has no kernel for it
@@ -1052,12 +1052,16 @@ def prepare_urtq1_linear(trellises, su, sv, k2, act, pool, *, names=(), rows, he
 
 
 def prepare_urtq1_moe(trellises, su, sv, codec, k2, rotation, g2l, h, i, topk, activation, limit, pool,
-                     *, names, rows, codecs, reference=False, sidecar_sha256="", prefix="", tp_rank=0, tp_size=1, ep_rank=0, ep_size=1):
+                     *, names, rows, codecs, reference=False, round_expert_bf16=True, sidecar_sha256="", prefix="", tp_rank=0, tp_size=1,
+                     ep_rank=0, ep_size=1):
+    """reference applies w before the down projection. Without round_expert_bf16 no expert output is cast to BF16, so the
+    output must be FP32: it can be a part of a sum over TP ranks."""
+    require(reference or round_expert_bf16, "URTQ1 MoE has no unrounded plan with w after the down projection")
     device = _urtq1_operands(trellises, su, sv, k2)
     require(g2l.device == device and g2l.dtype == torch.long and g2l.ndim == 1 and g2l.is_contiguous()
             and not g2l.is_neg() and g2l.data_ptr() % 16 == 0, "URTQ1 invalid expert map storage")
     plan = get_urtq_ext(device).Urtq1MoePlan(trellises, su, sv, codec, k2, rotation, g2l, h, i, topk, activation, limit,
-                                             **({"reference": True} if reference else {}))
+                                             **({"reference": True, "round_expert_bf16": round_expert_bf16} if reference else {}))
     roles = 2 if activation == "relu2_no_mul" else 3
     expected = _storage_sizes(itertools.chain(trellises, su, sv))
     live = _storage_sizes(plan.resident_tensors())
@@ -1076,7 +1080,7 @@ def prepare_urtq1_moe(trellises, su, sv, codec, k2, rotation, g2l, h, i, topk, a
         ep_rank=ep_rank,
         ep_size=ep_size,
         geometry=(
-            int(h), int(i), int(topk), str(activation), limit_bits, bool(reference),
+            int(h), int(i), int(topk), str(activation), limit_bits, bool(reference), bool(round_expert_bf16),
             tuple(int(c) for c in codec), tuple(int(r) for r in k2),
             tuple(int(r) for r in rotation), tuple(str(c) for c in codecs),
         ),
@@ -1084,6 +1088,7 @@ def prepare_urtq1_moe(trellises, su, sv, codec, k2, rotation, g2l, h, i, topk, a
     )
     handle = _Urtq1Handle(plan, pool, device, h, h, plan_id=plan_id, rows=rows, topk=topk, codecs=codecs)
     handle.act = {name: "bf16" for name, urtq1 in zip(names, codec) if urtq1}
+    handle.fp32_only = not round_expert_bf16
     return handle
 
 
@@ -1165,17 +1170,18 @@ def pqx_urtq1_tiles_fwd(ids: Tensor, plan_id: str, in_features: int) -> Tensor:
     return out
 
 
-def _urtq1_moe_fake(x, ids, weights, plan_id):
-    return x.new_empty(x.shape)
+def _urtq1_moe_fake(x, ids, weights, plan_id, out_fp32=False):
+    return x.new_empty(x.shape, dtype=torch.float32 if out_fp32 else x.dtype)
 
 
-def pqx_urtq1_moe_fwd(x: Tensor, ids: Tensor, weights: Tensor, plan_id: str) -> Tensor:
+def pqx_urtq1_moe_fwd(x: Tensor, ids: Tensor, weights: Tensor, plan_id: str, out_fp32: bool = False) -> Tensor:
     h = _urtq1_handle(plan_id, x, moe=True)
+    require(out_fp32 or not h.fp32_only, "URTQ1 MoE partial sums need an FP32 output")
     x = _urtq1_input(x, h)
     require(ids.device == weights.device == x.device and ids.shape == weights.shape == (x.shape[0], h.topk)
             and ids.dtype in (torch.int32, torch.int64)
             and weights.dtype in (torch.half, torch.bfloat16, torch.float32), "URTQ1 invalid routing inputs")
-    out = _urtq1_moe_fake(x, ids, weights, plan_id)
+    out = _urtq1_moe_fake(x, ids, weights, plan_id, out_fp32)
     if out.numel():
         h.plan.run_into(x, _urtq1_plain(ids), _urtq1_plain(weights), out, h.work(x))
         h.pool.record_many(h.codecs, "native")

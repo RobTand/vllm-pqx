@@ -37,12 +37,16 @@ STRICT_RATES = STRICT_INT_RATES + STRICT_HALF_RATES
 PAD_TO = 128
 TILE = 16
 URTQ1_ACTIVATION_PRECISION_TOKEN = "per_leaf_activation_precision_v2"
-# Routed experts keep the BF16 boundaries of the reference model: down reads RN_BF16(w * act), and w is not applied again
+# Where routed experts round. In both, down reads RN_BF16(w * act), w is not applied again, and the sums are FP32. The first
+# is the reference model: each complete expert output is cast to BF16. The second casts no expert output, so a TP rank can
+# hold a part of one. It is another function, so an artifact must ask for it by name.
 MOE_REFERENCE_TOKEN = "moe_reference_boundaries"
+MOE_FP32_PARTIAL_TOKEN = "moe_tp_fp32_partial"
+MOE_BOUNDARY_TOKENS = frozenset({MOE_REFERENCE_TOKEN, MOE_FP32_PARTIAL_TOKEN})
 RESERVED_MUST_UNDERSTAND_TOKENS = frozenset({
     "per_expert_mixed_k", "split_gate_up_k", "custom_rotation", "native_fp8_fp4",
     "bf16_scales", "pad_tensors", "urtq1",
-    "per_leaf_activation_precision", URTQ1_ACTIVATION_PRECISION_TOKEN, MOE_REFERENCE_TOKEN,
+    "per_leaf_activation_precision", URTQ1_ACTIVATION_PRECISION_TOKEN, *MOE_BOUNDARY_TOKENS,
 })
 ACTIVATION_PRECISION_BITS = (4, 8, 16)
 DEFAULT_ACTIVATION_BITS = 16
@@ -404,6 +408,7 @@ def validate_extended_tokens(must_understand, required_tokens, supported_tokens,
     require(not unknown, f"unknown must_understand {sorted(unknown)}")
     require(not missing, f"undeclared must_understand {sorted(missing)}")
     require(not unsupported, f"unsupported must_understand {sorted(unsupported)}")
+    require(not MOE_BOUNDARY_TOKENS <= tokens, f"{sorted(MOE_BOUNDARY_TOKENS)} are two functions; an artifact declares one")
     return tokens
 
 
