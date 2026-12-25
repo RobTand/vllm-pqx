@@ -123,7 +123,8 @@ Optional environment overrides:
 - `PQX_EMBED_MODE`: `auto` (default), `resident`, or `host_ram`
 - `PQX_ALLOW_CUDAGRAPH`: `1` (default; admits resident PLE and discrete `pinned_host` UVA PLE, with resident or pinned `host_ram` UVA `embed_tokens`; `file`/`rdma`/UMA streaming require `--enforce-eager`) or `0`
 - `PQX_RDMA_ROOT` / `PQX_RDMA_SHA256`: optional RDMA RAMdisk mirror directory and
-  expected 64-hex SHA-256 digest for remote-RAM PLE streaming
+  expected 64-hex SHA-256 digest for remote-RAM PLE streaming. The mount must carry NFS over RDMA. Without
+  measurements, local NVMe is preferred to it.
 
 ## Stacked linear layers
 
