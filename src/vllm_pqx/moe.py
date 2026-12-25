@@ -8,7 +8,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import FusedMoEM
 from vllm.model_executor.utils import set_weight_attrs
 
 from . import ops
-from .runtime_contract import SLAB_ALIGNMENT as _MOE_SLAB_ALIGN, aligned_slab_slot
+from .runtime_contract import MOE_BOUNDARIES, SLAB_ALIGNMENT as _MOE_SLAB_ALIGN, aligned_slab_slot
 from .spec_ext import MOE_BOUNDARY_TOKENS, MOE_REFERENCE_TOKEN, QUANT_FORMAT_URTQ1, TILE, URTQ1_WEIGHT, require
 from .tp_spans import require_tp
 
@@ -125,7 +125,8 @@ class PqxMoEMethod(FusedMoEMethodBase):
         self.act_limit = self.swiglu_limit or 0.0
         self.boundary = next(iter(self.config.checkpoint.must_understand & MOE_BOUNDARY_TOKENS), None) if self.config else None
         if self.boundary:
-            require(self.act_name == "silu" and self.gated and self.act_limit == 10.0, f"{self.prefix} {self.boundary} needs gated silu with a limit of 10")
+            limit = MOE_BOUNDARIES[self.boundary]["activation_limit"]
+            require(self.act_name == "silu" and self.gated and self.act_limit == limit, f"{self.prefix} {self.boundary} needs gated silu with a limit of {limit:g}")
             require(getattr(self.moe, "in_dtype", torch.bfloat16) == torch.bfloat16, f"{self.prefix} {self.boundary} needs BF16 inputs")
             require(self.config.joins_moe_fp32, f"{self.prefix} {self.boundary} needs a model that adds the expert sums in FP32")
             require(self.boundary != MOE_REFERENCE_TOKEN or getattr(self.moe, "tp_size", 1) == 1,
@@ -182,7 +183,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
             self.bind(layer)
         require(params_dtype in ((torch.bfloat16,) if self.boundary else _INPUT_DTYPES), f"{self.prefix} expected FP16 or BF16 params_dtype")
         if self.boundary:
-            ops.require_keywords(ops.get_urtq_ext(torch.get_default_device()).Urtq1MoePlan, "reference", "round_expert_bf16")
+            ops.require_keywords(ops.get_urtq_ext(torch.get_default_device()), "Urtq1MoePlan")
         self._params_dtype = params_dtype
         width = intermediate_size_per_partition
         if num_experts != self.local_num_experts or type(width) is not int or width <= 0:
@@ -411,8 +412,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
             trellises, su, sv, codecs, rates, rotations, g2l_tensor,
             self.hidden_size, self.inter_logical, self.topk,
             self._native_activation, self.act_limit, self._urtq_pool,
-            names=names, rows=rows, codecs=("urtq1",), reference=bool(self.boundary),
-            round_expert_bf16=self.boundary in (None, MOE_REFERENCE_TOKEN),
+            names=names, rows=rows, codecs=("urtq1",), **(MOE_BOUNDARIES[self.boundary]["native"] if self.boundary else {}),
             sidecar_sha256=sidecar_sha256, prefix=self.prefix,
             tp_rank=0 if tp_rank is None else tp_rank,
             tp_size=1 if tp_size is None else tp_size,

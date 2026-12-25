@@ -1,5 +1,6 @@
 """vLLM general plugin entry point."""
 
+__version__ = "0.3.1"
 _REGISTERED = False
 
 

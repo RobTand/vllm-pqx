@@ -142,6 +142,32 @@ default and is useful when many prompts share long prefixes. It needs an integra
 The module docstring has the full command. `vllm_pqx.nixl_fabric` selects the RDMA port that reaches a named peer for
 vLLM's `NixlConnector`.
 
+## DeepSeek V4.1 serving
+
+`vllm_pqx:register` replaces vLLM's `DeepseekV41ForCausalLM` for a pinned PQX release. vLLM itself is not patched, and any
+other checkpoint gets vLLM's own class. The class serves the text model on CUDA:
+
+```bash
+PQX_RELEASE_SHA256=<digest of SHA256SUMS> vllm serve RELEASE_DIRECTORY --load-format pqx \
+  --language-model-only --enforce-eager --gpu-memory-utilization 0.85
+```
+
+- The artifact uses the names of the released checkpoint, with `lm_head` for the head, `wo_a.g0` to `wo_a.g7` for the grouped
+  projection and `ffn.gate.e_score_correction_bias` for the router bias. `lm_head` is a URTQ leaf, and its logits are FP32.
+- The two Engram tables stay in files of the release: a ring sidecar in `ngram_sidecars`, or `engram/L<layer>.safetensors`
+  with the planes of the source checkpoint. `SHA256SUMS` must list them. `PQX_ENGRAM_MODE` selects `nvme` (default) or
+  `rdma`, and `PQX_NVME_ROOT` or `PQX_RDMA_ROOT` can name another copy of the release. The tables are never resident.
+- The rows are read in each step, so full CUDA graphs are refused. Use eager mode, or breakable graphs with
+  `--compilation-config '{"cudagraph_mode": "PIECEWISE", "use_breakable_cudagraph": true}'`.
+- On unified memory, `--gpu-memory-utilization` below 1.0 is required, because vLLM's KV cache can grow to all of the memory.
+  `--kv-cache-memory-bytes` also sets a fixed size for the KV cache.
+- `must_understand` names the function of the routed experts. `moe_reference_boundaries` is the reference model. It runs on
+  one rank, with pipeline parallelism, and with `--enable-expert-parallel`. It is refused when tensor parallelism splits an
+  expert. `moe_tp_fp32_partial` is another function, without a cast of each expert output, and also runs with split experts.
+- ROCm has no adapter for this model, so the class refuses a PQX release there.
+
+`tests/check_stock_vllm.py` loads and runs the class on the real vLLM on a CPU, with one rank, PP2, EP2 and TP2.
+
 ## Stacked linear layers
 
 Set `layer.pqx_stacked_spec` or use `register_stacked_linear` from
@@ -180,8 +206,12 @@ Declare packed raw keys with `register_stacked_raw` and buffers with
 Call `record_write` for each physical key loaded outside the plugin. Then call
 `config.verify_complete_consumption(model, require_writes=True)` to check
 destinations and require one write per included key. `require_writes=True`
-enforces per-rank completeness for single-stage (`PP=1`), `EP=1` runs where
-every included key is written on that rank.
+checks one rank. The keys of other expert ranks are not expected, and a whole
+group of another tensor rank counts as checked and dropped, not as a write. A
+model with pipeline stages calls `config.assign_stage(names, owner)` for the
+leaves of the other stages before it builds its layers. `config.rank_ledger()`
+lists what a rank did with each key, and `vllm_pqx.ledger.reconcile` checks that
+the ranks together hold each tensor exactly once.
 
 ## License
 

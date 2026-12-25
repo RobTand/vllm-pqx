@@ -234,23 +234,22 @@ def test_the_census_reports_the_declared_group_activations(runtime, ext, tmp_pat
 
 
 def test_an_older_extension_is_refused_before_the_load(runtime, ext, tmp_path, monkeypatch):
-    old = SimpleNamespace(Urtq1LinearPlan=ReferenceLinear)
+    old = SimpleNamespace(Urtq1LinearPlan=ReferenceLinear, __version__="0.4.0")
     monkeypatch.setattr(ops, "get_urtq_ext", lambda device: old)
     layer = grouped_layer(runtime)
     method = configured(runtime, artifact(tmp_path)).get_quant_method(layer, WO_A)
-    with pytest.raises(ImportError, match=r"ReferenceLinear has no grouped; install pqx-ext>=0.4.1"):
+    with pytest.raises(ImportError, match=r"pqx_ext 0.4.0 Urtq1LinearPlan has no grouped; install pqx-ext>=0.4.1"):
         method.create_weights(layer, K, [GROUPS * N], K, GROUPS * N, torch.bfloat16)
 
     class Bound:                                                     # a pybind11 class shows its signature only in the docstring
-        __signature__ = "not a signature"
-
         def __init__(self):
             """__init__(self: m.Urtq1MoePlan, limit: float, reference: bool = False) -> None"""
 
     monkeypatch.setattr("inspect.signature", lambda cls: (_ for _ in ()).throw(ValueError("no signature")))
-    ops.require_keywords(Bound, "reference")
-    with pytest.raises(ImportError, match="Bound has no round_expert_bf16;"):
-        ops.require_keywords(Bound, "reference", "round_expert_bf16")
+    with pytest.raises(ImportError, match="Urtq1MoePlan has no round_expert_bf16;"):
+        ops.require_keywords(SimpleNamespace(Urtq1MoePlan=Bound), "Urtq1MoePlan")
+    Bound.__init__.__doc__ = "__init__(self: m.Urtq1MoePlan, limit: float, reference: bool = False, round_expert_bf16: bool = True) -> None"
+    ops.require_keywords(SimpleNamespace(Urtq1MoePlan=Bound), "Urtq1MoePlan")
 
 
 FFN, ROLES, REFERENCE, PARTIAL = "layers.0.ffn.experts", ("w1", "w3", "w2"), "moe_reference_boundaries", "moe_tp_fp32_partial"

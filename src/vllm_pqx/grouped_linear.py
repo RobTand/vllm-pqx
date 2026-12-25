@@ -10,11 +10,11 @@ from vllm.model_executor.utils import set_weight_attrs
 
 from . import ops
 from .linear import PqxLinearMethod
+from .runtime_contract import MAX_URTQ1_PLAN_LEAVES as PLAN_LEAVES, URTQ1_RUNTIME_CONTRACT  # TP2 owns 4 groups: one launch
 from .spec_ext import QUANT_FORMAT_URTQ1, require
 
 # vLLM module classes with one independent input per group. They call grouped_forward and never the flat apply.
-GROUPED_LINEARS = {"DeepseekV4GroupedWoA"}
-PLAN_LEAVES = 4                                                       # kUrtqMaxLeaves of pqx_ext: TP2 owns 4 groups, so it needs one launch
+GROUPED_LINEARS = frozenset(URTQ1_RUNTIME_CONTRACT["grouped_linear"]["layer_classes"])
 
 
 def is_grouped_linear(layer):
@@ -59,7 +59,7 @@ class PqxGroupedLinearMethod(LinearMethodBase):
                 method.create_weights(child, self.k, [self.width], self.k, self.width, params_dtype)
             else:
                 self._discard_weights(child, leaf)
-        ops.require_keywords(ops.get_urtq_ext(torch.get_default_device()).Urtq1LinearPlan, "grouped")
+        ops.require_keywords(ops.get_urtq_ext(torch.get_default_device()), "Urtq1LinearPlan")
         layer.grouped_forward = partial(self.grouped_forward, layer)
 
     def _owns(self, g):
