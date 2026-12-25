@@ -413,7 +413,8 @@ def engram(monkeypatch):
     def layer(tp=1, rank=0, prefix="language_model.model.layers.0.engram", rows=100):
         for name, attrs in {"vllm": {}, "vllm.compilation": {}, "vllm.distributed": {
                 "get_tensor_model_parallel_world_size": lambda: tp, "get_tensor_model_parallel_rank": lambda: rank},
-                "vllm.compilation.breakable_cudagraph": {"eager_break_during_capture": lambda fn: breaks.append(fn.__name__) or fn}}.items():
+                "vllm.compilation.breakable_cudagraph": {"eager_break_during_capture": lambda fn: breaks.append(fn.__name__) or fn,
+                                                         "BreakableCUDAGraphCapture": SimpleNamespace(is_active=lambda: layer.capturing)}}.items():
             monkeypatch.setitem(sys.modules, name, ModuleType(name))
             vars(sys.modules[name]).update(attrs)
 
@@ -430,7 +431,8 @@ def engram(monkeypatch):
         layout = SimpleNamespace(num_embeddings=(rows,), head_dim=4, max_ngram_size=4, n_heads=2)
         return dsv41.tiered_engram(Engram, {source.owner: source}, steps)(layout, 0, prefix=prefix), source, steps
 
-    breaks = layer.breaks = []
+    breaks, layer.capturing = [], False
+    layer.breaks = breaks
     return layer
 
 
@@ -444,6 +446,21 @@ def test_tiered_engram(engram, tp, rank, prefix):
     layer.prepare_embeddings(ids)
     assert torch.equal(layer.embed(ids)[..., 0], ids[:, rank * part:(rank + 1) * part].float())
     assert source.heads == (rank * part, part) and engram.breaks == ["prepare_embeddings", "_publish"]
+
+
+def test_a_graph_capture_reads_no_hash_id(engram):
+    """The GPU has only recorded the hash kernel then, so the IDs are what the memory held before. The replay runs it."""
+    layer, source, steps = engram(2, 1)
+    ids = torch.full((3, 6), 2 ** 62)
+    steps.begin()
+    engram.capturing = True
+    layer.prepare_embeddings(ids)
+    assert (layer.embed(ids) == -1).all() and source.heads == (3, 3)
+    engram.capturing = False
+    ids.random_(0, 100)
+    steps.begin()
+    layer.prepare_embeddings(ids)
+    assert torch.equal(layer.embed(ids)[..., 0], ids[:, 3:].float())
 
 
 def test_tiered_engram_refuses_another_table(engram):

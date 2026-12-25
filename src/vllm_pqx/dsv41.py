@@ -80,7 +80,7 @@ class TieredTable(nn.Module):
 def tiered_engram(base, sources, steps):
     """A subclass of the vLLM Engram layer that reads each table from sources[owner]. It keeps wkv, the gates and the staging buffer.
     In a breakable graph both file steps run between the segments. In a full graph the source refuses."""
-    from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture, eager_break_during_capture
 
     class TieredEngram(base):
         def __init__(self, *args, prefix, **kwargs):
@@ -111,6 +111,8 @@ def tiered_engram(base, sources, steps):
             self.abandon()
             table = self.embed_tokens
             part = hash_ids[:, table.head_start:table.head_start + table.part_n_hash_cols]
+            if BreakableCUDAGraphCapture.is_active():                # a capture records the hash kernel and does not run it: no ID exists yet
+                part = torch.full_like(part, -1)                     # vLLM's own dummy ID. Each replay reads the real ones.
             self._ticket = steps.number, len(part), table.source.start(part, table.head_start)
 
         @eager_break_during_capture
