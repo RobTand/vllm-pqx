@@ -13,7 +13,7 @@ from vllm_pqx import delegate, ring, spec_ext as spec
 @pytest.mark.parametrize("declared,required,supported,profile,error", [
     (["future"], [], ["future"], "pqx-1.0", "unknown"),
     ([], ["custom_rotation"], ["custom_rotation"], "pqx-1.0", "undeclared"),
-    (["utq1"], [], [], "pqx-1.0", "unsupported"),
+    (["urtq1"], [], [], "pqx-1.0", "unsupported"),
     (["pad_tensors"], [], ["pad_tensors"], "legacy-1.7-strict", "compat_profile"),
     ("bf16_scales", [], [], "pqx-1.0", "invalid"),
     ([True], [], [], "pqx-1.0", "invalid"),

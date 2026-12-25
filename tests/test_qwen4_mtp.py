@@ -1,4 +1,4 @@
-"""Unit tests for clean-room Qwen4ExpMTP (BF16 + UTQ1 + mixed) speculative decoding support."""
+"""Unit tests for clean-room Qwen4ExpMTP (BF16 + URTQ1 + mixed) speculative decoding support."""
 
 import json
 import struct
@@ -15,7 +15,7 @@ from test_qwen4_model import _install_fake_qwen4_backend
 from vllm_pqx import qwen4_model as qm
 from vllm_pqx import qwen4_tiering as tiering
 from vllm_pqx import spec, stacked_linear
-from vllm_pqx.spec_ext import UTQ1_WEIGHT
+from vllm_pqx.spec_ext import URTQ1_WEIGHT
 
 GB = 1 << 30
 MTP_D = 128
@@ -96,8 +96,8 @@ def _mtp_bf16_tensors(*, num_layers=1, packed_experts=True):
     return data
 
 
-def _mtp_utq1_tensors(*, num_layers=1, quantize_indexer=True):
-    """Build UTQ1-quantized mtp.* tensors (all linears + routed experts UTQ1; optional BF16 indexer)."""
+def _mtp_urtq1_tensors(*, num_layers=1, quantize_indexer=True):
+    """Build URTQ1-quantized mtp.* tensors (all linears + routed experts URTQ1; optional BF16 indexer)."""
     d = MTP_D
     hc_h = d * MTP_HC_COUNT
     data = {
@@ -434,7 +434,7 @@ def _install_fake_qwen4_mtp_backend(runtime, *, backend):
 
         def load_weights(self, weights):
             # Simulate stock AutoWeightsLoader: remap mtp.* -> model.*, run self.quant_config's checkpoint mapper
-            # (second invocation tests idempotent _accept_remapped_utq1!), then load into submodules.
+            # (second invocation tests idempotent _accept_remapped_urtq1!), then load into submodules.
             remapped = ((_remap_mtp_weight_name(k), v) for k, v in weights if not self.is_unused_checkpoint_weight(k))
             if self.quant_config is not None:
                 remapped = self.quant_config.get_checkpoint_weight_mapper().apply(remapped)
@@ -676,8 +676,8 @@ def test_mtp_disabled_zero_overhead_and_missing_mtp_fails_closed(runtime, tmp_pa
 
 
 @pytest.mark.parametrize("backend", ["nvidia", "amd"])
-@pytest.mark.parametrize("mtp_mode", ["bf16_packed", "bf16_unpacked", "utq1_full", "utq1_mixed_indexer"])
-def test_qwen4_mtp_end_to_end_bf16_and_utq1(runtime, tmp_path, monkeypatch, backend, mtp_mode):
+@pytest.mark.parametrize("mtp_mode", ["bf16_packed", "bf16_unpacked", "urtq1_full", "urtq1_mixed_indexer"])
+def test_qwen4_mtp_end_to_end_bf16_and_urtq1(runtime, tmp_path, monkeypatch, backend, mtp_mode):
     monkeypatch.setattr(spec, "_AUXILIARY_GROUPS", {})
     monkeypatch.setattr(stacked_linear, "_REGISTRY", {})
     qm.build_qwen4_model_classes.cache_clear()
@@ -695,10 +695,10 @@ def test_qwen4_mtp_end_to_end_bf16_and_utq1(runtime, tmp_path, monkeypatch, back
         mtp_tensors = _mtp_bf16_tensors(packed_experts=True)
     elif mtp_mode == "bf16_unpacked":
         mtp_tensors = _mtp_bf16_tensors(packed_experts=False)
-    elif mtp_mode == "utq1_full":
-        mtp_tensors = _mtp_utq1_tensors(quantize_indexer=True)
+    elif mtp_mode == "urtq1_full":
+        mtp_tensors = _mtp_urtq1_tensors(quantize_indexer=True)
     else:
-        mtp_tensors = _mtp_utq1_tensors(quantize_indexer=False)
+        mtp_tensors = _mtp_urtq1_tensors(quantize_indexer=False)
 
     ckpt = tmp_path / f"ckpt_{backend}_{mtp_mode}"
     write_native_qwen4_checkpoint(ckpt, text_config=MTP_TEXT_CONFIG, extra_tensors=mtp_tensors)
@@ -726,15 +726,15 @@ def test_qwen4_mtp_end_to_end_bf16_and_utq1(runtime, tmp_path, monkeypatch, back
     assert draft.quant_config is draft_cfg
     assert draft_cfg is not target_qcfg
     assert draft_cfg.sidecar_bindings == {}  # Target PLE sidecar released cleanly on draft.
-    # Verify quant methods bound properly for BF16 vs UTQ1 vs mixed indexer.
+    # Verify quant methods bound properly for BF16 vs URTQ1 vs mixed indexer.
     from vllm_pqx.moe import PqxMoEMethod
     layer0 = draft.model.layers[0]
-    if mtp_mode.startswith("utq1"):
+    if mtp_mode.startswith("urtq1"):
         assert isinstance(draft.model.fc_embedding.quant_method, runtime.method)
         assert isinstance(draft.model.fc_hidden.quant_method, runtime.method)
         assert isinstance(layer0.self_attn.qkv_proj.quant_method, runtime.method)
         assert isinstance(layer0.mlp.experts.routed_experts.quant_method, PqxMoEMethod)
-        if backend == "nvidia" and mtp_mode == "utq1_full":
+        if backend == "nvidia" and mtp_mode == "urtq1_full":
             assert layer0.self_attn.fuse_indexer_projection is True
             assert len(layer0.self_attn.qkv_proj.quant_method.leaf_specs) == 4
         else:

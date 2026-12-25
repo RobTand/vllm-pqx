@@ -159,8 +159,8 @@ def write_native_qwen4_checkpoint(root, *, text_config=SMALL_TEXT_CONFIG, includ
         "format_version": "1.0",
         "compat_profile": "pqx-1.0",
         "bits": 3.0,
-        "codebook": "utq1_cubic",
-        "must_understand": ["custom_rotation", "utq1"],
+        "codebook": "urtq1_cubic",
+        "must_understand": ["custom_rotation", "urtq1"],
     }
     if excluded_components:
         summary["excluded_components"] = list(excluded_components)

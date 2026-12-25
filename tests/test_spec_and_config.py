@@ -36,7 +36,7 @@ def test_valid(tmp_path, fallback):
     assert ck.compat_profile == spec.COMPAT_PQX
     assert ck.bits == 3.25 and "avg_bits" not in ck.raw_qcfg
     leaf = ck.leaves[NAME]
-    assert leaf.quant_format == "utq1"
+    assert leaf.quant_format == "urtq1"
     assert (leaf.bits_per_weight, leaf.in_pad, leaf.out_pad) == (3, 128, 128)
     assert ck.physical_non_pad_keys == set(dense())
 
@@ -67,8 +67,8 @@ def test_explicit_stored_tensors(tmp_path, bad):
 
 
 DEFAULTS = dict(
-    quant_format="utq1",
-    codebook="utq1_cubic",
+    quant_format="urtq1",
+    codebook="urtq1_cubic",
     bits_per_weight=3,
     rotation=dict(kind="none", block_size=0, sides="none", scale_dtype="fp16"),
 )
@@ -92,7 +92,7 @@ def test_uniform_defaults(tmp_path):
 
 def test_nested_defaults(tmp_path):
     defaults = dict(DEFAULTS, compute_hint=dict(out_dtype="fp16"))
-    override = dict(quant_format="utq1", rotation=dict(scale_dtype="bf16"), compute_hint=dict(out_dtype="fp32"))
+    override = dict(quant_format="urtq1", rotation=dict(scale_dtype="bf16"), compute_hint=dict(out_dtype="fp32"))
     tensors = dense(scale="bf16") | dense("other")
     write(tmp_path, tensors)
     ck = spec.load_and_validate_checkpoint(compact(tmp_path, defaults, leaf_overrides={NAME: override}))
@@ -182,7 +182,7 @@ def compressed(root, suffix=".gz"):
 def test_gzip_metadata(tmp_path, monkeypatch):
     path, raw = compressed(compact(write(tmp_path)))
     monkeypatch.setattr(spec_ext, "MAX_METADATA_BYTES", len(raw))
-    assert spec.load_and_validate_checkpoint(tmp_path).leaves[NAME].quant_format == "utq1"
+    assert spec.load_and_validate_checkpoint(tmp_path).leaves[NAME].quant_format == "urtq1"
     path.write_bytes(gzip.compress(raw + bytes(65536)))
     with pytest.raises(ValueError, match="limit"):
         spec.load_and_validate_checkpoint(tmp_path)
@@ -255,8 +255,8 @@ def test_sidecar_schema():
     schema = json.loads((Path(__file__).resolve().parents[1] / "docs/pqx_config.schema.json").read_text())
     jsonschema.Draft202012Validator.check_schema(schema)
     validator = jsonschema.Draft202012Validator(schema)
-    summary = dict(quant_method="pqx", bits=3, format_version="1.0", codebook="utq1_cubic",
-                   compat_profile="pqx-1.0", must_understand=["utq1", "custom_rotation"])
+    summary = dict(quant_method="pqx", bits=3, format_version="1.0", codebook="urtq1_cubic",
+                   compat_profile="pqx-1.0", must_understand=["urtq1", "custom_rotation"])
     plain_summary = dict(quant_method="pqx", bits=8, format_version="1.0", codebook="none",
                          compat_profile="pqx-1.0", must_understand=[])
     storage = {NAME: DEFAULTS}
@@ -299,7 +299,7 @@ def test_indexed_padding(tmp_path):
     ck = spec.load_and_validate_checkpoint(tmp_path)
     assert set(ck.pad_tensors) == {PAD}
     assert ck.physical_non_pad_keys == set(dense())
-    assert ck.must_understand == {"utq1", "custom_rotation", "pad_tensors"}
+    assert ck.must_understand == {"urtq1", "custom_rotation", "pad_tensors"}
 
 
 @pytest.mark.parametrize("offset", [0, 1, -1])
@@ -345,8 +345,8 @@ def test_short_header_reads(tmp_path):
 @pytest.mark.parametrize("positioned", [True, False])
 def test_unbuffered_markers(tmp_path, monkeypatch, positioned):
     path = tmp_path / MODEL
-    keys = [f"layer.{i}.utq1" for i in range(320)]
-    size = shard(path, dict.fromkeys(keys, ("I32", [], b"UTQ1")))
+    keys = [f"layer.{i}.urtq1" for i in range(320)]
+    size = shard(path, dict.fromkeys(keys, ("I32", [], struct.pack("<I", spec_ext.URTQ1_MARKER))))
     start = path.stat().st_size - size
     offsets = []
 
@@ -378,7 +378,7 @@ def test_unbuffered_markers(tmp_path, monkeypatch, positioned):
             for i in (300, 120):
                 file.seek(start + 4 * i + 3)
                 file.write(b"\0")
-                with pytest.raises(ValueError, match=rf"^layer\.{i}\.utq1 invalid marker$"):
+                with pytest.raises(ValueError, match=rf"^layer\.{i}\.urtq1 invalid marker$"):
                     spec._read_shard(path)
 
 
@@ -389,10 +389,10 @@ def test_bad_index(tmp_path, case):
         if case == "total":
             obj["metadata"]["total_size"] += 1
         elif case == "map":
-            del obj["weight_map"][NAME + ".utq1"]
+            del obj["weight_map"][NAME + ".urtq1"]
         else:
             name = spec.SIDECAR_NGRAM if case == "sidecar" else "second.safetensors"
-            obj["weight_map"][NAME + ".utq1"] = name
+            obj["weight_map"][NAME + ".urtq1"] = name
             if case != "absent":
                 shard(tmp_path / name, dense())
     change(tmp_path / INDEX, edit)
@@ -423,7 +423,7 @@ def test_interleaved(tmp_path, sidecar):
         spec.load_and_validate_checkpoint(tmp_path)
 
 
-@pytest.mark.parametrize("missing", ["utq1", "ext.trellis", "su", "sv"])
+@pytest.mark.parametrize("missing", ["urtq1", "ext.trellis", "su", "sv"])
 def test_missing(tmp_path, missing):
     data = dense()
     del data[NAME + "." + missing]
@@ -454,13 +454,13 @@ def test_storage(tmp_path, field, value):
 
 def test_marker_after_first_leaf(tmp_path):
     data = dense() | dense("other")
-    data["other.utq1"] = ("I32", [], bytes(4))
-    with pytest.raises(ValueError, match="other.utq1"):
+    data["other.urtq1"] = ("I32", [], bytes(4))
+    with pytest.raises(ValueError, match="other.urtq1"):
         spec.load_and_validate_checkpoint(write(tmp_path, data))
 
 
 @pytest.mark.parametrize("suffix,bad", [
-    ("utq1", ("I32", [1], bytes(4))), ("sv", ("F16", [64], bytes(128))),
+    ("urtq1", ("I32", [1], bytes(4))), ("sv", ("F16", [64], bytes(128))),
     ("su", ("I16", [128], bytes(256))), ("bias", ("F16", [64], bytes(128))),
     ("ext.trellis", ("I16", [8, 7, 48], bytes(5376))),
     ("ext.trellis", ("F16", [8, 8, 48], bytes(6144)))])
@@ -497,17 +497,17 @@ def test_no_bool(tmp_path):
         spec.load_and_validate_checkpoint(tmp_path)
 
 
-@pytest.mark.parametrize("token", ["utq1", "custom_rotation", "bf16_scales", "split_gate_up_k",
+@pytest.mark.parametrize("token", ["urtq1", "custom_rotation", "bf16_scales", "split_gate_up_k",
                                    "per_expert_mixed_k", "native_fp8_fp4"])
 def test_undeclared_extension(tmp_path, token):
     data = dense(k=3, scale="bf16" if token == "bf16_scales" else "fp16")
     meta, changes = {}, {}
-    if token == "utq1":
+    if token == "urtq1":
         changes["must_understand"] = ["custom_rotation"]
     elif token == "custom_rotation":
-        changes["must_understand"] = ["utq1"]
+        changes["must_understand"] = ["urtq1"]
     elif token == "bf16_scales":
-        changes["must_understand"] = ["utq1", "custom_rotation"]
+        changes["must_understand"] = ["urtq1", "custom_rotation"]
     elif token in ("split_gate_up_k", "per_expert_mixed_k"):
         mixed = token == "per_expert_mixed_k"
         other = "1.gate_proj" if mixed else "0.up_proj"
@@ -526,9 +526,9 @@ def test_wrong_trellis_suffix(tmp_path, bad_suffix):
     data = dense()
     data[NAME + "." + bad_suffix] = data.pop(NAME + ".ext.trellis")
     write(tmp_path, data, edit=lambda s: s[NAME].update(
-        quant_format="utq1", codebook="utq1_cubic", bits_per_weight=3,
+        quant_format="urtq1", codebook="urtq1_cubic", bits_per_weight=3,
         rotation=dict(kind="none", block_size=0, sides="none", scale_dtype="fp16")))
-    with pytest.raises(ValueError, match="trellis|utq1"):
+    with pytest.raises(ValueError, match="trellis|urtq1"):
         spec.load_and_validate_checkpoint(tmp_path)
 
 
@@ -655,10 +655,10 @@ def test_packed(runtime, tmp_path, qkv):
     cfg = configured(runtime, write(tmp_path, dense("block." + names[0])))
     with pytest.raises(ValueError, match="missing"):
         cfg.get_quant_method(layer, prefix)
-    # Mixed UTQ1 + BF16 is admitted in PQX v1.0; mixed UTQ1 + FP16 is refused.
+    # Mixed URTQ1 + BF16 is admitted in PQX v1.0; mixed URTQ1 + FP16 is refused.
     mixed_bf16 = dense("block." + names[0]) | {f"block.{n}.weight": ("BF16", [128, 128], bytes(32768)) for n in names[1:]}
     cfg_bf16 = configured(runtime, write(tmp_path, mixed_bf16))
-    assert [s.quant_format for s in cfg_bf16.get_quant_method(layer, prefix).leaf_specs] == ["utq1"] + ["bf16"] * (len(names) - 1)
+    assert [s.quant_format for s in cfg_bf16.get_quant_method(layer, prefix).leaf_specs] == ["urtq1"] + ["bf16"] * (len(names) - 1)
     mixed_fp16 = dense("block." + names[0]) | {f"block.{n}.weight": ("F16", [128, 128], bytes(32768)) for n in names[1:]}
     cfg_fp16 = configured(runtime, write(tmp_path, mixed_fp16))
     with pytest.raises(ValueError, match="mixed"):
@@ -829,8 +829,8 @@ def test_pqx_trellis(runtime, tmp_path, k):
     write(tmp_path, dense(k=k))
     cfg = configured(runtime, tmp_path)
     leaf = cfg.checkpoint.leaves[NAME]
-    assert leaf.quant_format == "utq1" and leaf.plan.k2 == int(2 * k)
-    assert ops.wire_kinds(leaf)["utq1_trellis"] == "trellis"
+    assert leaf.quant_format == "urtq1" and leaf.plan.k2 == int(2 * k)
+    assert ops.wire_kinds(leaf)["urtq1_trellis"] == "trellis"
     with pytest.raises(ValueError, match="unclaimed"):
         cfg.verify_complete_consumption()
     mapper = cfg.get_checkpoint_weight_mapper()
@@ -840,7 +840,7 @@ def test_pqx_trellis(runtime, tmp_path, k):
     cfg.apply_vllm_mapper(runtime.mapper({"model.": ""}))
     assert leaf.raw_name == NAME and leaf.name == NAME.removeprefix("model.")
     assert isinstance(cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), leaf.name), runtime.method)
-    assert list(combined.apply([(NAME + ".ext.trellis", 1)])) == [(NAME + ".utq1_trellis", 1)]
+    assert list(combined.apply([(NAME + ".ext.trellis", 1)])) == [(NAME + ".urtq1_trellis", 1)]
     with pytest.raises(ValueError, match="unvalidated"):
         list(combined.apply([("other.ext.trellis", 1)]))
     cfg.verify_complete_consumption()
@@ -899,7 +899,7 @@ def test_alignment(tmp_path):
     (dict(quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0", bits=3, codebook="mul1"), "codebook"),
     (dict(quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0", bits=3, codebook="rtq2"), "codebook"),
     (dict(quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0", bits=3,
-          must_understand=["utq1", "utq1"]), "duplicate"),
+          must_understand=["urtq1", "urtq1"]), "duplicate"),
     (dict(quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0", bits=3,
           must_understand=["rtq1"]), "unknown"),
     (dict(quant_method="pqx", format_version="1.0", compat_profile="pqx-1.0", bits=3,
@@ -914,7 +914,7 @@ def test_config_rules(raw, match):
 
 def test_unsupported_must_understand_token():
     with pytest.raises(ValueError, match="unsupported"):
-        spec_ext.validate_extended_tokens(["utq1"], (), (), spec_ext.COMPAT_PQX)
+        spec_ext.validate_extended_tokens(["urtq1"], (), (), spec_ext.COMPAT_PQX)
 
 
 def test_pqx_missing_format_version_not_inferred(tmp_path):
@@ -1016,7 +1016,7 @@ def test_full_key_rename(runtime, tmp_path):
     for name in cfg.checkpoint.leaves:
         cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), name)
     key = leaf.raw_name + ".ext.trellis"
-    assert list(cfg.get_checkpoint_weight_mapper().apply([(key, 1)])) == [(leaf.raw_name + ".utq1_trellis", 1)]
+    assert list(cfg.get_checkpoint_weight_mapper().apply([(key, 1)])) == [(leaf.raw_name + ".urtq1_trellis", 1)]
 
 
 def test_reject_partial_rename(runtime, tmp_path):
@@ -1046,7 +1046,7 @@ def test_typed_auxiliary_group(runtime, tmp_path, monkeypatch):
     cfg.maybe_update_config(tmp_path)
     with pytest.raises(ValueError, match="duplicate"):
         cfg.add_auxiliary_group(group)
-    for suffix in ("weight", "utq1", "ext.trellis", "weight_scale", "", "a.b"):
+    for suffix in ("weight", "urtq1", "ext.trellis", "weight_scale", "", "a.b"):
         with pytest.raises(ValueError):
             spec.AuxiliaryGroupSpec("unit", {suffix: vector})
     for tag, shape in (("bad", (1,)), ("I64", (True,)), ("F32", (0,))):
@@ -1055,11 +1055,11 @@ def test_typed_auxiliary_group(runtime, tmp_path, monkeypatch):
     for bad in ({"unit.aux_a": data["unit.aux_a"]}, data | {"unit.aux_c": data["unit.aux_a"]},
                 data | {"unit.aux_a": ("F16", [32], bytes(64))},
                 data | {"unit.aux_a": ("BF16", [16], bytes(32))},
-                data | {"unit.utq1": dense("unit")["unit.utq1"]}, dense("other")):
+                data | {"unit.urtq1": dense("unit")["unit.urtq1"]}, dense("other")):
         with pytest.raises(ValueError, match="unit"):
             spec.load_and_validate_checkpoint(write(tmp_path, bad), auxiliary_groups=[group])
     with pytest.raises(ValueError, match="unit"):
-        cfg.maybe_update_config(write(tmp_path, data, edit=lambda s: s["unit"].update(quant_format="utq1")))
+        cfg.maybe_update_config(write(tmp_path, data, edit=lambda s: s["unit"].update(quant_format="urtq1")))
     spec.register_auxiliary_group(group)
     with pytest.raises(ValueError, match="duplicate"):
         spec.register_auxiliary_group(group)
@@ -1132,8 +1132,8 @@ def test_excluded_raw_keys(runtime, tmp_path):
     cfg.apply_vllm_mapper(runtime.mapper({"model.": "mapped."}))
     assert cfg._excluded_keys == dense().keys()
     cfg.verify_complete_consumption(require_writes=True)
-    key = NAME + ".utq1"
-    cfg.record_write(key, "mapped.utq1")
+    key = NAME + ".urtq1"
+    cfg.record_write(key, "mapped.urtq1")
     with pytest.raises(ValueError, match="excluded") as error:
         cfg.verify_complete_consumption()
     assert key in str(error.value)
@@ -1430,7 +1430,7 @@ def test_parallel_shard_errors_keep_serial_order(tmp_path, monkeypatch):
     multi_shard(tmp_path)
     for name in ("m1.safetensors", "m2.safetensors"):
         raw = bytearray((tmp_path / name).read_bytes())
-        raw[-1] ^= 0xFF  # The last tensor of each shard is its utq1 marker.
+        raw[-1] ^= 0xFF  # The last tensor of each shard is its urtq1 marker.
         (tmp_path / name).write_bytes(bytes(raw))
     finished, read = threading.Event(), spec._read_shard
 
@@ -1444,7 +1444,7 @@ def test_parallel_shard_errors_keep_serial_order(tmp_path, monkeypatch):
                 finished.set()
 
     monkeypatch.setattr(spec, "_read_shard", ordered)
-    with pytest.raises(ValueError, match=r"^layer1\.utq1 invalid marker$"):
+    with pytest.raises(ValueError, match=r"^layer1\.urtq1 invalid marker$"):
         spec._physical(tmp_path, {"compat_profile": spec.COMPAT_PQX})
     assert finished.is_set()
 
@@ -1582,7 +1582,7 @@ def test_multi_sidecar_refusals(tmp_path, case, match):
     if case == "unindexed":
         (root / INDEX).unlink()
     if case == "weight_map":
-        change(root / INDEX, lambda obj: obj["weight_map"].update({NAME + ".utq1": "engram/L1.safetensors"}))
+        change(root / INDEX, lambda obj: obj["weight_map"].update({NAME + ".urtq1": "engram/L1.safetensors"}))
     with pytest.raises(ValueError, match=match):
         spec.load_and_validate_checkpoint(root)
 
@@ -1773,7 +1773,7 @@ def test_sidecar_compat_and_rename_accounting(runtime, tmp_path, monkeypatch):
     ex_cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
     stream = [(k, 1) for k in dense()] + [(k, 2) for k in extra]
     mapped = list(ex_cfg.get_checkpoint_weight_mapper().apply(stream))
-    assert [k for k, _ in mapped] == [k.replace(".ext.trellis", ".utq1_trellis") for k in dense()]
+    assert [k for k, _ in mapped] == [k.replace(".ext.trellis", ".urtq1_trellis") for k in dense()]
 
 
 @dataclasses.dataclass
@@ -1807,7 +1807,7 @@ class TransformMapper(LegacyMapper):
     weights_transforms: list = dataclasses.field(default_factory=list)
 
 
-def utq1_checkpoint(root, extra):
+def urtq1_checkpoint(root, extra):
     return write(root, dense() | extra | {PAD: ("U8", [2], bytes(2))}, index=True,
                  tokens=("pad_tensors",), changes=dict(excluded_components=["vision"]))
 
@@ -1816,31 +1816,31 @@ def utq1_checkpoint(root, extra):
 def test_modern_weights_mapper(runtime, tmp_path, mapper):
     if mapper == "dataclass":
         runtime.module("vllm.model_executor.models.utils", WeightsMapper=TransformMapper)
-    cfg = configured(runtime, utq1_checkpoint(tmp_path, {}))
+    cfg = configured(runtime, urtq1_checkpoint(tmp_path, {}))
     weights_mapper = cfg.get_checkpoint_weight_mapper()
     assert len(weights_mapper.weights_transforms) == 1 and not weights_mapper.orig_to_new_substr
     assert weights_mapper.orig_to_new_prefix == {"__pqx_pad__.": None}
     cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
     stream = [(key, i) for i, key in enumerate([*dense(), PAD])]
-    assert list(weights_mapper.apply(stream)) == [(key.replace(".ext.trellis", ".utq1_trellis"), i)
+    assert list(weights_mapper.apply(stream)) == [(key.replace(".ext.trellis", ".urtq1_trellis"), i)
                                                   for key, i in stream[:4]]
 
 
 def test_legacy_weights_mapper(runtime, tmp_path):
     runtime.module("vllm.model_executor.models.utils", WeightsMapper=LegacyMapper)
     extra = dense("vision.encoder.proj")
-    cfg = configured(runtime, utq1_checkpoint(tmp_path, extra))
+    cfg = configured(runtime, urtq1_checkpoint(tmp_path, extra))
     with pytest.raises(ValueError, match="unclaimed"):
         cfg.get_checkpoint_weight_mapper()
     cfg.get_quant_method(runtime.linear.ColumnParallelLinear(), NAME)
     weights_mapper = cfg.get_checkpoint_weight_mapper()
     assert type(weights_mapper) is LegacyMapper
-    assert weights_mapper.orig_to_new_substr == {NAME + ".ext.trellis": NAME + ".utq1_trellis", **dict.fromkeys(extra)}
+    assert weights_mapper.orig_to_new_substr == {NAME + ".ext.trellis": NAME + ".urtq1_trellis", **dict.fromkeys(extra)}
     assert weights_mapper.orig_to_new_prefix == {"__pqx_pad__.": None}
     combined = LegacyMapper(orig_to_new_prefix={"model.": "language_model.model."})
     combined |= weights_mapper
     stream = [(key, i) for i, key in enumerate([*dense(), *extra, PAD])]
-    renamed = [(key.replace(".ext.trellis", ".utq1_trellis").replace("model.", "language_model.model.", 1), i)
+    renamed = [(key.replace(".ext.trellis", ".urtq1_trellis").replace("model.", "language_model.model.", 1), i)
                for key, i in stream[:4]]
     assert combined.apply(stream) == renamed
     cfg._ext_key_map.clear()
@@ -1914,7 +1914,7 @@ def test_regex_weights_mapper_with_substring_and_model_regex(runtime, tmp_path):
     pqx_mapper = cfg.get_checkpoint_weight_mapper()
     combined = model_mapper | pqx_mapper
     stream = [(k, i) for i, k in enumerate(data)]
-    want = [(k.replace(".ext.trellis", ".utq1_trellis").replace(".attn.", ".self_attn."), i)
+    want = [(k.replace(".ext.trellis", ".urtq1_trellis").replace(".attn.", ".self_attn."), i)
             for i, k in enumerate(data) if k.startswith(leaf_name + ".")]
     assert combined.apply(stream) == want
     assert type(pqx_mapper) is RegexMapper and not pqx_mapper.orig_to_new_substr and pqx_mapper.orig_to_new_regex
@@ -1957,7 +1957,7 @@ def test_regex_weights_mapper_with_substring_and_model_regex(runtime, tmp_path):
     stream2 = [(k, i) for i, k in enumerate(data2)]
     got2 = combined2.apply(stream2)
     want2 = [(k.removeprefix("raw.").replace("backbone.", "lm.model.", 1).replace(".attn.", ".self_attn.")
-              .replace(".ext.trellis", ".utq1_trellis"), i)
+              .replace(".ext.trellis", ".urtq1_trellis"), i)
              for i, k in enumerate(data2) if k.startswith(raw_leaf + ".")]
     assert got2 == want2
 
@@ -1971,7 +1971,7 @@ def test_regex_weights_mapper_with_substring_and_model_regex(runtime, tmp_path):
         cfg3.get_quant_method(runtime.linear.ColumnParallelLinear(), n)
     m3 = cfg3.get_checkpoint_weight_mapper()
     got3 = m3.apply([(k, i) for i, k in enumerate(data3)])
-    assert [k for k, _ in got3] == [k.replace(".ext.trellis", ".utq1_trellis")
+    assert [k for k, _ in got3] == [k.replace(".ext.trellis", ".urtq1_trellis")
                                     for k in data3 if not k.startswith("encoder.proj.")]
     cfg3._vllm_mappers = [RegexMapper(orig_to_new_regex={re.compile(r"\.ext\.trellis$"): None})]
     with pytest.raises(ValueError, match="dropped extension key"):
@@ -2052,17 +2052,17 @@ def test_generic_host_ram_embedding_discrete_vs_uma(runtime, tmp_path, monkeypat
         tied_cfg.get_quant_method(runtime.embedding(), "model.embed_tokens")
 
 
-def test_utq1_workspace_pool_pickle_roundtrip():
+def test_urtq1_workspace_pool_pickle_roundtrip():
     import pickle
-    from vllm_pqx.ops import Utq1WorkspacePool
+    from vllm_pqx.ops import Urtq1WorkspacePool
 
-    pool = Utq1WorkspacePool()
-    pool.record("utq1", "native")
+    pool = Urtq1WorkspacePool()
+    pool.record("urtq1", "native")
     restored = pickle.loads(pickle.dumps(pool))
     assert restored.bytes_by_device == {}
     assert restored.dispatch == {}
-    restored.record("utq1", "native")
-    assert restored.dispatch == {"utq1": {"native": 1, "fallback": 0, "plain": 0}}
+    restored.record("urtq1", "native")
+    assert restored.dispatch == {"urtq1": {"native": 1, "fallback": 0, "plain": 0}}
 
 
 def test_host_ram_embedding_cuda_fails_closed_without_pinned_uva(monkeypatch):

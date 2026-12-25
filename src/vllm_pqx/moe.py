@@ -1,4 +1,4 @@
-"""PQX UTQ1 routed experts for vLLM. The router supplies global expert IDs."""
+"""PQX URTQ1 routed experts for vLLM. The router supplies global expert IDs."""
 
 import math
 
@@ -9,7 +9,7 @@ from vllm.model_executor.utils import set_weight_attrs
 
 from . import ops
 from .runtime_contract import SLAB_ALIGNMENT as _MOE_SLAB_ALIGN, aligned_slab_slot
-from .spec_ext import QUANT_FORMAT_UTQ1, TILE, UTQ1_WEIGHT, require
+from .spec_ext import QUANT_FORMAT_URTQ1, TILE, URTQ1_WEIGHT, require
 from .tp_spans import require_tp
 
 # Native MoE kernels implement tanh-approximate GELU (not exact erf GELU).
@@ -18,7 +18,7 @@ _ACTIVATIONS = {"silu": (0, "silu", True), "gelu_tanh": (1, "gelu", True),
 _PLANES = ("trellis", "suh", "svh")
 _ROLE_ALIASES = {"w1": "gate_proj", "w3": "up_proj", "w2": "down_proj"}
 _ROTATION_CODES = {"none": 0, "in_only": 1, "out_only": 2, "in_out": 3}
-_PQX_EXPERT_SUFFIXES = frozenset((UTQ1_WEIGHT, "ext.trellis", "utq1", "su", "sv"))
+_PQX_EXPERT_SUFFIXES = frozenset((URTQ1_WEIGHT, "ext.trellis", "urtq1", "su", "sv"))
 _INPUT_DTYPES = (torch.half, torch.bfloat16)
 
 
@@ -88,8 +88,8 @@ class PqxMoEMethod(FusedMoEMethodBase):
         super().__init__(moe)
         self.prefix, self.config = prefix, config
         self.leaves, self.shards = expert_leaves, {}
-        self._utq1 = True
-        self._utq_pool = config._utq_pool if config else ops.Utq1WorkspacePool()
+        self._urtq1 = True
+        self._urtq_pool = config._urtq_pool if config else ops.Urtq1WorkspacePool()
         self.global_num_experts, self.local_num_experts = moe.num_experts, moe.num_local_experts
         self.topk = moe.experts_per_token
         if not (0 <= self.local_num_experts <= self.global_num_experts
@@ -145,8 +145,8 @@ class PqxMoEMethod(FusedMoEMethodBase):
                 s, = hits
                 if s.has_bias:
                     raise NotImplementedError(f"{name} expert bias")
-                require(not s.is_ring_embedding and s.quant_format == QUANT_FORMAT_UTQ1,
-                        f"{name} expected a utq1 expert leaf")
+                require(not s.is_ring_embedding and s.quant_format == QUANT_FORMAT_URTQ1,
+                        f"{name} expected a urtq1 expert leaf")
                 shards[role, e] = s, ops.wire_kinds(s)
             gu = shards["w1", e][0].bits_per_weight
             if self.gated and gu != shards["w3", e][0].bits_per_weight:
@@ -188,7 +188,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
             if (s.in_pad, s.out_pad) != full or (s.logical_shape and tuple(s.logical_shape) != full):
                 raise ValueError(f"{s.name} shape does not match {full}")
             require(all(n % TILE == 0 for n in (hidden_size, width, self.first)),
-                    f"{s.name} utq1_unaligned_shard")
+                    f"{s.name} urtq1_unaligned_shard")
             group = "w2" if role == "w2" else "w13"
             for kind in kinds:
                 params[group, kind] = ops.WIRE_DTYPES[kind]
@@ -257,7 +257,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
                 if suffix == "ext.trellis":
                     if s.trellis_suffix != "ext.trellis":
                         raise ValueError(f"{s.name} unexpected {suffix} shard")
-                    kind = UTQ1_WEIGHT
+                    kind = URTQ1_WEIGHT
                 else:
                     kind = suffix
                 if kind not in kinds:
@@ -287,14 +287,14 @@ class PqxMoEMethod(FusedMoEMethodBase):
         return g2l
 
     def _plane_shape(self, role, plane, expert):
-        """Local (TP-sliced) shape of one normalized UTQ1 expert plane."""
+        """Local (TP-sliced) shape of one normalized URTQ1 expert plane."""
         s = self.shards[role, expert][0]
         d, n = (self.inter_logical, self.hidden_size) if role == "w2" else (self.hidden_size, self.inter_logical)
         if plane == "trellis":
             return d // TILE, n // TILE, int(TILE * s.bits_per_weight)
         return (d,) if plane == "suh" else (n,)
 
-    def _utq1_load_planes(self, device):
+    def _urtq1_load_planes(self, device):
         # Plan and load in local-ID, gate/up/down, trellis/su/sv order, regardless of shard arrival order.
         for role, e in self._ordered_roles:
             s, _ = self.shards[role, e]
@@ -322,12 +322,12 @@ class PqxMoEMethod(FusedMoEMethodBase):
             key = shard_id, norm, local
             if key in self.loaded:
                 raise ValueError(f"{s.name} duplicate {kind} shard")
-            if kind == "utq1":
-                ops.validate_utq1_marker(loaded_weight, s.name)
+            if kind == "urtq1":
+                ops.validate_urtq1_marker(loaded_weight, s.name)
             else:
                 dim = 0 if group == "w2" else 1
                 if not self._plane_views:
-                    self._utq1_load_planes(param.device)
+                    self._urtq1_load_planes(param.device)
                 slot = self._plane_views[key]
 
                 def alloc(shape, dtype, device):
@@ -339,7 +339,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
                                    ((self.first, self.first + self.inter_logical),), alloc=alloc)
             if self.config:
                 self.config._record_shard(s, kind, f"{self.prefix}.{group}_{kind}", shard_id)
-            if kind != "utq1":
+            if kind != "urtq1":
                 # A plain attribute: the slab buffer owns the storage, so state_dict and named_buffers skip it.
                 self._plane_views[key] = t
                 setattr(layer, f"_pqx_moe_{shard_id}_{norm}_{local}", t)
@@ -358,21 +358,21 @@ class PqxMoEMethod(FusedMoEMethodBase):
         g2l = self._read_expert_map(layer)
         if g2l != self._expert_map:
             raise ValueError(f"{self.prefix} global to local expert map changed after create_weights")
-        self._bind_utq1_plan(layer, g2l)
+        self._bind_urtq1_plan(layer, g2l)
         self._ready = layer._pqx_ready = True
 
-    def _bind_utq1_plan(self, layer, g2l):
-        require(not getattr(layer, "_pqx_utq1_plans", ()), f"{self.prefix} UTQ1 requires a fresh layer binding")
+    def _bind_urtq1_plan(self, layer, g2l):
+        require(not getattr(layer, "_pqx_urtq1_plans", ()), f"{self.prefix} URTQ1 requires a fresh layer binding")
         ops.require_a16_role(self.prefix, "routed experts", (self.shards[key][0] for key in self._ordered_roles))
         _outside_capture()
         param = next(p for name, p in layer.named_parameters(recurse=False)
-                     if name.endswith(f"_{UTQ1_WEIGHT}"))
+                     if name.endswith(f"_{URTQ1_WEIGHT}"))
         device = self._device = param.device
-        ops.get_utq_ext(device)
-        self._utq_handle = None
-        layer._pqx_utq1_workspace = self._utq_pool
+        ops.get_urtq_ext(device)
+        self._urtq_handle = None
+        layer._pqx_urtq1_workspace = self._urtq_pool
         if not self.local_num_experts:
-            layer._pqx_utq1_plans = ()
+            layer._pqx_urtq1_plans = ()
             layer._pqx_routes = ()
             return
         g2l_tensor = _keep(layer, "g2l", torch.tensor(g2l, dtype=torch.long, device=device))
@@ -380,7 +380,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
         routes = []
         for role, e in self._ordered_roles:
             leaf, _ = self.shards[role, e]
-            routes.append(("utq1", "native"))
+            routes.append(("urtq1", "native"))
             local = g2l[e]
             for planes, kind in zip((trellises, su, sv), _PLANES):
                 planes.append(self._plane_views[role, kind, local])
@@ -388,37 +388,37 @@ class PqxMoEMethod(FusedMoEMethodBase):
             rates.append(int(2 * leaf.bits_per_weight))
             rotations.append(_ROTATION_CODES[leaf.rotation["sides"]])
             names.append(leaf.name)
-        sizes, rows = ops.utq1_capture_bounds()
+        sizes, rows = ops.urtq1_capture_bounds()
         sidecar_sha256 = getattr(getattr(self.config, "checkpoint", None), "sidecar_sha256", "")
         tp_rank = getattr(self.moe, "tp_rank", 0)
         tp_size = getattr(self.moe, "tp_size", 1)
         ep_rank = getattr(self.moe, "ep_rank", 0)
         ep_size = getattr(self.moe, "ep_size", 1)
-        self._utq_handle = ops.prepare_utq1_moe(
+        self._urtq_handle = ops.prepare_urtq1_moe(
             trellises, su, sv, codecs, rates, rotations, g2l_tensor,
             self.hidden_size, self.inter_logical, self.topk,
-            self._native_activation, self.act_limit, self._utq_pool,
-            names=names, rows=rows, codecs=("utq1",),
+            self._native_activation, self.act_limit, self._urtq_pool,
+            names=names, rows=rows, codecs=("urtq1",),
             sidecar_sha256=sidecar_sha256, prefix=self.prefix,
             tp_rank=0 if tp_rank is None else tp_rank,
             tp_size=1 if tp_size is None else tp_size,
             ep_rank=0 if ep_rank is None else ep_rank,
             ep_size=1 if ep_size is None else ep_size,
         )
-        layer._pqx_utq1_plans = (self._utq_handle,)
+        layer._pqx_urtq1_plans = (self._urtq_handle,)
         ops.register_custom_ops()
         # vLLM also warms each capture bucket on its capture stream.
-        warm_key = ("utq1", self.hidden_size, self.inter_logical, self.local_num_experts, self.topk,
-                    self._native_activation, self.act_limit, self._params_dtype, ("utq1",),
+        warm_key = ("urtq1", self.hidden_size, self.inter_logical, self.local_num_experts, self.topk,
+                    self._native_activation, self.act_limit, self._params_dtype, ("urtq1",),
                     device, ops.stream_id(device))
         seen = self.config._warm_moe_keys if self.config else None
         if seen is None or warm_key not in seen:
-            with self._utq_pool.suppress_dispatch():
+            with self._urtq_pool.suppress_dispatch():
                 for m in sorted({1, min(rows, 5), *sizes}):
                     x = param.new_zeros((m, self.hidden_size), dtype=self._params_dtype)
                     ids = x.new_full((m, self.topk), self._active_experts[0], dtype=torch.int64)
-                    ops.pqx_utq1_moe_fwd(x, ids, torch.full_like(ids, 1 / self.topk, dtype=torch.float32),
-                                         self._utq_handle.plan_id)
+                    ops.pqx_urtq1_moe_fwd(x, ids, torch.full_like(ids, 1 / self.topk, dtype=torch.float32),
+                                         self._urtq_handle.plan_id)
             if seen is not None:
                 seen.add(warm_key)
         layer._pqx_routes = tuple(routes)
@@ -428,10 +428,10 @@ class PqxMoEMethod(FusedMoEMethodBase):
             raise ValueError(f"{self.prefix} weights are not ready")
         if x.ndim != 2 or x.shape[1] != self.hidden_size or x.dtype not in _INPUT_DTYPES:
             raise ValueError(f"{self.prefix} expected FP16 or BF16 input of width {self.hidden_size}")
-        if self._utq_handle is None:
+        if self._urtq_handle is None:
             require(x.device == self._device and topk_ids.device == topk_weights.device == x.device
                     and topk_ids.shape == topk_weights.shape == (x.shape[0], self.topk),
                     f"{self.prefix} invalid empty rank routing inputs")
             return torch.zeros_like(x)
         kernel = torch.ops.vllm if torch.compiler.is_compiling() else ops
-        return kernel.pqx_utq1_moe_fwd(x, topk_ids, topk_weights, self._utq_handle.plan_id)
+        return kernel.pqx_urtq1_moe_fwd(x, topk_ids, topk_weights, self._urtq_handle.plan_id)

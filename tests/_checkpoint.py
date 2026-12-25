@@ -2,6 +2,8 @@ import json
 import re
 import struct
 
+from vllm_pqx.spec_ext import URTQ1_MARKER
+
 NAME = "model.layers.0.self_attn.q_proj"
 PAD = "__pqx_pad__.000000"
 MODEL = "model.safetensors"
@@ -16,7 +18,7 @@ def dense(name=NAME, k=3, *, d=128, n=128, scale="fp16"):
         name + ".ext.trellis": ("I16", [d // 16, n // 16, words], bytes(d * n // 256 * words * 2)),
         name + ".su": (tag, [d], bytes(d * 2)),
         name + ".sv": (tag, [n], bytes(n * 2)),
-        name + ".utq1": ("I32", [], b"UTQ1"),
+        name + ".urtq1": ("I32", [], struct.pack("<I", URTQ1_MARKER)),
     }
 
 
@@ -36,22 +38,22 @@ def shard(path, tensors, edit=None):
 def write(root, tensors=None, *, extended=True, index=False, tokens=(),
           changes=None, config=None, edit=None, extra=None):
     tensors = dense() if tensors is None else tensors
-    has_utq1 = any(key.endswith(".utq1") for key in tensors)
-    has_bf16_utq1 = any(
-        key.endswith(".su") and tensors[key][0] == "BF16" and (key[:-3] + ".utq1") in tensors
+    has_urtq1 = any(key.endswith(".urtq1") for key in tensors)
+    has_bf16_urtq1 = any(
+        key.endswith(".su") and tensors[key][0] == "BF16" and (key[:-3] + ".urtq1") in tensors
         for key in tensors
     )
     required = list(tokens)
-    if has_utq1:
-        required.extend(("utq1", "custom_rotation"))
-    if has_bf16_utq1:
+    if has_urtq1:
+        required.extend(("urtq1", "custom_rotation"))
+    if has_bf16_urtq1:
         required.append("bf16_scales")
     summary = dict(
         quant_method="pqx",
         format_version="1.0",
         compat_profile="pqx-1.0",
         bits=3.25,
-        codebook="utq1_cubic" if has_utq1 else "none",
+        codebook="urtq1_cubic" if has_urtq1 else "none",
         must_understand=sorted(set(required)),
     )
     summary.update(changes or {})
@@ -75,11 +77,11 @@ def descriptors(tensors):
         name, _, suffix = re.sub(r"\.(ext|shard_[0-9]+)\.", ".", key).rpartition(".")
         leaf = storage.setdefault(name, {"stored_tensors": {}})
         leaf["stored_tensors"][key] = dict(dtype=dtype, shape=shape, n_bytes=len(data))
-        if suffix == "trellis" and len(shape) == 3 and (name + ".utq1") in tensors:
+        if suffix == "trellis" and len(shape) == 3 and (name + ".urtq1") in tensors:
             scale_dtype = "bf16" if tensors.get(name + ".su", ("F16",))[0] == "BF16" else "fp16"
             leaf.update(
-                quant_format="utq1",
-                codebook="utq1_cubic",
+                quant_format="urtq1",
+                codebook="urtq1_cubic",
                 bits_per_weight=shape[2] / 16,
                 rotation=dict(kind="none", block_size=0, sides="none", scale_dtype=scale_dtype),
             )

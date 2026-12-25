@@ -6,19 +6,19 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from _utq1 import checkpoint, decode, descriptor, payload, tensors, weight
+from _urtq1 import checkpoint, decode, descriptor, payload, tensors, weight
 from _checkpoint import configured
 from test_linear_and_ops import vllm_ops
 from vllm_pqx import _runtime, ops
 from vllm_pqx.runtime_contract import (
-    UTQ1_RUNTIME_CONTRACT,
-    utq1_leaf_bytes,
-    utq1_moe_slab_bytes,
-    utq1_moe_table_bytes,
+    URTQ1_RUNTIME_CONTRACT,
+    urtq1_leaf_bytes,
+    urtq1_moe_slab_bytes,
+    urtq1_moe_table_bytes,
     stacked_codec_set_admitted,
     stacked_launch_structure,
 )
-from vllm_pqx.stacked_linear import utq1_stack_leaves
+from vllm_pqx.stacked_linear import urtq1_stack_leaves
 
 
 class ReferenceLinear:
@@ -114,12 +114,12 @@ class ReferenceMoe:
 
 
 @pytest.fixture
-def utq_native(monkeypatch):
-    ext = SimpleNamespace(UTQ1_ABI_VERSION=1, utq1_target=lambda index: "sm_121a",
-                          Utq1LinearPlan=ReferenceLinear, Utq1MoePlan=ReferenceMoe)
+def urtq_native(monkeypatch):
+    ext = SimpleNamespace(URTQ1_ABI_VERSION=1, urtq1_target=lambda index: "sm_121a",
+                          Urtq1LinearPlan=ReferenceLinear, Urtq1MoePlan=ReferenceMoe)
     monkeypatch.setitem(sys.modules, "pqx_ext", ext)
-    monkeypatch.setattr(ops, "get_utq_ext", lambda device: ext)
-    monkeypatch.setattr(ops, "utq1_capture_bounds", lambda: ((1, 2), 8))
+    monkeypatch.setattr(ops, "get_urtq_ext", lambda device: ext)
+    monkeypatch.setattr(ops, "urtq1_capture_bounds", lambda: ((1, 2), 8))
     return ext
 
 
@@ -139,7 +139,7 @@ def load_linear(runtime, root, layer, name, data, *, k, widths, ids, dtype=torch
 
 
 @pytest.mark.parametrize("tp,rank", [(1, 0), (3, 0), (3, 1), (3, 2)])
-def test_column_rank_shards_exact_and_resident(runtime, utq_native, tmp_path, tp, rank):
+def test_column_rank_shards_exact_and_resident(runtime, urtq_native, tmp_path, tp, rank):
     data = payload("proj", k=32, n=48)
     checkpoint(tmp_path, data, {"proj": descriptor(6.5)})
     layer = runtime.linear.ColumnParallelLinear()
@@ -153,13 +153,13 @@ def test_column_rank_shards_exact_and_resident(runtime, utq_native, tmp_path, tp
     assert torch.equal(method.apply(layer, x), expected)
     measured = sum(t.untyped_storage().nbytes() for t in ops.resident_tensors(layer))
     assert measured == 32 * n * 13 // 16 + 2 * (32 + n)
-    assert method.config.written_keys["proj.ext.trellis"] == ("proj.utq1_trellis", None)
-    assert method.config.written_keys["proj.utq1"] == ("proj.utq1", None)
-    assert ops.utq1_dispatch_counts(layer)["utq1"]["fallback"] == 0
+    assert method.config.written_keys["proj.ext.trellis"] == ("proj.urtq1_trellis", None)
+    assert method.config.written_keys["proj.urtq1"] == ("proj.urtq1", None)
+    assert ops.urtq1_dispatch_counts(layer)["urtq1"]["fallback"] == 0
     assert not any(t.dtype == torch.int32 for t in ops.resident_tensors(layer))
 
 
-def test_row_partition_reduces_partials(runtime, utq_native, tmp_path):
+def test_row_partition_reduces_partials(runtime, urtq_native, tmp_path):
     data = payload("proj", k=48, n=16, gain=0.25)
     checkpoint(tmp_path, data, {"proj": descriptor(6.5)})
     x = torch.arange(48).reshape(1, 48).half() / 32
@@ -175,7 +175,7 @@ def test_row_partition_reduces_partials(runtime, utq_native, tmp_path):
 
 
 @pytest.mark.parametrize("mixed", [False, True])
-def test_qkv_groups_keep_per_leaf_scales_and_kv_replication(runtime, utq_native, tmp_path, mixed):
+def test_qkv_groups_keep_per_leaf_scales_and_kv_replication(runtime, urtq_native, tmp_path, mixed):
     names = "q_proj", "k_proj", "v_proj"
     layer = runtime.linear.QKVParallelLinear()
     if mixed:
@@ -202,7 +202,7 @@ def test_qkv_groups_keep_per_leaf_scales_and_kv_replication(runtime, utq_native,
         # An exact single input contribution tests slot placement without a rounding tie.
         x.zero_()
         x[0, 1] = 128
-    handle = method._utq_handle
+    handle = method._urtq_handle
     handle.plan.calls.clear()
     result = method.apply(layer, x)
     assert handle.plan.calls == [("full", 1)]
@@ -222,7 +222,7 @@ def test_qkv_groups_keep_per_leaf_scales_and_kv_replication(runtime, utq_native,
 
 
 @pytest.mark.parametrize("start,end", [(16, 48), (48, 48)])
-def test_head_virtual_lanes_and_sparse_ids(runtime, utq_native, tmp_path, start, end):
+def test_head_virtual_lanes_and_sparse_ids(runtime, urtq_native, tmp_path, start, end):
     data = payload("lm_head", k=16, n=48, rate=5)
     checkpoint(tmp_path, data, {"lm_head": descriptor(5)}, config={"tie_word_embeddings": False})
     layer = runtime.head()
@@ -255,29 +255,29 @@ def test_head_virtual_lanes_and_sparse_ids(runtime, utq_native, tmp_path, start,
 
 
 @pytest.mark.parametrize("abi", [None, False, 2])
-def test_wrong_utq_abi_fails_closed(monkeypatch, abi):
-    monkeypatch.setitem(sys.modules, "pqx_ext", SimpleNamespace(UTQ1_ABI_VERSION=abi))
+def test_wrong_urtq_abi_fails_closed(monkeypatch, abi):
+    monkeypatch.setitem(sys.modules, "pqx_ext", SimpleNamespace(URTQ1_ABI_VERSION=abi))
     with pytest.raises(ImportError, match="requires pqx_ext ABI"):
-        _runtime.get_utq_ext(torch.device("cuda:0"))
+        _runtime.get_urtq_ext(torch.device("cuda:0"))
 
 
-def test_utq_requires_symbols_target_and_cuda(monkeypatch, utq_native):
+def test_urtq_requires_symbols_target_and_cuda(monkeypatch, urtq_native):
     dev = torch.device("cuda:0")
-    utq_native.utq1_target = lambda index: ""
+    urtq_native.urtq1_target = lambda index: ""
     with pytest.raises(ValueError, match="target"):
-        _runtime.get_utq_ext(dev)
+        _runtime.get_urtq_ext(dev)
     with pytest.raises(ValueError, match="cannot serve"):
-        _runtime.get_utq_ext(torch.device("cpu"))
+        _runtime.get_urtq_ext(torch.device("cpu"))
     methods = ReferenceLinear.activation_formats
     del ReferenceLinear.activation_formats                       # a pqx_ext from before the activation formats
     try:
         with pytest.raises(ImportError, match="newer pqx_ext.*activation_formats"):
-            _runtime.get_utq_ext(dev)
+            _runtime.get_urtq_ext(dev)
     finally:
         ReferenceLinear.activation_formats = methods
-    del utq_native.Utq1MoePlan
-    with pytest.raises(ImportError, match="Utq1MoePlan"):
-        _runtime.get_utq_ext(dev)
+    del urtq_native.Urtq1MoePlan
+    with pytest.raises(ImportError, match="Urtq1MoePlan"):
+        _runtime.get_urtq_ext(dev)
 
 
 @pytest.mark.parametrize("hip,target_name,ok", [
@@ -286,26 +286,26 @@ def test_utq_requires_symbols_target_and_cuda(monkeypatch, utq_native):
     *((None, t, False) for t in ("", None, "sm_75", "sm_87", "sm_121", "gfx1151", "gfx1201")),
     *(("7.2.4", t, False) for t in ("", None, "gfx1030", "gfx90a", "sm_86", "sm_121a")),
 ])
-def test_utq_target_guard(monkeypatch, utq_native, hip, target_name, ok):
+def test_urtq_target_guard(monkeypatch, urtq_native, hip, target_name, ok):
     monkeypatch.setattr(torch.version, "hip", hip)
-    utq_native.utq1_target = lambda index: target_name
+    urtq_native.urtq1_target = lambda index: target_name
     dev = torch.device("cuda:0")
     if ok:
-        assert _runtime.get_utq_ext(dev) is utq_native
+        assert _runtime.get_urtq_ext(dev) is urtq_native
     else:
-        with pytest.raises(ValueError, match="UTQ1 target"):
-            _runtime.get_utq_ext(dev)
+        with pytest.raises(ValueError, match="URTQ1 target"):
+            _runtime.get_urtq_ext(dev)
 
 
-def test_stale_handle_and_fake_meta(runtime, utq_native, tmp_path):
+def test_stale_handle_and_fake_meta(runtime, urtq_native, tmp_path):
     data = payload("proj")
     checkpoint(tmp_path, data, {"proj": descriptor(6.5)})
     layer = runtime.linear.ReplicatedLinear()
     method = load_linear(runtime, tmp_path, layer, "proj", data, k=16, widths=[32], ids={"proj": None})
-    handle = method._utq_handle.plan_id
+    handle = method._urtq_handle.plan_id
     x = torch.empty((2, 16), device="meta", dtype=torch.bfloat16)
     ids = torch.empty((2, 3), device="meta", dtype=torch.int32)
-    fake = lambda name: runtime.custom[f"pqx_utq1_{name}_fwd"][1]
+    fake = lambda name: runtime.custom[f"pqx_urtq1_{name}_fwd"][1]
     assert fake("linear")(x, handle, 32, True, None).shape == (2, 32)
     assert fake("linear")(x, handle, 32, True, None).dtype == torch.float32
     assert fake("linear")(x, handle, 32, False, None).dtype == torch.bfloat16
@@ -314,17 +314,17 @@ def test_stale_handle_and_fake_meta(runtime, utq_native, tmp_path):
     assert fake("tiles")(ids[0], handle, 16).shape == (3, 16, 16)
     assert fake("moe")(x, ids, ids.float(), handle).dtype == x.dtype
     with pytest.raises(ValueError, match="plan device"):
-        ops.pqx_utq1_linear_fwd(x, handle, 32, False, None)
+        ops.pqx_urtq1_linear_fwd(x, handle, 32, False, None)
     with pytest.raises(ValueError, match="width"):
-        ops.pqx_utq1_linear_fwd(torch.ones(1, 16).half(), handle, 31, False, None)
+        ops.pqx_urtq1_linear_fwd(torch.ones(1, 16).half(), handle, 31, False, None)
     del method, layer
     gc.collect()
     with pytest.raises(ValueError, match="invalid plan ID"):
-        ops.pqx_utq1_linear_fwd(torch.ones(1, 16).half(), handle, 32, False, None)
+        ops.pqx_urtq1_linear_fwd(torch.ones(1, 16).half(), handle, 32, False, None)
 
 
 @pytest.mark.parametrize("case", ["uniform", "split_ep", "tp1", "tp2", "empty"])
-def test_moe_native_binding_routes_and_resident_inventory(runtime, utq_native, tmp_path, case):
+def test_moe_native_binding_routes_and_resident_inventory(runtime, urtq_native, tmp_path, case):
     prefix = "model.layers.0.mlp.experts"
     h, i = 16, 32
     tp = 2 if case == "tp2" else 1
@@ -360,7 +360,7 @@ def test_moe_native_binding_routes_and_resident_inventory(runtime, utq_native, t
     stream = [(name.removeprefix(prefix + "."), value) for name, value in mapper.apply(tensors(data).items())]
     list(layer.load_weights(reversed(stream)))
     method.process_weights_after_loading(layer)
-    assert ops.utq1_dispatch_counts(layer) == {}
+    assert ops.urtq1_dispatch_counts(layer) == {}
     assert len(cfg.written_keys) == e_local * 3 * 4
     ids = torch.tensor([[1, 1], [0, -1], [1, 7]], dtype=torch.int64)
     rw = torch.tensor([[0.625, 0.25], [0.5, float("nan")], [0.75, float("nan")]])
@@ -381,7 +381,7 @@ def test_moe_native_binding_routes_and_resident_inventory(runtime, utq_native, t
     torch.testing.assert_close(got, pred.half(), atol=0.0005, rtol=0.001)
     if e_local:
         assert not torch.equal(got, torch.zeros_like(got))
-        plan = method._utq_handle.plan
+        plan = method._urtq_handle.plan
         if case == "split_ep":
             assert plan.k2 == [6, 8, 13] and plan.g2l.tolist() == [-1, 0]
         plane_sizes = []
@@ -394,27 +394,27 @@ def test_moe_native_binding_routes_and_resident_inventory(runtime, utq_native, t
                 plane_sizes.extend((k * n * k2 // 16, 2 * k, 2 * n))
         # Check independently from the resident tensors and the native table implementation.
         expected = sum(((size + 255) // 256) * 256 for size in plane_sizes)
-        assert utq1_moe_slab_bytes(plane_sizes) == expected
+        assert urtq1_moe_slab_bytes(plane_sizes) == expected
         expected += 48 * e_local * 3 + 4 * e_local + 16
-        assert utq1_moe_table_bytes(e_local, 3, 2) == 48 * e_local * 3 + 4 * e_local + 16
+        assert urtq1_moe_table_bytes(e_local, 3, 2) == 48 * e_local * 3 + 4 * e_local + 16
     else:
         expected = 0
     actual = sum(t.untyped_storage().nbytes() for t in ops.resident_tensors(layer))
     assert actual - expected == 0
-    census = ops.utq1_route_census(layer)
+    census = ops.urtq1_route_census(layer)
     if not e_local:
         assert census == {}
     else:
-        assert census == {"utq1": {"native": e_local * 3, "fallback": 0, "plain": 0}}
+        assert census == {"urtq1": {"native": e_local * 3, "fallback": 0, "plain": 0}}
 
 
-def test_utq_import_sentinel(runtime, utq_native, tmp_path, monkeypatch):
+def test_urtq_import_sentinel(runtime, urtq_native, tmp_path, monkeypatch):
     blocked = ("exllama" + "v3", "exllama" + "v3_ext", "pqx_moe_ext", "option" + "b_moe_ext")
 
     class BlockLegacy:
         def find_spec(self, name, *args):
             assert name.split(".")[0] not in blocked
-            assert name != "pqx_ext._utq_encode"
+            assert name != "pqx_ext._urtq_encode"
 
     monkeypatch.setattr(sys, "meta_path", [BlockLegacy(), *sys.meta_path])
     data = payload("proj")
@@ -422,11 +422,11 @@ def test_utq_import_sentinel(runtime, utq_native, tmp_path, monkeypatch):
     layer = runtime.linear.ReplicatedLinear()
     method = load_linear(runtime, tmp_path, layer, "proj", data, k=16, widths=[32], ids={"proj": None})
     assert method.apply(layer, torch.ones((1, 16), dtype=torch.half)).isfinite().all()
-    for package in ("exllama" + "v3", "exllama" + "v3_ext", "pqx_ext._utq_encode"):
+    for package in ("exllama" + "v3", "exllama" + "v3_ext", "pqx_ext._urtq_encode"):
         assert package not in sys.modules
 
 
-def test_gate_up_stacks_compile_with_one_utq_node(runtime, utq_native, vllm_ops, tmp_path):
+def test_gate_up_stacks_compile_with_one_urtq_node(runtime, urtq_native, vllm_ops, tmp_path):
     gate, up = "gate_proj", "up_proj"
     k = n = 16
     data = payload(gate, k, n, 6.5)
@@ -454,11 +454,11 @@ def test_gate_up_stacks_compile_with_one_utq_node(runtime, utq_native, vllm_ops,
     assert out.dtype == x.dtype
     torch.testing.assert_close(out, torch.cat((expected, x), dim=-1) + bias, rtol=0, atol=0)
     calls = [str(node.target) for graph in graphs for node in graph.nodes if node.op == "call_function"]
-    assert sum("pqx_utq1_linear_fwd" in call for call in calls) == 1
+    assert sum("pqx_urtq1_linear_fwd" in call for call in calls) == 1
 
 
-def test_utq_workspace_isolated_by_stream_and_graph(monkeypatch):
-    pool = ops.Utq1WorkspacePool()
+def test_urtq_workspace_isolated_by_stream_and_graph(monkeypatch):
+    pool = ops.Urtq1WorkspacePool()
     x = torch.empty(1, 16, dtype=torch.half)
     state = SimpleNamespace(stream=1, capture=False)
     monkeypatch.setattr(ops, "stream_id", lambda device: state.stream)
@@ -484,7 +484,7 @@ def test_utq_workspace_isolated_by_stream_and_graph(monkeypatch):
         pool.workspace(x, 129)
 
 
-def test_utq_loader_refuses_invalid_bound_data(runtime, utq_native, tmp_path):
+def test_urtq_loader_refuses_invalid_bound_data(runtime, urtq_native, tmp_path):
     data = payload("proj")
     checkpoint(tmp_path, data, {"proj": descriptor(6.5)})
     cfg = configured(runtime, tmp_path)
@@ -492,7 +492,7 @@ def test_utq_loader_refuses_invalid_bound_data(runtime, utq_native, tmp_path):
     method = cfg.get_quant_method(layer, "proj")
     method.create_weights(layer, 16, [32], 16, 32, torch.bfloat16)
     raw = tensors(data)
-    b = layer.utq1_trellis
+    b = layer.urtq1_trellis
     u = layer.su
     with pytest.raises(ValueError, match="unexpected .* shard"):
         b.weight_loader(b, raw["proj.ext.trellis"], "v")
@@ -508,21 +508,21 @@ def test_utq_loader_refuses_invalid_bound_data(runtime, utq_native, tmp_path):
     assert not layer._pqx_ready
 
 
-def test_utq_warmup_excluded_from_dispatch_counts(runtime, utq_native, tmp_path):
+def test_urtq_warmup_excluded_from_dispatch_counts(runtime, urtq_native, tmp_path):
     data = payload("proj", k=32, n=48)
     checkpoint(tmp_path, data, {"proj": descriptor(6.5)})
     layer = runtime.linear.ColumnParallelLinear()
     layer.tp_size, layer.tp_rank = 1, 0
     method = load_linear(runtime, tmp_path, layer, "proj", data, k=32, widths=[48], ids={"proj": None})
     # Bind-time warmup must not satisfy a served dispatch check.
-    assert ops.utq1_dispatch_counts(layer) == {}
-    assert ops.utq1_route_census(layer) == {"utq1": {"native": 1, "fallback": 0, "plain": 0}}
+    assert ops.urtq1_dispatch_counts(layer) == {}
+    assert ops.urtq1_route_census(layer) == {"urtq1": {"native": 1, "fallback": 0, "plain": 0}}
     x = torch.ones((1, 32), dtype=torch.float16)
     method.apply(layer, x)
-    assert ops.utq1_dispatch_counts(layer) == {"utq1": {"native": 1, "fallback": 0, "plain": 0}}
+    assert ops.urtq1_dispatch_counts(layer) == {"urtq1": {"native": 1, "fallback": 0, "plain": 0}}
 
 
-def test_route_census_reports_mixed_utq1_and_bf16(runtime, utq_native, tmp_path, monkeypatch):
+def test_route_census_reports_mixed_urtq1_and_bf16(runtime, urtq_native, tmp_path, monkeypatch):
     gate, up, pure = "model.layers.0.mlp.gate_proj", "model.layers.0.mlp.up_proj", "model.layers.0.self_attn.o_proj"
     k = n = 32
     bf16_w = torch.eye(n, k, dtype=torch.bfloat16).contiguous()
@@ -554,25 +554,25 @@ def test_route_census_reports_mixed_utq1_and_bf16(runtime, utq_native, tmp_path,
     model.mixed = mixed
     model.pure = pure_layer
 
-    assert ops.utq1_dispatch_counts(mixed) == {}
-    assert UTQ1_RUNTIME_CONTRACT["dispatch"]["route_census_api"] == "vllm_pqx.ops.utq1_route_census"
+    assert ops.urtq1_dispatch_counts(mixed) == {}
+    assert URTQ1_RUNTIME_CONTRACT["dispatch"]["route_census_api"] == "vllm_pqx.ops.urtq1_route_census"
 
-    # Under torch.compile / graph replay, static route census reports every UTQ1 and BF16 leaf accurately.
+    # Under torch.compile / graph replay, static route census reports every URTQ1 and BF16 leaf accurately.
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    assert ops.utq1_route_census(mixed) == {
-        "utq1": {"native": 1, "fallback": 0, "plain": 0},
+    assert ops.urtq1_route_census(mixed) == {
+        "urtq1": {"native": 1, "fallback": 0, "plain": 0},
         "bf16": {"native": 0, "fallback": 0, "plain": 1},
     }
-    assert ops.utq1_route_census(model) == {
-        "utq1": {"native": 2, "fallback": 0, "plain": 0},
+    assert ops.urtq1_route_census(model) == {
+        "urtq1": {"native": 2, "fallback": 0, "plain": 0},
         "bf16": {"native": 0, "fallback": 0, "plain": 1},
     }
 
 
-def test_utq_stack_accepts_torch_bfloat16_plain_slot():
+def test_urtq_stack_accepts_torch_bfloat16_plain_slot():
     from dataclasses import dataclass
 
-    utq = SimpleNamespace(name="q_proj", raw_name="q_proj", quant_format="utq1")
+    urtq = SimpleNamespace(name="q_proj", raw_name="q_proj", quant_format="urtq1")
 
     @dataclass(frozen=True)
     class _Slot:
@@ -585,11 +585,11 @@ def test_utq_stack_accepts_torch_bfloat16_plain_slot():
         logical_shape: object = None
 
     slot = _Slot("v_proj", "v_proj", None, {"v_proj.weight": {"dtype": "torch.bfloat16", "shape": [64, 128]}})
-    out = utq1_stack_leaves([utq, slot])
+    out = urtq1_stack_leaves([urtq, slot])
     assert out[1].quant_format == "bf16" and out[1].logical_shape == (128, 64)
 
 
-def test_resident_tensors_recurses_and_deduplicates_shared_storage(runtime, utq_native, tmp_path):
+def test_resident_tensors_recurses_and_deduplicates_shared_storage(runtime, urtq_native, tmp_path):
     gate, up = "model.layers.0.mlp.gate_proj", "model.layers.0.mlp.up_proj"
     k = n = 64
     bf16_w = torch.eye(n, k, dtype=torch.bfloat16).contiguous()
@@ -614,16 +614,16 @@ def test_resident_tensors_recurses_and_deduplicates_shared_storage(runtime, utq_
 
     assert ops.resident_tensors(root, recurse=False) == ()
     mixed_bytes = sum(t.untyped_storage().nbytes() for t in ops.resident_tensors(mixed))
-    expected_utq = utq1_leaf_bytes(k, n, 8, wire=False)
+    expected_urtq = urtq1_leaf_bytes(k, n, 8, wire=False)
     expected_bf16 = k * n * 2
-    assert mixed_bytes == expected_utq + expected_bf16
+    assert mixed_bytes == expected_urtq + expected_bf16
 
     root_bytes = sum(t.untyped_storage().nbytes() for t in ops.resident_tensors(root))
     assert root_bytes == mixed_bytes + extra.norm_w.untyped_storage().nbytes()
 
 
 def test_runtime_contract_numeric_tables_and_stack_eligibility():
-    c = UTQ1_RUNTIME_CONTRACT
+    c = URTQ1_RUNTIME_CONTRACT
     assert c["leaf"]["trellis_bytes_per_elem_per_k2"] == (1, 16)
     assert c["leaf"]["scale_bytes_per_dim"] == 2
     assert c["leaf"]["bias_itemsize_by_dtype"] == {"FP16": 2, "BF16": 2, "FP32": 4}
@@ -638,30 +638,30 @@ def test_runtime_contract_numeric_tables_and_stack_eligibility():
         "deduplicates_storage": True,
     }
     assert c["dispatch"]["route_taxonomy"] == {
-        "native": ("utq1", "fp8_e4m3", "moe_native"),
+        "native": ("urtq1", "fp8_e4m3", "moe_native"),
         "fallback": (),
         "plain": ("bf16",),
     }
     assert c["dispatch"]["ring_embedding_scope"] == "excluded_from_route_census"
 
-    assert stacked_launch_structure(("utq1", "utq1", "bf16")) == {
-        "admitted": True, "reason": None, "utq_plans": 1, "plain_slots": 1, "native_leaves": 0,
+    assert stacked_launch_structure(("urtq1", "urtq1", "bf16")) == {
+        "admitted": True, "reason": None, "urtq_plans": 1, "plain_slots": 1, "native_leaves": 0,
     }
     assert stacked_codec_set_admitted(("fp8_e4m3",)) is True
-    assert not any(stacked_codec_set_admitted(("utq1", c)) for c in ("nvfp4", "mxfp4", "mxfp8_e4m3", "mxfp8_e5m2"))
-    # Stacked & mixed native projections are admitted alongside UTQ1 and BF16.
+    assert not any(stacked_codec_set_admitted(("urtq1", c)) for c in ("nvfp4", "mxfp4", "mxfp8_e4m3", "mxfp8_e5m2"))
+    # Stacked & mixed native projections are admitted alongside URTQ1 and BF16.
     assert stacked_codec_set_admitted(("fp8_e4m3", "fp8_e4m3")) is True
-    assert stacked_codec_set_admitted(("utq1", "fp8_e4m3")) is True
-    assert stacked_codec_set_admitted(("utq1", "fp8_e4m3", "bf16")) is True
+    assert stacked_codec_set_admitted(("urtq1", "fp8_e4m3")) is True
+    assert stacked_codec_set_admitted(("urtq1", "fp8_e4m3", "bf16")) is True
     assert stacked_codec_set_admitted(("fp8_e4m3", "fp8_e4m3_block", "bf16")) is True
-    assert stacked_launch_structure(("utq1", "fp8_e4m3", "bf16")) == {
-        "admitted": True, "reason": None, "utq_plans": 1, "plain_slots": 1, "native_leaves": 1,
+    assert stacked_launch_structure(("urtq1", "fp8_e4m3", "bf16")) == {
+        "admitted": True, "reason": None, "urtq_plans": 1, "plain_slots": 1, "native_leaves": 1,
     }
-    # Legacy codecs and >4 UTQ1 leaves are refused.
+    # Legacy codecs and >4 URTQ1 leaves are refused.
     for legacy_codec in ("rtq1", "mul1", "exl3"):
         assert stacked_codec_set_admitted((legacy_codec,)) is False
-        assert stacked_codec_set_admitted(("utq1", legacy_codec)) is False
-    assert stacked_codec_set_admitted(("utq1",) * 5) is False
+        assert stacked_codec_set_admitted(("urtq1", legacy_codec)) is False
+    assert stacked_codec_set_admitted(("urtq1",) * 5) is False
     assert c["stacked_linear"]["packed_native_admitted"] is True
     assert c["moe"]["native_experts_admitted"] is True
     assert c["moe"]["mixed_codecs_admitted"] is True
@@ -671,7 +671,7 @@ def test_runtime_contract_numeric_tables_and_stack_eligibility():
 
 
 @pytest.mark.parametrize("rate", [1, 1.5])
-def test_sub_2_bit_leaf_binds_natively_with_zero_resident_delta(runtime, utq_native, tmp_path, rate):
+def test_sub_2_bit_leaf_binds_natively_with_zero_resident_delta(runtime, urtq_native, tmp_path, rate):
     k, n, k2 = 64, 48, int(2 * rate)
     data = payload("proj", k=k, n=n, rate=rate)
     checkpoint(tmp_path, data, {"proj": descriptor(rate)})
@@ -683,11 +683,11 @@ def test_sub_2_bit_leaf_binds_natively_with_zero_resident_delta(runtime, utq_nat
     want = (x.float() @ weight(raw["proj.ext.trellis"], raw["proj.su"], raw["proj.sv"], k2)).half()
     assert torch.equal(method.apply(layer, x), want)
     resident = sum(t.untyped_storage().nbytes() for t in ops.resident_tensors(layer))
-    assert resident - utq1_leaf_bytes(k, n, k2) == 0 and resident == k * n * k2 // 16 + 2 * (k + n)
-    assert ops.utq1_route_census(layer) == {"utq1": {"native": 1, "fallback": 0, "plain": 0}}
+    assert resident - urtq1_leaf_bytes(k, n, k2) == 0 and resident == k * n * k2 // 16 + 2 * (k + n)
+    assert ops.urtq1_route_census(layer) == {"urtq1": {"native": 1, "fallback": 0, "plain": 0}}
 
 
-def test_pure_utq1_fuses_bias_eager_and_compiled(runtime, utq_native, vllm_ops, tmp_path):
+def test_pure_urtq1_fuses_bias_eager_and_compiled(runtime, urtq_native, vllm_ops, tmp_path):
     k, n = 32, 48
     data = payload("proj", k=k, n=n, rate=4.0)
     checkpoint(tmp_path, data, {"proj": descriptor(4.0)})
@@ -701,7 +701,7 @@ def test_pure_utq1_fuses_bias_eager_and_compiled(runtime, utq_native, vllm_ops, 
     bias = torch.arange(n, dtype=torch.bfloat16) / 8
     want = (x.float() @ w).bfloat16() + bias
 
-    plan = method._utq_handle.plan
+    plan = method._urtq_handle.plan
     plan.fused_biases.clear()
     out = method.apply(layer, x, bias)
     assert torch.equal(out, want)
@@ -713,7 +713,7 @@ def test_pure_utq1_fuses_bias_eager_and_compiled(runtime, utq_native, vllm_ops, 
     assert torch.equal(out_f32, (x.float() @ w).bfloat16() + bias.float())
     assert plan.fused_biases == [False]
 
-    # Under torch.compile, pure-UTQ1 matching bias fuses into the single custom-op node with no separate add.
+    # Under torch.compile, pure-URTQ1 matching bias fuses into the single custom-op node with no separate add.
     graphs = []
 
     def backend(gm, inputs):
@@ -726,17 +726,17 @@ def test_pure_utq1_fuses_bias_eager_and_compiled(runtime, utq_native, vllm_ops, 
     assert torch.equal(compiled, want)
     assert plan.fused_biases == [True]
     targets = [str(node.target) for graph in graphs for node in graph.nodes if node.op == "call_function"]
-    assert sum("pqx_utq1_linear_fwd" in t for t in targets) == 1
+    assert sum("pqx_urtq1_linear_fwd" in t for t in targets) == 1
     assert not any("add" in t for t in targets)
 
 
-def test_utq_handle_caches_workspace_bytes_and_single_capture_check(runtime, utq_native, tmp_path, monkeypatch):
+def test_urtq_handle_caches_workspace_bytes_and_single_capture_check(runtime, urtq_native, tmp_path, monkeypatch):
     data = payload("proj", k=32, n=48, rate=4.0)
     checkpoint(tmp_path, data, {"proj": descriptor(4.0)})
     layer = runtime.linear.ColumnParallelLinear()
     layer.tp_size, layer.tp_rank = 1, 0
     method = load_linear(runtime, tmp_path, layer, "proj", data, k=32, widths=[48], ids={"proj": None})
-    handle = method._utq_handle
+    handle = method._urtq_handle
     plan = handle.plan
     # Eager calls at M <= self.rows bypass _need_cache / workspace_bytes completely (0 extra queries).
     base_queries = plan.workspace_queries
@@ -761,7 +761,7 @@ def test_utq_handle_caches_workspace_bytes_and_single_capture_check(runtime, utq
     assert plan.workspace_queries == base_queries + 1
 
 
-def test_nested_auto_weights_loader_utq1_mapper_idempotent_and_fail_closed(runtime, tmp_path):
+def test_nested_auto_weights_loader_urtq1_mapper_idempotent_and_fail_closed(runtime, tmp_path):
     """Nested vLLM AutoWeightsLoader (e.g. Qwen3ForCausalLM -> Qwen3Model or VLM 3-level) applies
     get_checkpoint_weight_mapper() again after stripping module prefixes. Validated ext.trellis tensors
     must pass through inner loaders without leaking references, while forged or replayed keys fail closed."""
@@ -785,52 +785,52 @@ def test_nested_auto_weights_loader_utq1_mapper_idempotent_and_fail_closed(runti
     up_t = raw_tensors[f"{up}.ext.trellis"]
 
     # 3-level lazy streaming chain matching vLLM AutoWeightsLoader:
-    # Level 1 (ForConditionalGeneration): ext.trellis -> utq1_trellis, prefix rewrite, strip "language_model."
+    # Level 1 (ForConditionalGeneration): ext.trellis -> urtq1_trellis, prefix rewrite, strip "language_model."
     m1 = outer_rename | cfg.get_checkpoint_weight_mapper()
     l1 = m1.apply(raw_tensors.items())
     l2_in = ((k.removeprefix("language_model."), v) for k, v in l1)
     # Level 2 (ForCausalLM): re-applies mapper, strips "model."
     l2 = cfg.get_checkpoint_weight_mapper().apply(l2_in)
     l3_in = ((k.removeprefix("model."), v) for k, v in l2)
-    # Level 3 (Model): re-applies mapper on stripped "layers.0.mlp.<proj>.utq1_trellis"
+    # Level 3 (Model): re-applies mapper on stripped "layers.0.mlp.<proj>.urtq1_trellis"
     out = dict(cfg.get_checkpoint_weight_mapper().apply(l3_in))
 
-    assert out["layers.0.mlp.down_proj.utq1_trellis"] is down_t
-    assert out["layers.0.mlp.up_proj.utq1_trellis"] is up_t
+    assert out["layers.0.mlp.down_proj.urtq1_trellis"] is down_t
+    assert out["layers.0.mlp.up_proj.urtq1_trellis"] is up_t
 
-    # Negative 1: forged utq1_trellis with an unvalidated tensor fails closed even after valid leaves streamed.
+    # Negative 1: forged urtq1_trellis with an unvalidated tensor fails closed even after valid leaves streamed.
     forged_t = down_t.clone()
-    with pytest.raises(ValueError, match="unvalidated extension key layers.0.mlp.down_proj.utq1_trellis"):
-        list(cfg.get_checkpoint_weight_mapper().apply([("layers.0.mlp.down_proj.utq1_trellis", forged_t)]))
+    with pytest.raises(ValueError, match="unvalidated extension key layers.0.mlp.down_proj.urtq1_trellis"):
+        list(cfg.get_checkpoint_weight_mapper().apply([("layers.0.mlp.down_proj.urtq1_trellis", forged_t)]))
 
     # Negative 2: valid tensor re-labeled to a different leaf fails closed.
-    with pytest.raises(ValueError, match="unvalidated extension key layers.0.mlp.up_proj.utq1_trellis"):
-        list(cfg.get_checkpoint_weight_mapper().apply([("layers.0.mlp.up_proj.utq1_trellis", down_t)]))
+    with pytest.raises(ValueError, match="unvalidated extension key layers.0.mlp.up_proj.urtq1_trellis"):
+        list(cfg.get_checkpoint_weight_mapper().apply([("layers.0.mlp.up_proj.urtq1_trellis", down_t)]))
 
     # Negative 3: duplicate replay of the same validated tensor within a single pass fails closed.
     with pytest.raises(ValueError, match="unvalidated extension key"):
         list(cfg.get_checkpoint_weight_mapper().apply([
             (f"{down}.ext.trellis", down_t),
-            (f"{down}.utq1_trellis", down_t),
+            (f"{down}.urtq1_trellis", down_t),
         ]))
 
-    # Negative 4: fresh config rejects forged utq1_trellis on first pass (never remapped from ext.trellis).
+    # Negative 4: fresh config rejects forged urtq1_trellis on first pass (never remapped from ext.trellis).
     cfg2 = configured(runtime, tmp_path)
     for raw_name in (down, up):
         cfg2.get_quant_method(runtime.linear.ColumnParallelLinear(), raw_name)
-    with pytest.raises(ValueError, match=f"unvalidated extension key {down}.utq1_trellis"):
-        list(cfg2.get_checkpoint_weight_mapper().apply([(f"{down}.utq1_trellis", down_t)]))
+    with pytest.raises(ValueError, match=f"unvalidated extension key {down}.urtq1_trellis"):
+        list(cfg2.get_checkpoint_weight_mapper().apply([(f"{down}.urtq1_trellis", down_t)]))
 
     # Zero-leak weakref cleanup: once tensor references drop, tracking table clears automatically.
     del out, raw_tensors, down_t, up_t, forged_t
     gc.collect()
-    assert cfg._remapped_utq1 == {}
+    assert cfg._remapped_urtq1 == {}
 
 
-def test_utq1_linear_content_key_plan_ids_isolate_two_models_and_survive_reload(
-    runtime, utq_native, vllm_ops, tmp_path
+def test_urtq1_linear_content_key_plan_ids_isolate_two_models_and_survive_reload(
+    runtime, urtq_native, vllm_ops, tmp_path
 ):
-    """Opus 5.6 Audit A §1.2: UTQ1 linear plan IDs are deterministic content-key strings, never
+    """Opus 5.6 Audit A §1.2: URTQ1 linear plan IDs are deterministic content-key strings, never
     process-local ordinals, preventing cross-model weight resolution through cached compiled graphs."""
     k, n = 32, 48
     dir_x, dir_y = tmp_path / "model_x", tmp_path / "model_y"
@@ -852,10 +852,10 @@ def test_utq1_linear_content_key_plan_ids_isolate_two_models_and_survive_reload(
     # yet their weight content differs so they MUST receive distinct content-key string plan IDs.
     assert len(method_x.config.checkpoint.sidecar_sha256) == 64
     assert method_x.config.checkpoint.sidecar_sha256 == method_y.config.checkpoint.sidecar_sha256
-    id_x = method_x._utq_handle.plan_id
-    id_y = method_y._utq_handle.plan_id
-    assert type(id_x) is str and id_x.startswith("utq1:") and len(id_x) == 5 + 64
-    assert type(id_y) is str and id_y.startswith("utq1:") and len(id_y) == 5 + 64
+    id_x = method_x._urtq_handle.plan_id
+    id_y = method_y._urtq_handle.plan_id
+    assert type(id_x) is str and id_x.startswith("urtq1:") and len(id_x) == 6 + 64
+    assert type(id_y) is str and id_y.startswith("urtq1:") and len(id_y) == 6 + 64
     assert id_x != id_y
 
     x = (torch.arange(2 * k, dtype=torch.float32).reshape(2, k) % 7 - 3).half() / 4
@@ -872,14 +872,14 @@ def test_utq1_linear_content_key_plan_ids_isolate_two_models_and_survive_reload(
 
     fn_y = torch.compile(lambda inp: method_y.apply(layer_y, inp), backend=backend, fullgraph=True)
     assert torch.equal(fn_y(x), out_y)
-    consts = [arg for g in graphs for node in g.nodes if "pqx_utq1_linear_fwd" in str(node.target) for arg in node.args]
+    consts = [arg for g in graphs for node in g.nodes if "pqx_urtq1_linear_fwd" in str(node.target) for arg in node.args]
     assert id_y in consts and id_x not in consts
 
     # Freeing Model Y while Model X remains live MUST fail closed (never resolve onto Model X).
     del fn_y, method_y, layer_y
     gc.collect()
     with pytest.raises(ValueError, match="invalid plan ID"):
-        ops.pqx_utq1_linear_fwd(x, id_y, n, False, None)
+        ops.pqx_urtq1_linear_fwd(x, id_y, n, False, None)
     assert torch.equal(method_x.apply(layer_x, x), out_x)
 
     # Reloading Model X produces the exact same content-key plan_id (Inductor disk cache stability),
@@ -887,44 +887,44 @@ def test_utq1_linear_content_key_plan_ids_isolate_two_models_and_survive_reload(
     layer_x2 = runtime.linear.ColumnParallelLinear()
     layer_x2.tp_size, layer_x2.tp_rank = 1, 0
     method_x2 = load_linear(runtime, dir_x, layer_x2, "proj", data_x, k=k, widths=[n], ids={"proj": None})
-    assert method_x2._utq_handle.plan_id == id_x
+    assert method_x2._urtq_handle.plan_id == id_x
     del method_x, layer_x
     gc.collect()
-    assert torch.equal(ops.pqx_utq1_linear_fwd(x, id_x, n, False, None), out_x)
+    assert torch.equal(ops.pqx_urtq1_linear_fwd(x, id_x, n, False, None), out_x)
     del method_x2, layer_x2
     gc.collect()
     with pytest.raises(ValueError, match="invalid plan ID"):
-        ops.pqx_utq1_linear_fwd(x, id_x, n, False, None)
+        ops.pqx_urtq1_linear_fwd(x, id_x, n, False, None)
 
     # Legacy ordinal int and forged keys fail closed.
-    for bogus in (1, 0, "", "utq1:0000"):
+    for bogus in (1, 0, "", "urtq1:0000"):
         with pytest.raises(ValueError, match="invalid plan ID"):
-            ops.pqx_utq1_linear_fwd(x, bogus, n, False, None)
+            ops.pqx_urtq1_linear_fwd(x, bogus, n, False, None)
 
     # Metadata axes (sidecar_sha256, prefix, tp_rank) each perturb the content key deterministically.
     raw = tensors(data_x)
-    pool = ops.Utq1WorkspacePool()
-    base_h = ops.prepare_utq1_linear(
+    pool = ops.Urtq1WorkspacePool()
+    base_h = ops.prepare_urtq1_linear(
         (raw["proj.ext.trellis"],), (raw["proj.su"],), (raw["proj.sv"],), (8,), ("bf16",), pool,
         rows=4, sidecar_sha256="a" * 64, prefix="layer.0.proj", tp_rank=0, tp_size=2,
     )
-    diff_sidecar = ops.prepare_utq1_linear(
+    diff_sidecar = ops.prepare_urtq1_linear(
         (raw["proj.ext.trellis"],), (raw["proj.su"],), (raw["proj.sv"],), (8,), ("bf16",), pool,
         rows=4, sidecar_sha256="b" * 64, prefix="layer.0.proj", tp_rank=0, tp_size=2,
     )
-    diff_prefix = ops.prepare_utq1_linear(
+    diff_prefix = ops.prepare_urtq1_linear(
         (raw["proj.ext.trellis"],), (raw["proj.su"],), (raw["proj.sv"],), (8,), ("bf16",), pool,
         rows=4, sidecar_sha256="a" * 64, prefix="layer.1.proj", tp_rank=0, tp_size=2,
     )
-    diff_rank = ops.prepare_utq1_linear(
+    diff_rank = ops.prepare_urtq1_linear(
         (raw["proj.ext.trellis"],), (raw["proj.su"],), (raw["proj.sv"],), (8,), ("bf16",), pool,
         rows=4, sidecar_sha256="a" * 64, prefix="layer.0.proj", tp_rank=1, tp_size=2,
     )
     assert len({base_h.plan_id, diff_sidecar.plan_id, diff_prefix.plan_id, diff_rank.plan_id}) == 4
 
 
-def test_utq1_moe_content_key_plan_ids_isolate_two_models_and_fail_closed(runtime, utq_native, tmp_path):
-    """Two same-shape UTQ1 MoE checkpoints in one process get distinct content-key string plan IDs,
+def test_urtq1_moe_content_key_plan_ids_isolate_two_models_and_fail_closed(runtime, urtq_native, tmp_path):
+    """Two same-shape URTQ1 MoE checkpoints in one process get distinct content-key string plan IDs,
     reloading reproduces the exact ID, and cross-kind / stale / ordinal lookups fail closed."""
     prefix = "model.layers.0.mlp.experts"
     h, inter = 16, 32
@@ -962,10 +962,10 @@ def test_utq1_moe_content_key_plan_ids_isolate_two_models_and_fail_closed(runtim
     layer_a, method_a = load_moe(tmp_path / "moe_a", data_a)
     layer_b, method_b = load_moe(tmp_path / "moe_b", data_b)
 
-    id_a = method_a._utq_handle.plan_id
-    id_b = method_b._utq_handle.plan_id
-    assert type(id_a) is str and id_a.startswith("utq1:")
-    assert type(id_b) is str and id_b.startswith("utq1:")
+    id_a = method_a._urtq_handle.plan_id
+    id_b = method_b._urtq_handle.plan_id
+    assert type(id_a) is str and id_a.startswith("urtq1:")
+    assert type(id_b) is str and id_b.startswith("urtq1:")
     assert id_a != id_b
 
     x = (torch.arange(2 * h, dtype=torch.float32).reshape(2, h) % 9 - 4).half() / 4
@@ -977,31 +977,31 @@ def test_utq1_moe_content_key_plan_ids_isolate_two_models_and_fail_closed(runtim
 
     # Cross-kind lookup (MoE ID passed to linear op) fails closed.
     with pytest.raises(ValueError, match="invalid plan ID"):
-        ops.pqx_utq1_linear_fwd(x, id_a, h, False, None)
+        ops.pqx_urtq1_linear_fwd(x, id_a, h, False, None)
     # Ordinal int fails closed on MoE op.
     with pytest.raises(ValueError, match="invalid plan ID"):
-        ops.pqx_utq1_moe_fwd(x, ids, rw, 1)
+        ops.pqx_urtq1_moe_fwd(x, ids, rw, 1)
 
     # Reloading Model A produces the identical content-key plan_id.
     layer_a2, method_a2 = load_moe(tmp_path / "moe_a", data_a)
-    assert method_a2._utq_handle.plan_id == id_a
+    assert method_a2._urtq_handle.plan_id == id_a
 
     # Freeing Model B fails closed for id_b while Model A stays unaffected.
     del method_b, layer_b
     gc.collect()
     with pytest.raises(ValueError, match="invalid plan ID"):
-        ops.pqx_utq1_moe_fwd(x, ids, rw, id_b)
-    assert torch.equal(ops.pqx_utq1_moe_fwd(x, ids, rw, id_a), out_a)
+        ops.pqx_urtq1_moe_fwd(x, ids, rw, id_b)
+    assert torch.equal(ops.pqx_urtq1_moe_fwd(x, ids, rw, id_a), out_a)
 
     # Routed experts run A16: the census shows it, and one expert leaf that declares fewer bits refuses the layer.
-    assert set(ops.utq1_activation_census(layer_a).values()) == {("bf16", "bf16")} and len(ops.utq1_activation_census(layer_a)) == 6
+    assert set(ops.urtq1_activation_census(layer_a).values()) == {("bf16", "bf16")} and len(ops.urtq1_activation_census(layer_a)) == 6
     data_c = build_moe(tmp_path / "moe_c", seed_base=10, activation_bits=8, activation_format="int8")
     with pytest.raises(ValueError, match="routed experts run A16"):
         load_moe(tmp_path / "moe_c", data_c)
 
 
-def test_utq1_content_key_hashes_every_byte_of_large_trellis_without_sampling(
-    runtime, utq_native, vllm_ops, tmp_path, monkeypatch
+def test_urtq1_content_key_hashes_every_byte_of_large_trellis_without_sampling(
+    runtime, urtq_native, vllm_ops, tmp_path, monkeypatch
 ):
     """R1 P0 regression: a single byte flip at offset 5,000 inside a 16,384-byte trellis with identical
     metadata must produce distinct plan IDs so Model 1 never executes Model 2's weights in eager or
@@ -1029,7 +1029,7 @@ def test_utq1_content_key_hashes_every_byte_of_large_trellis_without_sampling(
     layer_2a = runtime.linear.ColumnParallelLinear()
     layer_2a.tp_size, layer_2a.tp_rank = 1, 0
     method_2a = load_linear(runtime, dir_2, layer_2a, "proj", data_2, k=k, widths=[n], ids={"proj": None})
-    id_2 = method_2a._utq_handle.plan_id
+    id_2 = method_2a._urtq_handle.plan_id
     x = (torch.arange(2 * k, dtype=torch.float32).reshape(2, k) % 11 - 5).half() / 4
     expected_2 = method_2a.apply(layer_2a, x).clone()
 
@@ -1050,7 +1050,7 @@ def test_utq1_content_key_hashes_every_byte_of_large_trellis_without_sampling(
     layer_1 = runtime.linear.ColumnParallelLinear()
     layer_1.tp_size, layer_1.tp_rank = 1, 0
     method_1 = load_linear(runtime, dir_1, layer_1, "proj", data_1, k=k, widths=[n], ids={"proj": None})
-    id_1 = method_1._utq_handle.plan_id
+    id_1 = method_1._urtq_handle.plan_id
     expected_1 = method_1.apply(layer_1, x).clone()
 
     layer_2b = runtime.linear.ColumnParallelLinear()
@@ -1058,7 +1058,7 @@ def test_utq1_content_key_hashes_every_byte_of_large_trellis_without_sampling(
     method_2b = load_linear(runtime, dir_2, layer_2b, "proj", data_2, k=k, widths=[n], ids={"proj": None})
 
     assert method_1.config.checkpoint.sidecar_sha256 == method_2b.config.checkpoint.sidecar_sha256
-    assert method_2b._utq_handle.plan_id == id_2
+    assert method_2b._urtq_handle.plan_id == id_2
     assert id_1 != id_2
     assert not torch.equal(expected_1, expected_2)
 
@@ -1091,23 +1091,23 @@ def test_utq1_content_key_hashes_every_byte_of_large_trellis_without_sampling(
             expected_h.update(struct.pack("<Q", dim))
         expected_h.update(str(t.dtype).encode("ascii") + b"\0")
         expected_h.update(raw_u8.numpy().tobytes())
-    d1_default = ops._utq1_tensor_digest((t1, raw_1["proj.su"], raw_1["proj.sv"]))
-    d2_default = ops._utq1_tensor_digest((t2, raw_2["proj.su"], raw_2["proj.sv"]))
+    d1_default = ops._urtq1_tensor_digest((t1, raw_1["proj.su"], raw_1["proj.sv"]))
+    d2_default = ops._urtq1_tensor_digest((t2, raw_2["proj.su"], raw_2["proj.sv"]))
     assert d1_default == expected_h.digest()
     assert d1_default != d2_default
-    monkeypatch.setattr(ops, "_UTQ1_DIGEST_CHUNK_BYTES", 1024)
-    assert ops._utq1_tensor_digest((t1, raw_1["proj.su"], raw_1["proj.sv"])) == d1_default
-    assert ops._utq1_tensor_digest((t2, raw_2["proj.su"], raw_2["proj.sv"])) == d2_default
+    monkeypatch.setattr(ops, "_URTQ1_DIGEST_CHUNK_BYTES", 1024)
+    assert ops._urtq1_tensor_digest((t1, raw_1["proj.su"], raw_1["proj.sv"])) == d1_default
+    assert ops._urtq1_tensor_digest((t2, raw_2["proj.su"], raw_2["proj.sv"])) == d2_default
 
 
-def test_utq1_activation_modes_reach_the_plan_and_the_telemetry(runtime, utq_native, monkeypatch):
+def test_urtq1_activation_modes_reach_the_plan_and_the_telemetry(runtime, urtq_native, monkeypatch):
     """One set of trellis bytes runs A16, A8 and A4 leaves in one stacked plan. Precision is raised, never lowered."""
     raw = tensors(payload("proj", k=32, n=16, rate=4.0, seed=11))
     leaf = [(raw["proj.ext.trellis"],) * 3, (raw["proj.su"],) * 3, (raw["proj.sv"],) * 3, (8,) * 3]
 
     def plan(act, native=("bf16", "fp8_e4m3", "int8", "nvfp4"), **kw):
         monkeypatch.setattr(ReferenceLinear, "native_formats", native)
-        return ops.prepare_utq1_linear(*leaf, act, ops.Utq1WorkspacePool(), names=("q", "k", "v"), rows=16, prefix="layer.0.qkv", **kw)
+        return ops.prepare_urtq1_linear(*leaf, act, ops.Urtq1WorkspacePool(), names=("q", "k", "v"), rows=16, prefix="layer.0.qkv", **kw)
 
     modes = "bf16", "int8", "nvfp4"
     mixed = plan(modes)
@@ -1118,46 +1118,46 @@ def test_utq1_activation_modes_reach_the_plan_and_the_telemetry(runtime, utq_nat
     monkeypatch.setattr(ReferenceLinear, "native_formats", ("bf16", "int8"))
 
     layer = torch.nn.Module()
-    layer._pqx_utq1_plans = (raised,)
-    assert ops.utq1_activation_census(layer) == {"q": ("bf16", "bf16"), "k": ("int8", "int8"), "v": ("nvfp4", "bf16")}     # raised, and it says so
+    layer._pqx_urtq1_plans = (raised,)
+    assert ops.urtq1_activation_census(layer) == {"q": ("bf16", "bf16"), "k": ("int8", "int8"), "v": ("nvfp4", "bf16")}     # raised, and it says so
     monkeypatch.setattr(ReferenceLinear, "native_formats", ("bf16", "fp8_e4m3", "int8", "nvfp4"))
-    layer._pqx_utq1_plans, layer._pqx_utq1_workspace = (mixed,), mixed.pool
-    assert ops.utq1_activation_census(layer) == {n: (m, m) for n, m in zip("qkv", modes)}
-    assert ops.utq1_activation_census(layer, rows=256) == {n: (m, "bf16") for n, m in zip("qkv", modes)}
+    layer._pqx_urtq1_plans, layer._pqx_urtq1_workspace = (mixed,), mixed.pool
+    assert ops.urtq1_activation_census(layer) == {n: (m, m) for n, m in zip("qkv", modes)}
+    assert ops.urtq1_activation_census(layer, rows=256) == {n: (m, "bf16") for n, m in zip("qkv", modes)}
 
     def counts(handle, rows):
         handle.pool.dispatch.clear()
-        ops.pqx_utq1_linear_fwd(torch.zeros(rows, handle.k, dtype=torch.half), handle.plan_id, handle.n, False, None)
+        ops.pqx_urtq1_linear_fwd(torch.zeros(rows, handle.k, dtype=torch.half), handle.plan_id, handle.n, False, None)
         return {codec: c["native"] for codec, c in handle.pool.dispatch.items()}
 
     for rows in (1, 8, 9, 256):                                  # short calls run A16, and the counters say so
-        assert counts(mixed, rows) == {"utq1": 1, "utq1_bf16": 3}
-    assert counts(mixed, 257) == {"utq1": 1, "utq1_bf16": 1, "utq1_int8": 1, "utq1_nvfp4": 1}
-    assert counts(plan(("bf16",) * 3), 257) == {"utq1": 1}
+        assert counts(mixed, rows) == {"urtq1": 1, "urtq1_bf16": 3}
+    assert counts(mixed, 257) == {"urtq1": 1, "urtq1_bf16": 1, "urtq1_int8": 1, "urtq1_nvfp4": 1}
+    assert counts(plan(("bf16",) * 3), 257) == {"urtq1": 1}
     raised = plan(("iu4",) * 3)                                  # a format of the other GPU runs as A16
-    assert counts(raised, 257) == {"utq1": 1, "utq1_bf16": 3}
+    assert counts(raised, 257) == {"urtq1": 1, "urtq1_bf16": 3}
 
     monkeypatch.setattr(ReferenceLinear, "activation_formats", lambda self, rows=-1: ["nvfp4"] * 3)
     with pytest.raises(RuntimeError, match="refused to demote"):
-        ops.prepare_utq1_linear(*leaf, modes, ops.Utq1WorkspacePool(), rows=16)
+        ops.prepare_urtq1_linear(*leaf, modes, ops.Urtq1WorkspacePool(), rows=16)
     with pytest.raises(ValueError, match="head needs A16"):
-        ops.prepare_utq1_linear(*(p[:1] for p in leaf), ("int8",), ops.Utq1WorkspacePool(), rows=16, head=True)
+        ops.prepare_urtq1_linear(*(p[:1] for p in leaf), ("int8",), ops.Urtq1WorkspacePool(), rows=16, head=True)
 
 
 @pytest.mark.parametrize("bits,fmt,native", [(16, None, "bf16"), (16, "fp16", "bf16"), (8, None, "fp8_e4m3"), (8, "int8", "int8"),
                                               (4, None, "nvfp4"), (4, "nvfp4", "nvfp4"), (4, "iu4", "iu4")])
-def test_utq1_activation_format_names(bits, fmt, native):
-    assert ops.utq1_activation_format(SimpleNamespace(activation_bits=bits, activation_format=fmt)) == native
+def test_urtq1_activation_format_names(bits, fmt, native):
+    assert ops.urtq1_activation_format(SimpleNamespace(activation_bits=bits, activation_format=fmt)) == native
 
 
 def test_runtime_contract_declares_v2_activation_precision():
-    assert UTQ1_RUNTIME_CONTRACT["activation_contract"] == "per_leaf_prefill_activation_v2"
-    ap = UTQ1_RUNTIME_CONTRACT["activation_precision"]
+    assert URTQ1_RUNTIME_CONTRACT["activation_contract"] == "per_leaf_prefill_activation_v2"
+    ap = URTQ1_RUNTIME_CONTRACT["activation_precision"]
     assert ap["capability_token"] == "per_leaf_activation_precision_v2"
-    assert ap["capability_token_scope"] == "utq1_leaves"
-    assert UTQ1_RUNTIME_CONTRACT["native_dispatch"]["undeclared_dense_prefill_min_activation_bits"] == {"channel": 8, "block": 16}
+    assert ap["capability_token_scope"] == "urtq1_leaves"
+    assert URTQ1_RUNTIME_CONTRACT["native_dispatch"]["undeclared_dense_prefill_min_activation_bits"] == {"channel": 8, "block": 16}
     assert ap["prefill_min_rows"] == 257
     assert ap["max_k"] == 262144
-    assert ap["census_api"] == "vllm_pqx.ops.utq1_activation_census"
+    assert ap["census_api"] == "vllm_pqx.ops.urtq1_activation_census"
     assert ap["native_targets"]["sm_121a"] == ("bf16", "fp8_e4m3", "int8", "nvfp4")
     assert ap["native_targets"]["gfx1201"] == ("bf16", "fp8_e4m3", "int8", "iu4")

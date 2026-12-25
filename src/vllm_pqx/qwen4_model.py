@@ -1137,7 +1137,7 @@ class _PqxQwen4MTP:
                     raw_keys.append(key)
                 yield key, tensor
 
-        # Map validated extension keys (e.g. .ext.trellis -> .utq1_trellis) while keys are still in raw
+        # Map validated extension keys (e.g. .ext.trellis -> .urtq1_trellis) while keys are still in raw
         # checkpoint namespace (mtp.*), before super().load_weights rewrites mtp.* -> model.*.
         mapped_weights = cfg.get_checkpoint_weight_mapper().apply(active())
         loaded = super().load_weights(mapped_weights)

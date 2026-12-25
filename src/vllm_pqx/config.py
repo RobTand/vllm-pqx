@@ -22,10 +22,10 @@ from .qwen4_tiering import (EMBED_MODE_ENV, detect_host_topology, parse_embed_mo
                             select_embed_placement)
 from .spec import (component_names, in_component, load_and_validate_checkpoint, register_auxiliary_group,
                    validate_raw_quant_config)
-from .spec_ext import (UTQ1_WEIGHT, DEFAULT_ACTIVATION_BITS, LEAF_TRELLIS_FORMATS, NATIVE_FORMATS,
-                       PAD_TENSOR_PREFIXES, QUANT_FORMAT_UTQ1, QUANT_METHOD, TORCH_TO_WIRE_DTYPE,
+from .spec_ext import (URTQ1_WEIGHT, DEFAULT_ACTIVATION_BITS, LEAF_TRELLIS_FORMATS, NATIVE_FORMATS,
+                       PAD_TENSOR_PREFIXES, QUANT_FORMAT_URTQ1, QUANT_METHOD, TORCH_TO_WIRE_DTYPE,
                        extract_leaf_suffix, is_pad_key, require, split_tensor_key)
-from .stacked_linear import utq1_stack_leaves, lookup_stacked_linear
+from .stacked_linear import urtq1_stack_leaves, lookup_stacked_linear
 
 
 def _nonempty(value):
@@ -144,7 +144,7 @@ def _components(layer, prefix, mapping, leaves):
     if spec is not None:
         names = [parent + dot + part for part in spec.components]
         if prefix in leaves and names != [prefix] and any(n in leaves for n in names):
-            require(not any(leaves[n].quant_format == QUANT_FORMAT_UTQ1 for n in (prefix, *names) if n in leaves),
+            require(not any(leaves[n].quant_format == QUANT_FORMAT_URTQ1 for n in (prefix, *names) if n in leaves),
                     f"{prefix} ambiguous fused and split {spec.kind} leaves")
         return names, dict(partition_modes=spec.partition_modes, shard_id_map=spec.shard_id_map,
                            shard_groups=spec.shard_groups)
@@ -252,12 +252,12 @@ class PqxConfig(QuantizationConfig):
         self._bound_sidecars = set()
         self.checkpoint = None
         self._ext_key_map = {}
-        self._remapped_utq1 = {}
-        self._remapped_utq1_values = {}
+        self._remapped_urtq1 = {}
+        self._remapped_urtq1_values = {}
         self._vllm_mappers = []
         self._claimed_leaves = set()
         self._claimed_modules = set()
-        self._utq_pool = ops.Utq1WorkspacePool()
+        self._urtq_pool = ops.Urtq1WorkspacePool()
         self._warm_moe_keys = set()
         self._expert_index = None
         self._hardware_profile = None
@@ -341,14 +341,14 @@ class PqxConfig(QuantizationConfig):
         self.native = NativeDelegationRegistry(ck.must_understand)
         self._raw_leaves = ck.leaves
         for leaf in ck.leaves.values():
-            if leaf.quant_format == QUANT_FORMAT_UTQ1:
+            if leaf.quant_format == QUANT_FORMAT_URTQ1:
                 suffix = leaf.trellis_suffix
             elif leaf.quant_format in NATIVE_FORMATS and leaf.plan.is_rotated:
                 suffix = leaf.plan.weight_name
             else:
                 continue
             prefix = leaf.raw_name + "."
-            destination = UTQ1_WEIGHT if leaf.quant_format == QUANT_FORMAT_UTQ1 else suffix.removeprefix("ext.")
+            destination = URTQ1_WEIGHT if leaf.quant_format == QUANT_FORMAT_URTQ1 else suffix.removeprefix("ext.")
             self._ext_key_map[prefix + suffix] = prefix + destination
         self.checkpoint, self.raw_qcfg = ck, ck.raw_qcfg
         self._tied = ck.tie_word_embeddings
@@ -403,7 +403,7 @@ class PqxConfig(QuantizationConfig):
         # Return a base WeightsMapper: vLLM AutoWeightsLoader combines mappers with `|=`,
         # whose __or__ copies only dataclass fields and drops subclass overrides.
         def _remap_ext_weights(weights):
-            if any(key.endswith("." + UTQ1_WEIGHT) for key in exact.values()):
+            if any(key.endswith("." + URTQ1_WEIGHT) for key in exact.values()):
                 self._exact_rules(exact, include_substr=True)
             else:
                 self.verify_complete_consumption()
@@ -413,29 +413,29 @@ class PqxConfig(QuantizationConfig):
                     continue
                 if key in exact:
                     dest = exact[key]
-                    if dest.endswith("." + UTQ1_WEIGHT):
-                        self._record_remapped_utq1(key, dest, tensor, invocation)
+                    if dest.endswith("." + URTQ1_WEIGHT):
+                        self._record_remapped_urtq1(key, dest, tensor, invocation)
                     yield dest, tensor
-                elif key.endswith("." + UTQ1_WEIGHT) and self._accept_remapped_utq1(key, tensor, invocation):
+                elif key.endswith("." + URTQ1_WEIGHT) and self._accept_remapped_urtq1(key, tensor, invocation):
                     yield key, tensor
-                elif ".ext." in key or key.endswith("." + UTQ1_WEIGHT):
+                elif ".ext." in key or key.endswith("." + URTQ1_WEIGHT):
                     raise ValueError(f"unvalidated extension key {key}")
                 else:
                     yield key, tensor
 
         return WeightsMapper(weights_transforms=[_remap_ext_weights], orig_to_new_prefix=drop_pads)
 
-    def _record_remapped_utq1(self, raw_key, dest, tensor, invocation):
-        """Record a validated ext.trellis -> utq1_trellis tensor so nested AutoWeightsLoader passes
+    def _record_remapped_urtq1(self, raw_key, dest, tensor, invocation):
+        """Record a validated ext.trellis -> urtq1_trellis tensor so nested AutoWeightsLoader passes
         (e.g. Qwen3ForCausalLM -> Qwen3Model) remain idempotent without admitting forged keys or leaking tensors."""
         leaf = self._raw_leaves.get(split_tensor_key(raw_key)[0])
-        allowed = (dest,) if leaf is None or leaf.name == leaf.raw_name else (dest, f"{leaf.name}.{UTQ1_WEIGHT}")
+        allowed = (dest,) if leaf is None or leaf.name == leaf.raw_name else (dest, f"{leaf.name}.{URTQ1_WEIGHT}")
         tid = id(tensor)
-        entry = self._remapped_utq1.get(tid)
+        entry = self._remapped_urtq1.get(tid)
         if entry is not None and entry[0]() is tensor:
             entry[1][dest] = [invocation, allowed]
             return
-        store = self._remapped_utq1
+        store = self._remapped_urtq1
 
         def _drop(ref, *, _tid=tid, _store=store):
             cur = _store.get(_tid)
@@ -445,12 +445,12 @@ class PqxConfig(QuantizationConfig):
         try:
             ref = weakref.ref(tensor, _drop)
         except TypeError:
-            self._remapped_utq1_values[dest] = [invocation, allowed, tensor]
+            self._remapped_urtq1_values[dest] = [invocation, allowed, tensor]
             return
         store[tid] = (ref, {dest: [invocation, allowed]})
 
-    def _accept_remapped_utq1(self, key, tensor, invocation):
-        suffix = "." + UTQ1_WEIGHT
+    def _accept_remapped_urtq1(self, key, tensor, invocation):
+        suffix = "." + URTQ1_WEIGHT
 
         def matches(allowed):
             if any(full == key or full.endswith("." + key) for full in allowed):
@@ -464,14 +464,14 @@ class PqxConfig(QuantizationConfig):
                 )
             return False
 
-        entry = self._remapped_utq1.get(id(tensor))
+        entry = self._remapped_urtq1.get(id(tensor))
         if entry is not None and entry[0]() is tensor:
             for state in entry[1].values():
                 if state[0] is not invocation and matches(state[1]):
                     state[0] = invocation
                     return True
             return False
-        for state in self._remapped_utq1_values.values():
+        for state in self._remapped_urtq1_values.values():
             if state[2] is tensor and state[0] is not invocation and matches(state[1]):
                 state[0] = invocation
                 return True
@@ -516,7 +516,7 @@ class PqxConfig(QuantizationConfig):
         for key in sorted(ck.physical_non_pad_keys - self._excluded_keys - active_exact.keys()):
             mid_key = pre(key)
             if mid_key is not None:
-                if mid_key in rules or mid_key.endswith("." + UTQ1_WEIGHT):
+                if mid_key in rules or mid_key.endswith("." + URTQ1_WEIGHT):
                     raise ValueError(f"ambiguous weight mapping for {mid_key}")
                 live_names.add(mid_key)
         for new in rules.values():
@@ -552,7 +552,7 @@ class PqxConfig(QuantizationConfig):
             self._excluded_written.add(raw_key)
 
     def _record_shard(self, leaf, kind, destination, shard_id=None):
-        if kind in ("trellis", UTQ1_WEIGHT):
+        if kind in ("trellis", URTQ1_WEIGHT):
             suffix = leaf.trellis_suffix
         elif leaf.quant_format in NATIVE_FORMATS and leaf.plan is not None and leaf.plan.is_rotated and kind == "weight":
             suffix = leaf.plan.weight_name
@@ -781,13 +781,13 @@ class PqxConfig(QuantizationConfig):
                 else:
                     profile = self._hardware_profile or detect_hardware_profile()
                     plan_native_dispatch(s.delegate_key, profile, stock_supported=True)
-                    method = PqxLinearMethod(utq1_stack_leaves(components), is_lm_head=head, prefix=prefix,
+                    method = PqxLinearMethod(urtq1_stack_leaves(components), is_lm_head=head, prefix=prefix,
                                              config=self)
             else:
-                method = PqxLinearMethod(utq1_stack_leaves(components), is_lm_head=head, prefix=prefix,
+                method = PqxLinearMethod(urtq1_stack_leaves(components), is_lm_head=head, prefix=prefix,
                                          config=self, **(stacked or {}))
         elif trellis:
-            method = PqxLinearMethod(utq1_stack_leaves(components), is_lm_head=head, prefix=prefix,
+            method = PqxLinearMethod(urtq1_stack_leaves(components), is_lm_head=head, prefix=prefix,
                                      config=self, **(stacked or {}))
         else:
             method = None if head else linear.UnquantizedLinearMethod()

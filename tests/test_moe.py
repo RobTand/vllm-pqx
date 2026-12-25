@@ -8,7 +8,7 @@ import torch
 from torch import nn
 
 from vllm_pqx import ops, spec
-from vllm_pqx.spec_ext import UTQ1_MARKER, Utq1LeafPlan
+from vllm_pqx.spec_ext import URTQ1_MARKER, Urtq1LeafPlan
 
 from _checkpoint import configured, dense, write
 
@@ -29,13 +29,13 @@ def expert_data(rates=UNIFORM, names=DEFAULT, prefix=PREFIX):
             for key, value in dense(f"{prefix}.{e}.{proj}", k).items()}
 
 
-def _utq1_leaf(name, k, d, n, *, scale_dtype="fp16"):
+def _urtq1_leaf(name, k, d, n, *, scale_dtype="fp16"):
     k2 = int(round(2 * k))
     rot = dict(kind="none", block_size=0, sides="none", scale_dtype=scale_dtype)
-    tokens = frozenset({"utq1", "custom_rotation"} | ({"bf16_scales"} if scale_dtype == "bf16" else set()))
-    plan = Utq1LeafPlan(d, n, k2, 8 * k2, scale_dtype, tokens)
+    tokens = frozenset({"urtq1", "custom_rotation"} | ({"bf16_scales"} if scale_dtype == "bf16" else set()))
+    plan = Urtq1LeafPlan(d, n, k2, 8 * k2, scale_dtype, tokens)
     return spec.LeafSpec(
-        name, "utq1", k, d, n, logical_shape=(d, n),
+        name, "urtq1", k, d, n, logical_shape=(d, n),
         trellis_suffix="ext.trellis", su_suffix="su", sv_suffix="sv",
         rotation=rot, plan=plan,
     )
@@ -54,7 +54,7 @@ def make_method(layer, rates=UNIFORM, names=DEFAULT, **kwargs):
             if proj:
                 name = f"{PREFIX}.{e}.{proj}"
                 d, n = (width, hidden) if proj == names[2] else (hidden, width)
-                leaves[name] = _utq1_leaf(name, k, d, n)
+                leaves[name] = _urtq1_leaf(name, k, d, n)
     return PqxMoEMethod(moe, leaves, prefix=PREFIX, **kwargs)
 
 
@@ -76,7 +76,7 @@ def load(layer, method, rates=UNIFORM, dtype=torch.bfloat16):
     c = layer.moe_config
     width = c.tp_size * c.intermediate_size_per_partition
     hidden = c.hidden_dim
-    marker = torch.tensor(UTQ1_MARKER, dtype=torch.int32)
+    marker = torch.tensor(URTQ1_MARKER, dtype=torch.int32)
     for e, (gu, down) in enumerate(rates):
         local = layer._map_global_expert_id_to_local_expert_id(e) != -1
         for sid, k in zip(("w1", "w3", "w2"), (gu, gu, down)):
@@ -85,14 +85,14 @@ def load(layer, method, rates=UNIFORM, dtype=torch.bfloat16):
             d, n = (width, hidden) if sid == "w2" else (hidden, width)
             shape = (d // 16, n // 16, int(16 * k))
             t = torch.arange(d * n // 256 * shape[-1], dtype=torch.int32).short().view(shape)
-            assert send(layer, e, sid, "utq1_trellis", t) is local
+            assert send(layer, e, sid, "urtq1_trellis", t) is local
             assert send(layer, e, sid, "su", torch.arange(d + 1, dtype=torch.half)[1:]) is local
             assert send(layer, e, sid, "sv", torch.arange(n + 1, dtype=torch.half)[1:]) is local
-            assert send(layer, e, sid, "utq1", marker) is local
+            assert send(layer, e, sid, "urtq1", marker) is local
     method.process_weights_after_loading(layer)
 
 
-class _FakeUtq1MoePlan:
+class _FakeUrtq1MoePlan:
     def __init__(self, trellises, su, sv, codec, k2, rotation, g2l, h, i, topk, activation, limit):
         self.trellises, self.su, self.sv = list(trellises), list(su), list(sv)
         self.codec, self.k2, self.rotation = list(codec), list(k2), list(rotation)
@@ -135,23 +135,23 @@ class _FakeUtq1MoePlan:
 
 
 @pytest.fixture
-def utq_moe(monkeypatch):
+def urtq_moe(monkeypatch):
     plans = []
 
     def make_plan(*args, **kwargs):
-        plan = _FakeUtq1MoePlan(*args, **kwargs)
+        plan = _FakeUrtq1MoePlan(*args, **kwargs)
         plans.append(plan)
         return plan
 
     ext = SimpleNamespace(
-        UTQ1_ABI_VERSION=1,
-        utq1_target=lambda index: "sm_121a",
-        Utq1MoePlan=make_plan,
+        URTQ1_ABI_VERSION=1,
+        urtq1_target=lambda index: "sm_121a",
+        Urtq1MoePlan=make_plan,
         plans=plans,
     )
     monkeypatch.setitem(sys.modules, "pqx_ext", ext)
-    monkeypatch.setattr(ops, "get_utq_ext", lambda device: ext)
-    monkeypatch.setattr(ops, "utq1_capture_bounds", lambda: ((1, 2), 8))
+    monkeypatch.setattr(ops, "get_urtq_ext", lambda device: ext)
+    monkeypatch.setattr(ops, "urtq1_capture_bounds", lambda: ((1, 2), 8))
     return ext
 
 
@@ -213,7 +213,7 @@ def test_lfm25_consumption(runtime, tmp_path):
 
 @pytest.mark.parametrize("names", [DEFAULT, LFM])
 @pytest.mark.parametrize("pair", [(3, 3), (2.5, 4)])
-def test_uniform(runtime, utq_moe, names, pair):
+def test_uniform(runtime, urtq_moe, names, pair):
     layer = runtime.experts()
     rates = [pair] * 2
     method = make_method(layer, rates, names)
@@ -221,7 +221,7 @@ def test_uniform(runtime, utq_moe, names, pair):
     assert not method.is_mixed
     assert all(not p.numel() and not p.requires_grad for p in layer.parameters())
     assert all(not key.startswith("_pqx") for key in layer.state_dict())
-    plan = utq_moe.plans[-1]
+    plan = urtq_moe.plans[-1]
     x = torch.ones(4, 128, dtype=torch.bfloat16)
     ids = torch.tensor([[1, 0]], dtype=torch.int32).expand(4, -1)
     rw = torch.ones(4, 2)
@@ -232,7 +232,7 @@ def test_uniform(runtime, utq_moe, names, pair):
     assert plan.k2 == [int(2 * pair[0]), int(2 * pair[0]), int(2 * pair[1])] * 2
 
 
-def test_mixed(runtime, utq_moe, tmp_path):
+def test_mixed(runtime, urtq_moe, tmp_path):
     data = expert_data(MIXED)
     with pytest.raises(ValueError, match="per_expert_mixed_k"):
         configured(runtime, write(tmp_path, data))
@@ -241,7 +241,7 @@ def test_mixed(runtime, utq_moe, tmp_path):
     method = cfg.get_quant_method(layer, PREFIX)
     load(layer, method, MIXED)
     assert method.is_mixed
-    plan = utq_moe.plans[-1]
+    plan = urtq_moe.plans[-1]
     assert plan.k2 == [8, 8, 6, 5, 5, 8]
     x = torch.ones(3, 128, dtype=torch.bfloat16)
     ids = torch.tensor([[0, 1], [1, -1], [-1, 5]], dtype=torch.int32)
@@ -253,21 +253,21 @@ def test_mixed(runtime, utq_moe, tmp_path):
     assert (out[2] == 0).all()
 
 
-def test_ep(runtime, utq_moe):
+def test_ep(runtime, urtq_moe):
     layer = runtime.experts(4, expert_map=[1, -1, 0, -1])
     rates = UNIFORM * 2
     method = make_method(layer, rates)
     load(layer, method, rates)
     assert layer._pqx_moe_g2l.tolist() == [1, -1, 0, -1]
-    plan = utq_moe.plans[-1]
+    plan = urtq_moe.plans[-1]
     assert plan.experts == 2 and plan.g2l.tolist() == [1, -1, 0, -1]
     x = torch.ones(3, 128, dtype=torch.half)
     out = method.apply(layer, x, torch.ones(3, 2), torch.tensor([[0, 1], [2, 3], [-1, 4]]))
     assert out[0, 0].item() == pytest.approx(9.0) and out[1, 0].item() == pytest.approx(9.0) and (out[2] == 0).all()
-    assert send(layer, 1, "w1", "utq1", None) is False
+    assert send(layer, 1, "w1", "urtq1", None) is False
 
 
-def test_tp(runtime, utq_moe):
+def test_tp(runtime, urtq_moe):
     layer = runtime.experts()
     layer.moe_config.tp_size, layer.moe_config.tp_rank = 2, 1
     method = make_method(layer)
@@ -284,7 +284,7 @@ def test_tp(runtime, utq_moe):
 
 @pytest.mark.parametrize("size", [1, 2, 3, 4])
 @pytest.mark.parametrize("ep", [False, True])
-def test_mixed_tp(runtime, utq_moe, size, ep):
+def test_mixed_tp(runtime, urtq_moe, size, ep):
     rates = MIXED * (2 if ep else 1)
     mapping = [1, -1, -1, 0] if ep else [0, 1]
     width = 256
@@ -296,7 +296,7 @@ def test_mixed_tp(runtime, utq_moe, size, ep):
         method = make_method(layer, rates)
         load(layer, method, rates)
         assert layer._pqx_ready and layer._pqx_moe_g2l.tolist() == mapping
-        plan = utq_moe.plans[-1]
+        plan = urtq_moe.plans[-1]
         assert plan.i == width and plan.experts == 2
         start = rank * width
         for local in range(2):
@@ -327,18 +327,18 @@ def test_invalid_tp(runtime, size, rank):
 def test_unaligned_tp(runtime):
     layer = runtime.experts()
     layer.moe_config.tp_size, layer.moe_config.intermediate_size_per_partition = 2, 24
-    with pytest.raises(ValueError, match="utq1_unaligned_shard"):
+    with pytest.raises(ValueError, match="urtq1_unaligned_shard"):
         create(layer, make_method(layer))
 
 
-def test_gateless_and_gelu(runtime, utq_moe):
+def test_gateless_and_gelu(runtime, urtq_moe):
     layer = runtime.experts()
     layer.moe_config.activation = SimpleNamespace(value="relu2_no_mul")
     layer.moe_config.is_act_and_mul = False
     method = make_method(layer, names=("up_proj", None, "down_proj"))
     load(layer, method)
     assert not method.gated and method.act_id == 2
-    assert utq_moe.plans[-1].activation == "relu2_no_mul" and utq_moe.plans[-1].roles == 2
+    assert urtq_moe.plans[-1].activation == "relu2_no_mul" and urtq_moe.plans[-1].roles == 2
     x = torch.ones(1, 128, dtype=torch.half)
     out = method.apply(layer, x, torch.ones(1, 2), torch.tensor([[0, 1]]))
     assert out.shape == (1, 128) and (out == 12).all()
@@ -347,11 +347,11 @@ def test_gateless_and_gelu(runtime, utq_moe):
     gelu_layer.moe_config.activation = "gelu_tanh"
     gelu_method = make_method(gelu_layer)
     load(gelu_layer, gelu_method)
-    assert gelu_method.act_id == 1 and utq_moe.plans[-1].activation == "gelu_tanh"
+    assert gelu_method.act_id == 1 and urtq_moe.plans[-1].activation == "gelu_tanh"
 
 
 @pytest.mark.parametrize("names", [DEFAULT, LFM])
-def test_split_gate_up(runtime, utq_moe, tmp_path, names):
+def test_split_gate_up(runtime, urtq_moe, tmp_path, names):
     data = expert_data(names=names)
     up_name = f"{PREFIX}.0.{names[1]}"
     split_data = data | dense(up_name, 4)
@@ -402,19 +402,19 @@ def test_shard_errors(runtime):
         method.apply(layer, torch.empty(0, 128), None, None)
     with pytest.raises(ValueError, match="shard"):
         layer.w13_su.weight_loader(layer.w13_su, None, shard_id="w2", expert_id=0)
-    for kind, t in (("utq1", torch.tensor(0, dtype=torch.int32)),
-                    ("utq1", torch.tensor([UTQ1_MARKER], dtype=torch.int32)),
+    for kind, t in (("urtq1", torch.tensor(0, dtype=torch.int32)),
+                    ("urtq1", torch.tensor([URTQ1_MARKER], dtype=torch.int32)),
                     ("su", torch.ones(128)), ("su", torch.ones(127, dtype=torch.half)),
                     ("su", torch._neg_view(torch.ones(128, dtype=torch.half))),
-                    ("utq1_trellis", torch.ones(8, 8, 64, dtype=torch.int16))):
-        with pytest.raises(ValueError, match="utq1|su|trellis"):
+                    ("urtq1_trellis", torch.ones(8, 8, 64, dtype=torch.int16))):
+        with pytest.raises(ValueError, match="urtq1|su|trellis"):
             send(layer, 0, "w1", kind, t)
     assert send(layer, 0, "w1", "sv", torch.ones(128, dtype=torch.half))
     with pytest.raises(ValueError, match="duplicate"):
         send(layer, 0, "w1", "sv", torch.ones(128, dtype=torch.half))
 
 
-def test_inputs(runtime, utq_moe):
+def test_inputs(runtime, urtq_moe):
     layer = runtime.experts()
     layer.moe_config.activation = "gelu_tanh"
     method = make_method(layer)
@@ -432,7 +432,7 @@ def test_inputs(runtime, utq_moe):
 def test_invalid_shapes(runtime):
     layer = runtime.experts()
     layer.moe_config.hidden_dim = 126
-    with pytest.raises(ValueError, match="shape|utq1_unaligned_shard"):
+    with pytest.raises(ValueError, match="shape|urtq1_unaligned_shard"):
         create(layer, make_method(layer))
     layer = runtime.experts()
     method = make_method(layer)
@@ -449,22 +449,22 @@ def test_expert_markers(runtime, tmp_path, monkeypatch):
     layer = runtime.experts()
     method = cfg.get_quant_method(layer, PREFIX)
     create(layer, method)
-    marker = torch.tensor(UTQ1_MARKER, dtype=torch.int32)
+    marker = torch.tensor(URTQ1_MARKER, dtype=torch.int32)
     for bad in (marker.long(), marker + 1, marker.reshape(1), torch._neg_view(marker)):
-        with pytest.raises(ValueError, match=r"\.utq1 invalid"):
-            send(layer, 0, "w1", "utq1", bad)
+        with pytest.raises(ValueError, match=r"\.urtq1 invalid"):
+            send(layer, 0, "w1", "urtq1", bad)
     assert not cfg.written_keys and not method.loaded
     monkeypatch.setattr(ops, "load_shard", lambda *args: pytest.fail("unexpected marker copy"))
     for expert in range(2):
         for role, proj in zip(("w1", "w3", "w2"), DEFAULT):
-            assert send(layer, expert, role, "utq1", marker)
-            assert (role, "utq1", expert) in method.loaded
+            assert send(layer, expert, role, "urtq1", marker)
+            assert (role, "urtq1", expert) in method.loaded
             group = "w2" if role == "w2" else "w13"
-            assert cfg.written_keys[f"{PREFIX}.{expert}.{proj}.utq1"] == (f"{PREFIX}.{group}_utq1", role)
-    assert not any("_utq1_" in name for name, _ in layer.named_buffers(remove_duplicate=False))
+            assert cfg.written_keys[f"{PREFIX}.{expert}.{proj}.urtq1"] == (f"{PREFIX}.{group}_urtq1", role)
+    assert not any("_urtq1_" in name for name, _ in layer.named_buffers(remove_duplicate=False))
 
 
-def test_expert_writes(runtime, tmp_path, utq_moe):
+def test_expert_writes(runtime, tmp_path, urtq_moe):
     cfg = configured(runtime, write(tmp_path, expert_data()))
     layer = runtime.experts()
     method = cfg.get_quant_method(layer, PREFIX)
@@ -500,7 +500,7 @@ def slab_owners(layer, method):
 
 
 @pytest.mark.parametrize("case", ["uniform", "mixed", "tp", "ep", "gateless"])
-def test_slab_arena(runtime, utq_moe, case):
+def test_slab_arena(runtime, urtq_moe, case):
     layer = runtime.experts(4, expert_map=[1, -1, 0, -1]) if case == "ep" else runtime.experts()
     rates = MIXED if case == "mixed" else UNIFORM * (2 if case == "ep" else 1)
     names = DEFAULT
@@ -518,7 +518,7 @@ def test_slab_arena(runtime, utq_moe, case):
     assert len(slabs) == 1 and slabs[0].numel() == sum(aligned(e - s) for s, e, _ in owners[0])
 
 
-def test_slab_buffer_count(runtime, utq_moe):
+def test_slab_buffer_count(runtime, urtq_moe):
     layer = runtime.experts(32)
     rates = UNIFORM * 16
     method = make_method(layer, rates)
@@ -530,7 +530,7 @@ def test_slab_buffer_count(runtime, utq_moe):
     assert len(dict(layer.named_buffers())) == len(dict(small.named_buffers()))
 
 
-def test_single_exact_slab_no_chunk_cap(runtime, utq_moe):
+def test_single_exact_slab_no_chunk_cap(runtime, urtq_moe):
     layer = runtime.experts(32)
     rates = UNIFORM * 16
     method = make_method(layer, rates)
@@ -546,17 +546,17 @@ def test_single_exact_slab_no_chunk_cap(runtime, utq_moe):
         assert torch.equal(method._plane_views[key], trellis if key[1] == "trellis" else scale)
 
 
-def test_expert_map_mutation_rejected(runtime, utq_moe):
+def test_expert_map_mutation_rejected(runtime, urtq_moe):
     layer = runtime.experts(2, expert_map=[0, 1])
     method = make_method(layer, MIXED)
     create(layer, method)
-    marker = torch.tensor(UTQ1_MARKER, dtype=torch.int32)
+    marker = torch.tensor(URTQ1_MARKER, dtype=torch.int32)
     for e, (gu, down) in enumerate(MIXED):
         for role, k in (("w1", gu), ("w3", gu), ("w2", down)):
-            send(layer, e, role, "utq1_trellis", torch.zeros(8, 8, int(16 * k), dtype=torch.int16))
+            send(layer, e, role, "urtq1_trellis", torch.zeros(8, 8, int(16 * k), dtype=torch.int16))
             send(layer, e, role, "su", torch.ones(128, dtype=torch.half))
             send(layer, e, role, "sv", torch.ones(128, dtype=torch.half))
-            send(layer, e, role, "utq1", marker)
+            send(layer, e, role, "urtq1", marker)
     layer.expert_map = [1, 0]
     with pytest.raises(ValueError, match="expert map"):
         method.process_weights_after_loading(layer)
@@ -566,7 +566,7 @@ def test_expert_map_mutation_rejected(runtime, utq_moe):
     create(layer2, method2)
     layer2.expert_map = [1, 0]
     with pytest.raises(ValueError, match="expert map"):
-        send(layer2, 0, "w1", "utq1", marker)
+        send(layer2, 0, "w1", "urtq1", marker)
 
 
 @pytest.mark.parametrize("value", [-1.0, True, False, math.nan, math.inf, 1e-46, 1e40, "10.0", [10.0], "conflict"])
@@ -592,7 +592,7 @@ def test_swiglu_limit_requires_silu(runtime, activation):
 
 
 @pytest.mark.parametrize("owner", ["layer", "moe_config", "moe_parallel_config"])
-def test_swiglu_limit(runtime, utq_moe, owner):
+def test_swiglu_limit(runtime, urtq_moe, owner):
     pairs = torch.tensor([(20, 15), (10.5, -12), (0.5, 25), (-14, 30), (12, 3), (-2, -11), (1.5, -0.75)])
     row = torch.zeros(128)
     row[:len(pairs)], row[-len(pairs):] = pairs[:, 0], pairs[:, 1].flip(0)
@@ -607,7 +607,7 @@ def test_swiglu_limit(runtime, utq_moe, owner):
         method = make_method(layer, UNIFORM)
         load(layer, method, UNIFORM)
         assert method.supports_swiglu_limit and (method.swiglu_limit, method.act_limit) == (limit, limit or 0.0)
-        assert utq_moe.plans[-1].limit == (limit or 0.0)
+        assert urtq_moe.plans[-1].limit == (limit or 0.0)
         outs[limit] = method.apply(layer, x, rw, ids)
     g, u = x.float(), x.float().flip(-1)
     reference = nn.functional.silu(g.clamp(max=10.0)) * torch.clamp(u, -10.0, 10.0) * 2
@@ -702,9 +702,9 @@ def _make_routed_experts_v030(runtime, num_experts=2, *, topk=2, expert_map=None
 
 def _expert_stream_items(rates, names, width, *, gated=True, raw_ext=True, lora=False):
     items = []
-    marker = torch.tensor(UTQ1_MARKER, dtype=torch.int32)
+    marker = torch.tensor(URTQ1_MARKER, dtype=torch.int32)
     mid = ".base_layer." if lora else "."
-    trellis_suffix = "ext.trellis" if raw_ext else "utq1_trellis"
+    trellis_suffix = "ext.trellis" if raw_ext else "urtq1_trellis"
     for e, (gu, down) in enumerate(rates):
         for sid, proj, k in zip(("w1", "w3", "w2"), names, (gu, gu, down)):
             if sid == "w3" and not gated:
@@ -715,12 +715,12 @@ def _expert_stream_items(rates, names, width, *, gated=True, raw_ext=True, lora=
             items.append((f"{e}.{proj}{mid}{trellis_suffix}", trellis))
             items.append((f"{e}.{proj}{mid}su", torch.arange(d + 1, dtype=torch.half)[1:]))
             items.append((f"{e}.{proj}{mid}sv", torch.arange(n + 1, dtype=torch.half)[1:]))
-            items.append((f"{e}.{proj}{mid}utq1", marker))
+            items.append((f"{e}.{proj}{mid}urtq1", marker))
     return items
 
 
 @pytest.mark.parametrize("case", ["lfm_uniform", "mixed_mapped", "mixed_direct", "tp_lora", "gateless"])
-def test_routed_experts_v030_3d_trellis_load_weights(runtime, utq_moe, tmp_path, case):
+def test_routed_experts_v030_3d_trellis_load_weights(runtime, urtq_moe, tmp_path, case):
     lfm_prefix = "model.layers.10.feed_forward.experts"
     if case == "lfm_uniform":
         prefix, names, rates, gated, use_mapper, tp, lora = (
@@ -768,7 +768,7 @@ def test_routed_experts_v030_3d_trellis_load_weights(runtime, utq_moe, tmp_path,
     assert len(loaded) == len(items)
     expected_params = {("w2_" if sid == "w2" else "w13_") + kind
                        for sid in (("w1", "w3", "w2") if gated else ("w1", "w2"))
-                       for kind in ("utq1_trellis", "su", "sv", "utq1")}
+                       for kind in ("urtq1_trellis", "su", "sv", "urtq1")}
     assert set(loaded) == expected_params
     assert all(not key.startswith("_pqx") for key in layer.state_dict())
 
@@ -785,13 +785,13 @@ def test_routed_experts_v030_3d_trellis_load_weights(runtime, utq_moe, tmp_path,
         probe = _make_routed_experts_v030(runtime, len(rates), layer_name=prefix, names=names)
         probe_method = make_method(probe, rates, names=names)
         create(probe, probe_method)
-        mapped_item = (items[0][0].replace(".ext.trellis", ".utq1_trellis"), items[0][1])
+        mapped_item = (items[0][0].replace(".ext.trellis", ".urtq1_trellis"), items[0][1])
         with pytest.raises(ValueError, match="invalid shape"):
             list(probe._pqx_orig_load_weights([mapped_item]))
         assert not probe_method.loaded
 
 
-def test_routed_experts_v030_ep_non_pqx_and_fail_closed(runtime, utq_moe):
+def test_routed_experts_v030_ep_non_pqx_and_fail_closed(runtime, urtq_moe):
     ep_rates = UNIFORM * 2
     ep_layer = _make_routed_experts_v030(runtime, 4, expert_map=[1, -1, 0, -1], names=LFM)
     ep_method = make_method(ep_layer, ep_rates, names=LFM)
@@ -825,12 +825,12 @@ def test_routed_experts_v030_ep_non_pqx_and_fail_closed(runtime, utq_moe):
     redir_calls = []
     redir_param = nn.Parameter(torch.empty(0, dtype=torch.int16), requires_grad=False)
     redir_param.weight_loader = lambda **kw: (redir_calls.append(kw), True)[1]
-    layer.register_parameter("redir_w13_utq1_trellis", redir_param)
+    layer.register_parameter("redir_w13_urtq1_trellis", redir_param)
     layer.shared_expert_online_loader = SimpleNamespace(
         redirect_param_name=lambda name, sid, eid: f"redir_{name}" if eid == 0 and sid == "w1" else "missing_param"
     )
     t3d = torch.zeros((8, 8, 48), dtype=torch.int16)
-    assert list(layer.load_weights([("0.w1.ext.trellis", t3d)])) == ["redir_w13_utq1_trellis"]
+    assert list(layer.load_weights([("0.w1.ext.trellis", t3d)])) == ["redir_w13_urtq1_trellis"]
     assert len(redir_calls) == 1 and redir_calls[0]["shard_id"] == "w1" and redir_calls[0]["expert_id"] == 0
     with pytest.raises(AttributeError, match="missing_param"):
         list(layer.load_weights([("1.w1.ext.trellis", t3d)]))
@@ -856,7 +856,7 @@ def test_routed_experts_v030_ep_non_pqx_and_fail_closed(runtime, utq_moe):
     ext_fc = _make_routed_experts_v030(runtime, 2, names=DEFAULT)
     ext_method = make_method(ext_fc, UNIFORM, names=DEFAULT)
     create(ext_fc, ext_method)
-    assert list(ext_fc.load_weights([("0.gate_proj.utq1_trellis", t3d)])) == ["w13_utq1_trellis"]
+    assert list(ext_fc.load_weights([("0.gate_proj.urtq1_trellis", t3d)])) == ["w13_urtq1_trellis"]
     with pytest.raises(ValueError, match="duplicate"):
         list(ext_fc.load_weights([("0.gate_proj.ext.trellis", t3d)]))
     with pytest.raises(ValueError, match="missing"):

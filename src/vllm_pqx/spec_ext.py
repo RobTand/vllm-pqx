@@ -9,17 +9,17 @@ from dataclasses import dataclass
 
 QUANT_METHOD = "pqx"
 QUANT_METHODS = frozenset({QUANT_METHOD})
-QUANT_FORMAT_UTQ1 = "utq1"
-UTQ1_CODEBOOK = "utq1_cubic"
+QUANT_FORMAT_URTQ1 = "urtq1"
+URTQ1_CODEBOOK = "urtq1_cubic"
 NONE_CODEBOOK = "none"
 RING_CODEBOOK = "mul1"
 CODEBOOK = RING_CODEBOOK
-UTQ1_MARKER = 0x31515455
-UTQ1_WEIGHT = "utq1_trellis"
-UTQ1_K2 = (*range(2, 15), 16)
-UTQ1_SUFFIXES = ("ext.trellis", QUANT_FORMAT_UTQ1, "su", "sv")
-CODEBOOKS = frozenset({UTQ1_CODEBOOK, NONE_CODEBOOK})
-LEAF_TRELLIS_FORMATS = frozenset({QUANT_FORMAT_UTQ1})
+URTQ1_MARKER = 0x31515455
+URTQ1_WEIGHT = "urtq1_trellis"
+URTQ1_K2 = (*range(2, 15), 16)
+URTQ1_SUFFIXES = ("ext.trellis", QUANT_FORMAT_URTQ1, "su", "sv")
+CODEBOOKS = frozenset({URTQ1_CODEBOOK, NONE_CODEBOOK})
+LEAF_TRELLIS_FORMATS = frozenset({QUANT_FORMAT_URTQ1})
 FORMAT_VERSION = "1.0"
 COMPAT_PQX = "pqx-1.0"
 PAD_TENSOR_PREFIX = "__pqx_pad__."
@@ -34,22 +34,22 @@ STRICT_HALF_RATES = (1.5, 2.5, 3.5)
 STRICT_RATES = STRICT_INT_RATES + STRICT_HALF_RATES
 PAD_TO = 128
 TILE = 16
-UTQ1_ACTIVATION_PRECISION_TOKEN = "per_leaf_activation_precision_v2"
+URTQ1_ACTIVATION_PRECISION_TOKEN = "per_leaf_activation_precision_v2"
 RESERVED_MUST_UNDERSTAND_TOKENS = frozenset({
     "per_expert_mixed_k", "split_gate_up_k", "custom_rotation", "native_fp8_fp4",
-    "bf16_scales", "pad_tensors", "utq1",
-    "per_leaf_activation_precision", UTQ1_ACTIVATION_PRECISION_TOKEN,
+    "bf16_scales", "pad_tensors", "urtq1",
+    "per_leaf_activation_precision", URTQ1_ACTIVATION_PRECISION_TOKEN,
 })
 ACTIVATION_PRECISION_BITS = (4, 8, 16)
 DEFAULT_ACTIVATION_BITS = 16
 DEFAULT_DECODE_M_THRESHOLD = 8
-# Activation formats of a UTQ1 leaf per precision. The trellis bytes are the same in every mode.
-UTQ1_ACTIVATION_FORMATS = {16: (None, "bf16", "fp16"), 8: (None, "fp8_e4m3", "int8"), 4: (None, "nvfp4", "iu4")}
+# Activation formats of a URTQ1 leaf per precision. The trellis bytes are the same in every mode.
+URTQ1_ACTIVATION_FORMATS = {16: (None, "bf16", "fp16"), 8: (None, "fp8_e4m3", "int8"), 4: (None, "nvfp4", "iu4")}
 ACTIVATION_FORMAT_BITS = {
     "nvfp4": 4,  # runtime activation mode only (1x16, UE4M3 scale); never a weight format
-    "iu4": 4,  # the gfx1201 4-bit activation mode of UTQ1 leaves; never a weight format
+    "iu4": 4,  # the gfx1201 4-bit activation mode of URTQ1 leaves; never a weight format
     "fp8_e4m3": 8,
-    "int8": 8,  # activation mode of UTQ1 leaves
+    "int8": 8,  # activation mode of URTQ1 leaves
     "bf16": 16,
     "fp16": 16,
 }
@@ -425,7 +425,7 @@ def rotation_tokens(name, rotation, default):
 
 
 @dataclass(frozen=True)
-class Utq1LeafPlan:
+class Urtq1LeafPlan:
     in_features: int
     out_features: int
     k2: int
@@ -434,28 +434,28 @@ class Utq1LeafPlan:
     required_tokens: frozenset[str]
 
 
-def validate_utq1_leaf(name, parts, rate, rotation, *, logical=None, tile_words=None):
-    require(type(rate) in (int, float) and rate * 2 in UTQ1_K2, f"{name} utq1 bits_per_weight")
+def validate_urtq1_leaf(name, parts, rate, rotation, *, logical=None, tile_words=None):
+    require(type(rate) in (int, float) and rate * 2 in URTQ1_K2, f"{name} urtq1 bits_per_weight")
     tokens = rotation_tokens(name, rotation, DEFAULT_TRELLIS_ROTATION)
-    require(rotation["kind"] == "none", f"{name} utq1 rotation must be none")
-    expected = set(UTQ1_SUFFIXES)
-    require(parts.keys() in (expected, expected | {"bias"}), f"{name} utq1 tensor suffixes")
+    require(rotation["kind"] == "none", f"{name} urtq1 rotation must be none")
+    expected = set(URTQ1_SUFFIXES)
+    require(parts.keys() in (expected, expected | {"bias"}), f"{name} urtq1 tensor suffixes")
     dtype, dims = parts["ext.trellis"]
     k2 = int(rate * 2)
     words = 8 * k2
     require(dtype == "I16" and len(dims) == 3 and all(type(v) is int and v > 0 for v in dims)
             and dims[2] == words and (tile_words is None or type(tile_words) is int and tile_words == words),
-            f"{name} utq1 trellis dtype, shape or tile_words")
+            f"{name} urtq1 trellis dtype, shape or tile_words")
     k, n = TILE * dims[0], TILE * dims[1]
-    require(logical is None or valid_shape(logical) and logical == [k, n], f"{name} utq1 logical_shape")
-    require(parts["utq1"] == ("I32", []), f"{name} utq1 marker dtype or shape")
+    require(logical is None or valid_shape(logical) and logical == [k, n], f"{name} urtq1 logical_shape")
+    require(parts["urtq1"] == ("I32", []), f"{name} urtq1 marker dtype or shape")
     scale_dtype = rotation["scale_dtype"]
     tag = "F16" if scale_dtype == "fp16" else "BF16"
-    require(parts["su"] == (tag, [k]) and parts["sv"] == (tag, [n]), f"{name} utq1 scale dtype or shape")
+    require(parts["su"] == (tag, [k]) and parts["sv"] == (tag, [n]), f"{name} urtq1 scale dtype or shape")
     if "bias" in parts:
         tag, dims = parts["bias"]
-        require(tag in FLOAT_DTYPES and dims == [n], f"{name} utq1 bias dtype or shape")
-    return Utq1LeafPlan(k, n, k2, words, scale_dtype, frozenset(tokens | {"utq1"}))
+        require(tag in FLOAT_DTYPES and dims == [n], f"{name} urtq1 bias dtype or shape")
+    return Urtq1LeafPlan(k, n, k2, words, scale_dtype, frozenset(tokens | {"urtq1"}))
 
 
 def validate_pad_tensors(ordered_keys, has_index, compat_profile, must_understand):

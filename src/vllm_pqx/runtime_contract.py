@@ -1,8 +1,8 @@
-"""UTQ1 byte and dispatch accounting for checkpoint planners (pure stdlib, zero torch)."""
+"""URTQ1 byte and dispatch accounting for checkpoint planners (pure stdlib, zero torch)."""
 
 from .spec_ext import (
-    ACTIVATION_FORMAT_BITS, NATIVE_FORMATS, QUANT_FORMAT_UTQ1, TILE,
-    UTQ1_ACTIVATION_PRECISION_TOKEN, UTQ1_K2, require,
+    ACTIVATION_FORMAT_BITS, NATIVE_FORMATS, QUANT_FORMAT_URTQ1, TILE,
+    URTQ1_ACTIVATION_PRECISION_TOKEN, URTQ1_K2, require,
 )
 
 NATIVE_FP_ABI_VERSION = 1
@@ -13,7 +13,7 @@ HW_FP8_M_THRESHOLD = 32
 # An output head and a routed expert have a floor of A16 for each scale strategy (heads_and_routed_experts below).
 UNDECLARED_FP8_ACTIVATION_BITS = {"channel": 8, "block": 16}
 
-# Canonical silicon capability table (published via UTQ1_RUNTIME_CONTRACT["silicon_profiles"]).
+# Canonical silicon capability table (published via URTQ1_RUNTIME_CONTRACT["silicon_profiles"]).
 # Runtime dispatch detects hardware dynamically via driver/device properties (zero hardcoded hostnames).
 SILICON_PROFILES = {
     "sm_121a": {
@@ -24,7 +24,7 @@ SILICON_PROFILES = {
         "decode_m_threshold": DECODE_M_THRESHOLD,
         "hw_fp8_m_threshold": HW_FP8_M_THRESHOLD,
         "formats": {
-            "utq1": {"decode": "utq1_gemv", "prefill": "utq1_mma"},
+            "urtq1": {"decode": "urtq1_gemv", "prefill": "urtq1_mma"},
             "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "hw_fp8_gemm"},
             "fp8_e4m3_block": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
@@ -38,7 +38,7 @@ SILICON_PROFILES = {
         "decode_m_threshold": DECODE_M_THRESHOLD,
         "hw_fp8_m_threshold": HW_FP8_M_THRESHOLD,
         "formats": {
-            "utq1": {"decode": "utq1_gemv", "prefill": "utq1_mma"},
+            "urtq1": {"decode": "urtq1_gemv", "prefill": "urtq1_mma"},
             "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "hw_fp8_gemm"},
             "fp8_e4m3_block": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
@@ -52,7 +52,7 @@ SILICON_PROFILES = {
         "decode_m_threshold": DECODE_M_THRESHOLD,
         "hw_fp8_m_threshold": HW_FP8_M_THRESHOLD,
         "formats": {
-            "utq1": {"decode": "utq1_gemv", "prefill": "utq1_mma"},
+            "urtq1": {"decode": "urtq1_gemv", "prefill": "urtq1_mma"},
             "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "hw_fp8_gemm"},
             "fp8_e4m3_block": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
@@ -66,7 +66,7 @@ SILICON_PROFILES = {
         "decode_m_threshold": DECODE_M_THRESHOLD,
         "hw_fp8_m_threshold": HW_FP8_M_THRESHOLD,
         "formats": {
-            "utq1": {"decode": "utq1_gemv", "prefill": "utq1_mma"},
+            "urtq1": {"decode": "urtq1_gemv", "prefill": "urtq1_mma"},
             "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "fp8_e4m3_block": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
@@ -80,7 +80,7 @@ SILICON_PROFILES = {
         "decode_m_threshold": DECODE_M_THRESHOLD,
         "hw_fp8_m_threshold": HW_FP8_M_THRESHOLD,
         "formats": {
-            "utq1": {"decode": "utq1_gemv", "prefill": "utq1_mma"},
+            "urtq1": {"decode": "urtq1_gemv", "prefill": "urtq1_mma"},
             "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "fp8_e4m3_block": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
@@ -94,7 +94,7 @@ SILICON_PROFILES = {
         "decode_m_threshold": DECODE_M_THRESHOLD,
         "hw_fp8_m_threshold": HW_FP8_M_THRESHOLD,
         "formats": {
-            "utq1": {"decode": "utq1_gemv", "prefill": "utq1_mma"},
+            "urtq1": {"decode": "urtq1_gemv", "prefill": "urtq1_mma"},
             "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "hw_fp8_gemm"},
             "fp8_e4m3_block": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
@@ -108,7 +108,7 @@ SILICON_PROFILES = {
         "decode_m_threshold": DECODE_M_THRESHOLD,
         "hw_fp8_m_threshold": HW_FP8_M_THRESHOLD,
         "formats": {
-            "utq1": {"decode": "utq1_gemv", "prefill": "utq1_mma"},
+            "urtq1": {"decode": "urtq1_gemv", "prefill": "urtq1_mma"},
             "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "fp8_e4m3_block": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
@@ -122,7 +122,7 @@ SILICON_PROFILES = {
         "decode_m_threshold": DECODE_M_THRESHOLD,
         "hw_fp8_m_threshold": HW_FP8_M_THRESHOLD,
         "formats": {
-            "utq1": {"decode": "utq1_gemv", "prefill": "utq1_mma"},
+            "urtq1": {"decode": "urtq1_gemv", "prefill": "urtq1_mma"},
             "fp8_e4m3": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "fp8_e4m3_block": {"decode": "w8a16_gemv", "prefill": "w8a16_dequant_blas"},
             "bf16": {"decode": "bf16_dense", "prefill": "bf16_dense"},
@@ -131,20 +131,20 @@ SILICON_PROFILES = {
 }
 
 SLAB_ALIGNMENT = 256
-MAX_UTQ1_PLAN_LEAVES = 4
+MAX_URTQ1_PLAN_LEAVES = 4
 _PLAIN_CODEC_ALIASES = frozenset(("bf16",))
 
-UTQ1_RUNTIME_CONTRACT = {
-    "schema": "vllm_pqx.utq1_runtime_contract.v1",
+URTQ1_RUNTIME_CONTRACT = {
+    "schema": "vllm_pqx.urtq1_runtime_contract.v1",
     "abi_version": 1,
-    "codec": "utq1",
+    "codec": "urtq1",
     "tile_size": TILE,
-    "k2": UTQ1_K2,
+    "k2": URTQ1_K2,
     "activation_contract": "per_leaf_prefill_activation_v2",
     "activation_dtypes": ("fp16", "bf16"),
     "activation_precision": {
-        "capability_token": UTQ1_ACTIVATION_PRECISION_TOKEN,
-        "capability_token_scope": "utq1_leaves",
+        "capability_token": URTQ1_ACTIVATION_PRECISION_TOKEN,
+        "capability_token_scope": "urtq1_leaves",
         "default_format": "bf16",
         "format_bits": dict(ACTIVATION_FORMAT_BITS),
         "native_targets": {
@@ -155,7 +155,7 @@ UTQ1_RUNTIME_CONTRACT = {
         "max_k": 262144,
         "short_or_unsupported_promotion": "bf16",
         "heads_and_routed_experts": "a16_only",
-        "census_api": "vllm_pqx.ops.utq1_activation_census",
+        "census_api": "vllm_pqx.ops.urtq1_activation_census",
     },
     "wire_payload_scope": "physical_tensor_payload",
     "leaf": {
@@ -192,7 +192,7 @@ UTQ1_RUNTIME_CONTRACT = {
         "mixed_codecs_admitted": True,
     },
     "stacked_linear": {
-        "max_utq_leaves_per_plan": MAX_UTQ1_PLAN_LEAVES,
+        "max_urtq_leaves_per_plan": MAX_URTQ1_PLAN_LEAVES,
         "allowed_plain_sibling_dtypes": ("BF16",),
         "packed_native_admitted": True,
     },
@@ -203,12 +203,12 @@ UTQ1_RUNTIME_CONTRACT = {
     },
     "dispatch": {
         "gate_scope": "bind_time_static_route_census",
-        "route_census_api": "vllm_pqx.ops.utq1_route_census",
+        "route_census_api": "vllm_pqx.ops.urtq1_route_census",
         "counter_scope": "eager_plugin_forward_calls_excluding_warmup",
         "fields": ("native", "fallback", "plain"),
-        "counter_api": "vllm_pqx.ops.utq1_dispatch_counts",
+        "counter_api": "vllm_pqx.ops.urtq1_dispatch_counts",
         "route_taxonomy": {
-            "native": ("utq1", "fp8_e4m3", "moe_native"),
+            "native": ("urtq1", "fp8_e4m3", "moe_native"),
             "fallback": (),
             "plain": ("bf16",),
         },
@@ -233,16 +233,16 @@ UTQ1_RUNTIME_CONTRACT = {
 }
 
 
-def utq1_leaf_bytes(k, n, k2, *, bias_itemsize=0, wire=False):
+def urtq1_leaf_bytes(k, n, k2, *, bias_itemsize=0, wire=False):
     require(type(k) is type(n) is type(k2) is int and k > 0 and n > 0 and k % TILE == n % TILE == 0
-            and k2 in UTQ1_K2 and bias_itemsize in (0, 2, 4), "invalid UTQ1 byte inventory")
+            and k2 in URTQ1_K2 and bias_itemsize in (0, 2, 4), "invalid URTQ1 byte inventory")
     return k * n * k2 // TILE + 2 * (k + n) + n * bias_itemsize + (
-        UTQ1_RUNTIME_CONTRACT["leaf"]["marker_bytes"] if wire else 0)
+        URTQ1_RUNTIME_CONTRACT["leaf"]["marker_bytes"] if wire else 0)
 
 
-def utq1_moe_table_bytes(e, roles, global_e):
+def urtq1_moe_table_bytes(e, roles, global_e):
     require(type(e) is type(roles) is type(global_e) is int and 0 <= e <= global_e and roles in (2, 3),
-            "invalid UTQ1 MoE byte inventory")
+            "invalid URTQ1 MoE byte inventory")
     return 48 * e * roles + 4 * e + 8 * global_e if e else 0
 
 
@@ -259,25 +259,25 @@ _NATIVE_CODEC_ALIASES = frozenset((*NATIVE_FORMATS, "fp8_e4m3_channel", "fp8_e4m
 def stacked_launch_structure(codecs):
     """Return runtime eligibility and launch breakdown for an ordered stacked-linear codec tuple.
 
-    Mirrors PqxConfig.get_quant_method (config.py) and utq1_stack_leaves (stacked_linear.py).
+    Mirrors PqxConfig.get_quant_method (config.py) and urtq1_stack_leaves (stacked_linear.py).
     """
     items = tuple(codecs)
     require(bool(items) and all(isinstance(c, str) for c in items), "stacked codecs must be non-empty strings")
     native = [c for c in items if c in _NATIVE_CODEC_ALIASES]
-    utq = [c for c in items if c == QUANT_FORMAT_UTQ1]
+    urtq = [c for c in items if c == QUANT_FORMAT_URTQ1]
     plain = [c for c in items if c in _PLAIN_CODEC_ALIASES]
-    unknown = [c for c in items if c not in _NATIVE_CODEC_ALIASES and c != QUANT_FORMAT_UTQ1
+    unknown = [c for c in items if c not in _NATIVE_CODEC_ALIASES and c != QUANT_FORMAT_URTQ1
                and c not in _PLAIN_CODEC_ALIASES]
     if unknown:
         return {"admitted": False, "reason": f"unknown_codecs:{','.join(sorted(set(unknown)))}",
-                "utq_plans": 0, "plain_slots": 0, "native_leaves": 0}
-    if len(utq) > MAX_UTQ1_PLAN_LEAVES:
-        return {"admitted": False, "reason": "utq_leaves_exceed_plan_max",
-                "utq_plans": 0, "plain_slots": len(plain), "native_leaves": len(native)}
+                "urtq_plans": 0, "plain_slots": 0, "native_leaves": 0}
+    if len(urtq) > MAX_URTQ1_PLAN_LEAVES:
+        return {"admitted": False, "reason": "urtq_leaves_exceed_plan_max",
+                "urtq_plans": 0, "plain_slots": len(plain), "native_leaves": len(native)}
     return {
         "admitted": True,
         "reason": None,
-        "utq_plans": 1 if utq else 0,
+        "urtq_plans": 1 if urtq else 0,
         "plain_slots": len(plain),
         "native_leaves": len(native),
     }
@@ -291,6 +291,6 @@ def aligned_slab_slot(size):
     return -(-size // SLAB_ALIGNMENT) * SLAB_ALIGNMENT
 
 
-def utq1_moe_slab_bytes(plane_sizes):
+def urtq1_moe_slab_bytes(plane_sizes):
     """Compute exact single-slab backing storage from ordered, unaligned plane byte lengths."""
     return sum(aligned_slab_slot(size) for size in plane_sizes)

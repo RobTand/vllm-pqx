@@ -32,7 +32,7 @@ def _install_fake_qwen4_backend(runtime, *, backend="nvidia", amd_seven_arg=Fals
             super().__init__()
             self.quant_method = quant_config.get_quant_method(self, prefix) if quant_config else None
             if isinstance(self.quant_method, runtime.method):
-                for name in ("utq1_trellis", "su", "sv"):
+                for name in ("urtq1_trellis", "su", "sv"):
                     self.register_parameter(name, nn.Parameter(torch.zeros(1), requires_grad=False))
             else:
                 self.weight = nn.Parameter(torch.zeros(out_f, in_f, dtype=torch.bfloat16))
@@ -64,7 +64,7 @@ def _install_fake_qwen4_backend(runtime, *, backend="nvidia", amd_seven_arg=Fals
             self.received_quant_config = quant_config
             self.quant_method = quant_config.get_quant_method(self, prefix) if quant_config else None
             if isinstance(self.quant_method, runtime.method):
-                for name in ("utq1_trellis", "su", "sv"):
+                for name in ("urtq1_trellis", "su", "sv"):
                     self.register_parameter(name, nn.Parameter(torch.zeros(1), requires_grad=False))
             else:
                 self.weight = nn.Parameter(torch.zeros(num_embeddings, embedding_dim, dtype=torch.bfloat16))
@@ -180,8 +180,8 @@ def _install_fake_qwen4_backend(runtime, *, backend="nvidia", amd_seven_arg=Fals
             for key, tensor in weights:
                 leaf_name, suffix = spec.split_tensor_key(key)
                 leaf = qcfg._raw_leaves[leaf_name]
-                if leaf.quant_format == "utq1":
-                    dest_suffix = "utq1_trellis" if suffix in ("ext.trellis", "trellis") else suffix
+                if leaf.quant_format == "urtq1":
+                    dest_suffix = "urtq1_trellis" if suffix in ("ext.trellis", "trellis") else suffix
                     qcfg.record_write(key, f"{leaf.name}.{dest_suffix}")
                     loaded.add(f"{leaf.name}.{dest_suffix}")
                 elif leaf_name.endswith(".in_proj_b"):

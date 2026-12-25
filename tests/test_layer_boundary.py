@@ -78,7 +78,7 @@ def test_tracked_text():
     assert "Copyright (c) 2026 PrismaQuant Contributors" in license_text
     assert not (ROOT / ("THIRD_PARTY_" + "NOTICES.md")).exists()
     for path in tracked_files():
-        if path.parent == ROOT / "tests" / "fixtures" / "utq1" and path.suffix == ".zip":
+        if path.parent == ROOT / "tests" / "fixtures" / "urtq1" and path.suffix == ".zip":
             with ZipFile(path) as archive:
                 texts = [archive.read(name).decode() for name in archive.namelist()
                          if name.endswith((".py", ".json"))]

@@ -32,7 +32,7 @@ def test_validate_leaf_activation_precision_valid_cases():
         8, "fp8_e4m3", frozenset({"per_leaf_activation_precision"})
     )
     assert validate_leaf_activation_precision("l0.q", 4) == (4, None, frozenset({"per_leaf_activation_precision"}))
-    # A4 NVFP4 is a runtime activation mode of a UTQ1 or FP8 leaf. It is never a weight format.
+    # A4 NVFP4 is a runtime activation mode of a URTQ1 or FP8 leaf. It is never a weight format.
     assert validate_leaf_activation_precision("l0.q", 4, "nvfp4") == (4, "nvfp4", frozenset({"per_leaf_activation_precision"}))
 
 
@@ -189,7 +189,7 @@ def test_published_json_schema_includes_activation_precision_fields():
     assert set(defs["mustUnderstandToken"]["enum"]) == RESERVED_MUST_UNDERSTAND_TOKENS
     assert defs["activationBits"]["enum"] == [4, 8, 16]
     assert set(defs["activationFormat"]["enum"]) == set(ACTIVATION_FORMAT_BITS.keys())
-    for leaf_def in ("baseLeaf", "utq1Leaf", "leafDefaults", "leafOverride"):
+    for leaf_def in ("baseLeaf", "urtq1Leaf", "leafDefaults", "leafOverride"):
         props = defs[leaf_def]["properties"]
         assert "activation_bits" in props, f"{leaf_def} missing activation_bits"
         assert "activation_format" in props, f"{leaf_def} missing activation_format"

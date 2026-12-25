@@ -7,8 +7,8 @@ from dataclasses import dataclass
 
 from .spec_ext import (
     DEFAULT_NATIVE_ROTATION, MAX_SAFETENSORS_HEADER_BYTES, NATIVE_FORMATS, PAD_TO,
-    QUANT_FORMAT_UTQ1, TILE, UTQ1_SUFFIXES, WIRE_WIDTH, _read_header, _tensor_bounds,
-    require, split_tensor_key, validate_native_leaf, validate_utq1_leaf,
+    QUANT_FORMAT_URTQ1, TILE, URTQ1_SUFFIXES, WIRE_WIDTH, _read_header, _tensor_bounds,
+    require, split_tensor_key, validate_native_leaf, validate_urtq1_leaf,
 )
 
 
@@ -136,16 +136,16 @@ def _select(axis, dim, offset, width, rank, size, segments):
     return () if slices == ((0, dim),) else slices
 
 
-def utq1_ranges(segments):
+def urtq1_ranges(segments):
     require(all(first % TILE == 0 and width % TILE == 0 for first, width in segments),
-            f"utq1_unaligned_shard: {segments} needs align={TILE}")
+            f"urtq1_unaligned_shard: {segments} needs align={TILE}")
     return tuple((first, first + width) for first, width in coalesce_segments(segments))
 
 
-def _utq1(leaf, parts, row):
+def _urtq1(leaf, parts, row):
     logical = None if leaf.logical_shape is None else list(leaf.logical_shape)
-    plan = validate_utq1_leaf(leaf.name, parts, leaf.bits_per_weight, leaf.rotation, logical=logical)
-    require(leaf.plan is None or leaf.plan == plan, f"{leaf.name} utq1 plan mismatch")
+    plan = validate_urtq1_leaf(leaf.name, parts, leaf.bits_per_weight, leaf.rotation, logical=logical)
+    require(leaf.plan is None or leaf.plan == plan, f"{leaf.name} urtq1 plan mismatch")
     return (plan.in_features if row else plan.out_features), TILE, {
         "ext.trellis": (0 if row else 1, TILE), "su" if row else "sv": (0, 1),
     }
@@ -176,20 +176,20 @@ def _ranges(shape, itemsize, axis, unit, segments):
 
 def plan_leaf_spans(leaf, header, header_len, *, axis="replicated", offset=None, width=None,
                     tp_rank=None, tp_size=None, segments=None) -> tuple[ByteSpan, ...]:
-    """Plan absolute byte reads for a UTQ1 or native FP8 leaf."""
+    """Plan absolute byte reads for a URTQ1 or native FP8 leaf."""
     require(isinstance(header, dict) and type(header_len) is int and
             0 < header_len <= MAX_SAFETENSORS_HEADER_BYTES, "invalid header or header length")
     require(axis in ("row", "col", "replicated"), f"invalid axis {axis}")
     prefix, fmt = leaf.raw_name or leaf.name, leaf.quant_format
-    native, utq1 = fmt in NATIVE_FORMATS, fmt == QUANT_FORMAT_UTQ1
+    native, urtq1 = fmt in NATIVE_FORMATS, fmt == QUANT_FORMAT_URTQ1
     require(not leaf.is_ring_embedding, f"{prefix} unsupported ring embedding")
-    require(native or utq1, f"{prefix} unsupported quant_format {fmt}")
+    require(native or urtq1, f"{prefix} unsupported quant_format {fmt}")
     keys = leaf.stored_tensors
     if not keys:
         if native:
             keys = [key for key in header if key.startswith(prefix + ".") and split_tensor_key(key)[0] == prefix]
         else:
-            suffixes = list(UTQ1_SUFFIXES)
+            suffixes = list(URTQ1_SUFFIXES)
             if leaf.has_bias:
                 suffixes.append("bias")
             keys = [prefix + "." + suffix for suffix in suffixes]
@@ -204,8 +204,8 @@ def plan_leaf_spans(leaf, header, header_len, *, axis="replicated", offset=None,
 
     row = axis == "row"
     require(isinstance(leaf.rotation, dict), f"{prefix} invalid rotation")
-    if utq1:
-        dim, align, layout = _utq1(leaf, parts, row)
+    if urtq1:
+        dim, align, layout = _urtq1(leaf, parts, row)
         rotation = leaf.rotation
     else:
         rotation = DEFAULT_NATIVE_ROTATION | leaf.rotation
@@ -214,9 +214,9 @@ def plan_leaf_spans(leaf, header, header_len, *, axis="replicated", offset=None,
         layout["bias"] = (0, 1)
     if rotation["kind"] != "none" and rotation["sides"] in ("in_out", "in_only" if row else "out_only"):
         align = max(align, rotation["block_size"])
-    if utq1 and segments is not None:
+    if urtq1 and segments is not None:
         coalesce_segments(segments)
-        utq1_ranges(segments)
+        urtq1_ranges(segments)
     slices = _select(axis, dim, offset, width, tp_rank, tp_size, segments)
     for off, length in slices:
         require(off % align == 0 and length % align == 0,
