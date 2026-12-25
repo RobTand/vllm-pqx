@@ -425,7 +425,20 @@ class PinnedRamRowSource(ResidentRowSource):
     def __init__(self, table, topology: HostTopology):
         _discrete(topology)
         super().__init__(table)
+        self.topology = topology
         self._identity = None
+
+    def close(self):
+        table, self.table = self.table, None
+        if table is not None:
+            was_pinned = table.device.type == "cpu" and table.is_pinned()
+            del table
+            if was_pinned:
+                import torch
+
+                host_empty = getattr(torch._C, "_host_emptyCache", None)
+                if callable(host_empty):
+                    host_empty()
 
     @classmethod
     def from_sidecar(cls, sidecar_path, layout, topology, *, pin_memory=None, chunk_rows=262144):

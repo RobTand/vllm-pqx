@@ -195,6 +195,7 @@ def test_op_registration(runtime):
         "pqx_urtq1_moe_fwd",
         "pqx_native_fp_linear_fwd",
         "pqx_ring_embedding",
+        "pqx_ple_decode",
         "pqx_uva_embedding",
     }
 
@@ -212,9 +213,15 @@ def test_op_registration(runtime):
                        meta(1, 256, dtype=torch.half), 128, 3, torch.bfloat16)
     assert y_ring.shape == (2, 3, 128) and y_ring.dtype == torch.bfloat16 and y_ring.device.type == "meta"
 
+    _, fake_ple = runtime.custom["pqx_ple_decode"]
+    y_ple = fake_ple(meta(8, 33, dtype=torch.int16), meta(16, 128, dtype=torch.half), 4, 128, torch.bfloat16)
+    assert y_ple.shape == (8, 128) and y_ple.dtype == torch.bfloat16 and y_ple.device.type == "meta"
+
     _, fake_uva = runtime.custom["pqx_uva_embedding"]
     y_uva = fake_uva(meta(2, 3, dtype=torch.long), meta(1024, 128, dtype=torch.bfloat16))
     assert y_uva.shape == (2, 3, 128) and y_uva.dtype == torch.bfloat16 and y_uva.device.type == "meta"
+    y_uva_i16 = fake_uva(meta(2, 16, dtype=torch.long), meta(1024, 33, dtype=torch.int16))
+    assert y_uva_i16.shape == (2, 16, 33) and y_uva_i16.dtype == torch.int16 and y_uva_i16.device.type == "meta"
 
 
 def test_capturing_uses_input_device(monkeypatch):

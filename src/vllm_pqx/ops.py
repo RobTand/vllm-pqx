@@ -15,7 +15,7 @@ from torch import Tensor
 
 from ._runtime import get_ext, get_urtq_ext
 from .native_dispatch import get_native_fp
-from .ring import _embedding_forward
+from .ring import _decode as _ring_decode, _embedding_forward
 from .runtime_contract import SLAB_ALIGNMENT, urtq1_moe_table_bytes
 from .spec_ext import (
     ACTIVATION_FORMAT_BITS,
@@ -123,7 +123,38 @@ def pqx_ring_embedding(ids: Tensor, trellis: Tensor, signs: Tensor,
     return _embedding_forward(trellis, signs, ids, hidden, k, params_dtype, None)
 
 
+def _ple_decode_fake(packed: Tensor, head_bias: Tensor, k: int, row_dim: int, out_dtype: torch.dtype) -> Tensor:
+    return packed.new_empty((packed.shape[0], row_dim), dtype=out_dtype)
+
+
+def pqx_ple_decode(packed: Tensor, head_bias: Tensor, k: int, row_dim: int, out_dtype: torch.dtype) -> Tensor:
+    if packed.size(0) == 0:
+        return packed.new_empty((0, row_dim), dtype=out_dtype)
+    return _ring_decode(packed, k, None, head_bias, row_dim, False, out_dtype, None, validate_heads=False)
+
+
 _UVA_EMBED_KERNEL = None
+
+
+def _uva_block_config(hidden_size: int) -> tuple[int, int]:
+    """Select power-of-2 BLOCK_D in [64, 1024] and num_warps matching row width (e.g. D=33/65 PLE int16 rows)."""
+    block_d = 64
+    while block_d < hidden_size and block_d < 1024:
+        block_d <<= 1
+    num_warps = 2 if block_d <= 128 else (4 if block_d <= 256 else 8)
+    return block_d, num_warps
+
+
+def _uva_canary_rows(rows: int, row_bytes: int) -> list[int]:
+    """Probe endpoints, midpoint, and 4/8/16 GiB byte-crossing rows so 64-bit UVA indexing is proven at load."""
+    probes = [0, rows // 2, rows - 1]
+    total_bytes = rows * row_bytes
+    if row_bytes > 0:
+        for boundary in (4 << 30, 8 << 30, 16 << 30):
+            if total_bytes > boundary:
+                idx = boundary // row_bytes
+                probes.extend((max(0, idx - 1), min(rows - 1, idx), min(rows - 1, idx + 1)))
+    return list(dict.fromkeys(r for r in probes if 0 <= r < rows))
 
 
 def _get_uva_embed_kernel():
@@ -143,12 +174,13 @@ def _get_uva_embed_kernel():
         ):
             row = tl.program_id(0).to(tl.int64)
             col_block = tl.program_id(1).to(tl.int64)
+            d64 = tl.full((), D, tl.int64)
             tok_id = tl.load(ids_ptr + row).to(tl.int64)
             offs = col_block * BLOCK_D + tl.arange(0, BLOCK_D).to(tl.int64)
             in_bounds = (tok_id >= 0) & (tok_id < V)
             mask = (offs < D) & in_bounds
-            val = tl.load(w_uva_ptr + tok_id * D + offs, mask=mask, other=0)
-            tl.store(out_ptr + row * D + offs, val, mask=(offs < D))
+            val = tl.load(w_uva_ptr + tok_id * d64 + offs, mask=mask, other=0)
+            tl.store(out_ptr + row * d64 + offs, val, mask=(offs < D))
 
         _UVA_EMBED_KERNEL = _uva_embed_gather_kernel
     return _UVA_EMBED_KERNEL
@@ -170,7 +202,7 @@ def pqx_uva_embedding(ids: Tensor, w_uva: Tensor, binding_id: str = "") -> Tenso
     require(ids.dtype in (torch.int32, torch.int64), f"pqx_uva_embedding unsupported ids dtype {ids.dtype}")
     require(w_uva.ndim == 2 and w_uva.is_contiguous() and not w_uva.is_neg() and not w_uva.is_conj(),
             "pqx_uva_embedding requires contiguous 2D UVA weight tensor")
-    require(w_uva.dtype in (torch.bfloat16, torch.float16, torch.float32),
+    require(w_uva.dtype in (torch.bfloat16, torch.float16, torch.float32, torch.int16),
             f"pqx_uva_embedding unsupported weight dtype {w_uva.dtype}")
     vocab_size, hidden_size = int(w_uva.shape[0]), int(w_uva.shape[1])
     require(vocab_size > 0 and hidden_size > 0, "pqx_uva_embedding invalid UVA weight shape")
@@ -182,10 +214,10 @@ def pqx_uva_embedding(ids: Tensor, w_uva: Tensor, binding_id: str = "") -> Tenso
     out = torch.empty((n, hidden_size), dtype=w_uva.dtype, device=ids.device)
     if n > 0:
         kernel = _get_uva_embed_kernel()
-        block_d = 1024
+        block_d, num_warps = _uva_block_config(hidden_size)
         grid = (n, (hidden_size + block_d - 1) // block_d)
         with torch.cuda.device(ids.device):
-            kernel[grid](flat, w_uva, out, vocab_size, D=hidden_size, BLOCK_D=block_d, num_warps=8)
+            kernel[grid](flat, w_uva, out, vocab_size, D=hidden_size, BLOCK_D=block_d, num_warps=num_warps)
     return out.reshape(*orig_shape, hidden_size)
 
 
@@ -380,10 +412,10 @@ def ensure_host_ram_uva_view(
         raise RuntimeError(
             "host_ram embed_tokens UVA view must be bound and canary-verified outside graph capture"
         )
-    # Load-time 3-point canary gather (row 0, midpoint row V//2, last row V-1): proves UVA mapping
-    # resolves to exact pinned CPU bytes on CUDA and ROCm before first forward / graph capture,
-    # catching both bad host registration and zero-padded-tail illusions early.
-    canary_rows = list(dict.fromkeys((0, rows // 2, rows - 1)))
+    # Load-time canary gather (row 0, midpoint V//2, last row V-1, plus 4/8/16 GiB byte-crossing rows
+    # when table exceeds 4 GiB): proves 64-bit UVA mapping resolves to exact pinned CPU bytes on CUDA
+    # and ROCm before first forward / graph capture.
+    canary_rows = _uva_canary_rows(rows, cols * weight.element_size())
     canary_ids = _make_canary_ids(canary_rows, dev)
     got = pqx_uva_embedding(canary_ids, view).cpu().contiguous().view(torch.uint8)
     expected = (weight.index_select(0, torch.tensor(canary_rows, dtype=torch.int64, device="cpu"))
@@ -731,6 +763,7 @@ class _Urtq1Handle:
         self.k, self.n, self.rows, self.selected, self.topk = k, n, rows, selected, topk
         self.codecs = codecs
         self.act = {}  # {leaf: declared activation format}
+        self._has_lowbit_act = False
         self._need_cache, self._format_cache = {}, {}
         self._empty_work = torch.empty(0, device=device, dtype=torch.uint8)
         capacity = self.need(rows)
@@ -855,6 +888,7 @@ def prepare_urtq1_linear(trellises, su, sv, k2, act, pool, *, names=(), rows, he
     names = names or [f"{prefix}#{i}" for i in range(len(act))]
     require(len(names) == len(act), "URTQ1 invalid leaf names")
     handle.info, handle.act = info, dict(zip(names, act))
+    handle._has_lowbit_act = any(fmt != "bf16" for fmt in act)
     return handle
 
 
@@ -934,7 +968,7 @@ def pqx_urtq1_linear_fwd(x: Tensor, plan_id: str, width: int, out_fp32: bool, bi
     if out.numel():
         h.plan.run_into(x, out, h.work(x), bias)
         h.pool.record("urtq1", "native")
-        if set(h.act.values()) != {"bf16"}:        # a plan with a low-bit declaration also counts the format that each leaf ran
+        if h._has_lowbit_act:  # a plan with a low-bit declaration also counts the format that each leaf ran
             h.pool.record_many([f"urtq1_{f}" for f in h.formats(x.shape[0])], "native")
     return out
 
@@ -1110,6 +1144,7 @@ def register_custom_ops():
         (pqx_urtq1_moe_fwd, _urtq1_moe_fake),
         (pqx_native_fp_linear_fwd, _native_fp_linear_fake),
         (pqx_ring_embedding, embedding),
+        (pqx_ple_decode, _ple_decode_fake),
         (pqx_uva_embedding, _uva_embedding_fake),
     ):
         direct_register_custom_op(fn.__name__, fn, mutates_args=[], fake_impl=fake)

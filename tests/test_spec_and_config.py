@@ -2453,6 +2453,65 @@ def test_pqx_uva_embedding_normalizes_lazy_neg_view_ids(monkeypatch):
     assert seen_flats == [[1, 3], [-1, -2]]
 
 
+def test_pqx_uva_embedding_int16_narrow_block_config_and_4gib_canary_rows(monkeypatch):
+    import torch
+    from vllm_pqx import ops
+
+    # Narrow row widths pick smaller BLOCK_D / num_warps for int16 PLE rows (D=33/65) while keeping 1024 for wide tables.
+    assert ops._uva_block_config(33) == (64, 2)
+    assert ops._uva_block_config(65) == (128, 2)
+    assert ops._uva_block_config(128) == (128, 2)
+    assert ops._uva_block_config(256) == (256, 4)
+    assert ops._uva_block_config(2048) == (1024, 8)
+
+    # Canary rows probe 4/8/16 GiB byte crossings when table size exceeds those boundaries.
+    assert ops._uva_canary_rows(1024, 66) == [0, 512, 1023]
+    k4_rows = 160_000_512
+    k4_probes = ops._uva_canary_rows(k4_rows, 66)  # ~9.84 GiB -> crosses 4 GiB and 8 GiB
+    b4 = (4 << 30) // 66
+    b8 = (8 << 30) // 66
+    assert {0, k4_rows // 2, k4_rows - 1, b4 - 1, b4, b4 + 1, b8 - 1, b8, b8 + 1} <= set(k4_probes)
+    k8_probes = ops._uva_canary_rows(k4_rows, 130)  # ~19.37 GiB -> crosses 4, 8, and 16 GiB
+    b16 = (16 << 30) // 130
+    assert {b16 - 1, b16, b16 + 1} <= set(k8_probes)
+
+    # int16 UVA gather launches with narrow BLOCK_D=64, num_warps=2 and zeros OOB (-1, rows, extreme ints).
+    _, _, _FakeAcceleratorTensor = _make_uva_test_types()
+    dev0 = torch.device("cuda", 0)
+    table = torch.arange(16 * 33, dtype=torch.int16).reshape(16, 33).contiguous()
+    w_uva = _FakeAcceleratorTensor(table, dev0)
+    orig_empty = torch.empty
+
+    def _fake_empty(size, *, dtype=None, device=None, **kwargs):
+        if device is not None and torch.device(device).type == "cuda":
+            return orig_empty(size, dtype=dtype, device="cpu", **kwargs)
+        return orig_empty(size, dtype=dtype, device=device, **kwargs)
+
+    launch_meta = []
+
+    class _FakeKernel:
+        def __getitem__(self, grid):
+            def _launch(flat, w, out, vocab_size, *, D, BLOCK_D, num_warps):
+                launch_meta.append((grid, D, BLOCK_D, num_warps))
+                for r, tid in enumerate(flat._host.tolist()):
+                    if 0 <= tid < vocab_size:
+                        out[r].copy_(w._host[tid])
+                    else:
+                        out[r].zero_()
+            return _launch
+
+    monkeypatch.setattr(torch, "empty", _fake_empty)
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: ops.contextlib.nullcontext())
+    monkeypatch.setattr(ops, "_get_uva_embed_kernel", lambda: _FakeKernel())
+
+    ids_host = torch.tensor([0, 15, -1, 16, -(1 << 60), 1 << 60], dtype=torch.int64)
+    got = ops.pqx_uva_embedding(_FakeAcceleratorTensor(ids_host, dev0), w_uva)
+    assert got.dtype == torch.int16 and got.shape == (6, 33)
+    assert torch.equal(got[0], table[0]) and torch.equal(got[1], table[15])
+    assert torch.equal(got[2:], torch.zeros((4, 33), dtype=torch.int16))
+    assert launch_meta == [((6, 1), 33, 64, 2)]
+
+
 def test_apply_rename_mapper_rejects_duplicate_tensor_destinations(runtime, tmp_path):
     import torch
 

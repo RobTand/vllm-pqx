@@ -1132,8 +1132,11 @@ def test_urtq1_activation_modes_reach_the_plan_and_the_telemetry(runtime, urtq_n
 
     for rows in (1, 8, 9, 256):                                  # short calls run A16, and the counters say so
         assert counts(mixed, rows) == {"urtq1": 1, "urtq1_bf16": 3}
+    assert mixed._has_lowbit_act is True
     assert counts(mixed, 257) == {"urtq1": 1, "urtq1_bf16": 1, "urtq1_int8": 1, "urtq1_nvfp4": 1}
-    assert counts(plan(("bf16",) * 3), 257) == {"urtq1": 1}
+    a16 = plan(("bf16",) * 3)
+    assert a16._has_lowbit_act is False
+    assert counts(a16, 257) == {"urtq1": 1}
     raised = plan(("iu4",) * 3)                                  # a format of the other GPU runs as A16
     assert counts(raised, 257) == {"urtq1": 1, "urtq1_bf16": 3}
 
