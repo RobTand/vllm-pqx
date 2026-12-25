@@ -399,6 +399,21 @@ def test_garbage_collection_waits_for_reads_in_flight(tmp_path):
         os.fstat(fd)
 
 
+@pytest.mark.parametrize("kind", ("table", "source"))
+def test_a_close_never_joins_a_thread(tmp_path, monkeypatch, kind):
+    """The garbage collector can close a reader on a thread that holds the lock that join needs."""
+    path, sha, spec, values, _ = raw_engram(tmp_path)
+    if kind == "table":
+        reader = opened(path, spec, sha)
+        reader.finish(reader.start(torch.arange(4)))
+    else:
+        fd = os.open(path, os.O_RDONLY)
+        reader = tiering.FdPreadRowSource(fd, 0, 4, 60)
+        reader.wait_gather(reader.start_gather(torch.tensor([1, 5]), torch.empty((2, 2), dtype=torch.int16)))
+    monkeypatch.setattr(threading.Thread, "join", lambda *a, **k: pytest.fail("close joins a thread"))
+    reader.close()
+
+
 def test_capture_refuses_reads_and_allows_decode(tmp_path):
     path, sha, spec, data = bf16(tmp_path)
     state = NS(capturing=False)

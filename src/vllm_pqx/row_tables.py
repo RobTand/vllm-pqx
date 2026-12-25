@@ -212,7 +212,7 @@ class _Io:
             self.closed = True
             try:
                 run_all([self.drain, *(lambda s=slab: self.sync(s) for slab in range(len(self.slabs))),
-                         lambda: self.pool and self.pool.shutdown()])
+                         lambda: self.pool and self.pool.shutdown(wait=False)])  # Every read has ended. See FdPreadRowSource.close.
             finally:
                 if any(self.events):
                     self.retire()

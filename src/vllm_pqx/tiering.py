@@ -915,7 +915,9 @@ class FdPreadRowSource:
                 fadvise(self.fd, self.base + lo * self.width, (hi - lo + 1) * self.width, "POSIX_FADV_DONTNEED")
 
     def close(self):
-        run_all([self._gathers.close, lambda: self._pool and self._pool.shutdown(wait=True)])
+        """Every gather has ended before the pool stops, so nothing waits for its threads. A join here could also deadlock: the
+        garbage collector may call this on a thread that holds the lock of Python's thread table, which join needs."""
+        run_all([self._gathers.close, lambda: self._pool and self._pool.shutdown(wait=False)])
 
     def _read(self, rows, view):
         w = self.width
