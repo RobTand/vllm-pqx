@@ -112,6 +112,44 @@ def test_a_replayed_graph_reads_the_new_ids(tmp_path, runtime):
     method.table.close()
 
 
+def test_a_graph_capture_reads_no_token_id(tmp_path, runtime, monkeypatch):
+    """A capture runs the read before any kernel has written the ids. Only a replay has them, at the same addresses."""
+    path, sha, spec, data = bf16(tmp_path)
+    recorded, reads, capturing, full = [], [], [True], [False]
+
+    def between_segments(read):
+        def call(*args):
+            recorded.append(lambda: read(*args))
+            return read(*args)
+        return call
+
+    table = opened(path, spec, sha, capturing=lambda: full[0])
+    start = table.start
+    monkeypatch.setattr(table, "start", lambda rows: reads.append(rows.tolist()) or start(rows))
+    method, layer = streamed(table, between_segments=between_segments, is_capturing=lambda: capturing[0])
+    ids = torch.tensor([2 ** 62, -7, 10 ** 6])
+    out = method.embedding(layer, ids)
+    assert out.shape == (3, spec.dim) and not out.any()
+    for unwritten in ([2 ** 62, -7, 10 ** 6], [4, 9, 7]):  # Old memory can also hold ids of real rows.
+        ids.copy_(torch.tensor(unwritten))
+        out.fill_(1)
+        recorded[0]()
+        assert not out.any() and not reads
+    full[0] = True  # A full graph is refused first, also inside a breakable capture.
+    with pytest.raises(RuntimeError, match="inside a graph capture"):
+        recorded[0]()
+    capturing[0] = full[0] = False
+    for step in ([4, 9, 7], [49, 0, 49]):
+        ids.copy_(torch.tensor(step))
+        recorded[0]()
+        assert torch.equal(out, data[step]) and reads.pop() == step and not reads
+    ids.fill_(2 ** 62)
+    with pytest.raises(ValueError, match="row id out of range"):
+        recorded[0]()
+    assert torch.equal(out, data[[49, 0, 49]])
+    table.close()
+
+
 @pytest.fixture
 def pinned(tmp_path, runtime, monkeypatch):
     """A pinned release with a raw embed_tokens and lm_head. choose() asks the config for the method of embed_tokens."""
@@ -121,8 +159,9 @@ def pinned(tmp_path, runtime, monkeypatch):
     raw = {"embed.weight": ("BF16", [8, 16], data.view(torch.uint8).numpy().tobytes()), "lm_head.weight": ("BF16", [8, 16], bytes(256))}
     (tmp_path / "m").mkdir()
     root = write(tmp_path / "m", dense() | raw, config={"tie_word_embeddings": False})
-    pin, s = seal(root), NS(root=root, data=data, kind="nvme", proofs=[], uma=True, free=90 * GB, eager=True, graphs=None, breakable=False)
-    runtime.module("vllm.compilation.breakable_cudagraph", eager_break_during_capture=lambda read: read)
+    pin, s = seal(root), NS(root=root, data=data, kind="nvme", proofs=[], uma=True, free=90 * GB, eager=True, graphs=None, breakable=False, capturing=False)
+    runtime.module("vllm.compilation.breakable_cudagraph", eager_break_during_capture=lambda read: read,
+                   BreakableCUDAGraphCapture=NS(is_active=lambda: s.capturing))
     runtime.module("vllm.config", get_current_vllm_config=lambda: NS(
         load_config=NS(load_format="pqx"), model_config=NS(enforce_eager=s.eager),
         compilation_config=NS(cudagraph_mode=s.graphs, use_breakable_cudagraph=s.breakable)))
@@ -146,6 +185,9 @@ def test_explicit_embed_tiers(pinned, tmp_path, monkeypatch):
     cfg, m = pinned.choose("nvme")
     assert torch.equal(m.embedding(None, torch.tensor([5, 0, 5])), pinned.data[[5, 0, 5]])
     assert cfg._embed_placement_decision.mode == "nvme" and not pinned.proofs and m.table._io.inline == 4
+    pinned.capturing = True  # The method asks vLLM's own capture.
+    assert not m.embedding(None, torch.tensor([2 ** 62])).any()
+    pinned.capturing = False
     with pytest.raises(ValueError, match="needs PQX_RELEASE_SHA256"):
         pinned.choose("nvme", pinned=False)
     with pytest.raises(ValueError, match="tier rdma is required, but the file is served by nvme"):

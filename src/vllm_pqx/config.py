@@ -271,13 +271,14 @@ class _HostRamEmbeddingMethod:
 
 class _StreamedEmbeddingMethod:
     """Read the embed_tokens rows of each step from the file. No row stays between two steps, so a step can never use old
-    ones. In a breakable graph the read runs between the segments. A full graph is refused. With TP, vLLM passes ids of
-    this rank's vocabulary shard, then masks the other ranks' tokens and reduces."""
+    ones. In a breakable graph the read runs between the segments: a capture only records it, and each replay reads. A
+    full graph is refused. With TP, vLLM passes ids of this rank's vocabulary shard, then masks the other ranks' tokens
+    and reduces."""
 
     requires_device_loading = False
 
-    def __init__(self, table, between_segments=lambda read: read):
-        self.table, self.first, self._read = table, 0, between_segments(self._read)
+    def __init__(self, table, between_segments=lambda read: read, is_capturing=lambda: False):
+        self.table, self.first, self._is_capturing, self._read = table, 0, is_capturing, between_segments(self._read)
 
     def create_weights(self, layer, input_size_per_partition, output_partition_sizes, input_size, output_size,
                        params_dtype, **extra_weight_attrs):
@@ -296,6 +297,9 @@ class _StreamedEmbeddingMethod:
 
     def _read(self, ids, out):
         self.table.refuse_capture()  # Before the copy to the host, which a capture cannot contain.
+        if self._is_capturing():  # The capture recorded the kernels that write the ids and did not run them: no id exists yet.
+            out.zero_()
+            return
         allowed = nullcontext
         if ids.is_cuda:
             from vllm.utils.gpu_sync_debug import gpu_sync_allowed as allowed
@@ -326,7 +330,7 @@ def _embed_path(cfg, leaf, mode):
 
 def _streamed_embedding(cfg, leaf, prefix, mode):
     """embed_tokens from a verified copy of its shard on the storage kind that mode names. Nothing else is accepted."""
-    from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture, eager_break_during_capture
 
     from .row_tables import OpenTable, RowTable, TableSpec
 
@@ -342,7 +346,7 @@ def _streamed_embedding(cfg, leaf, prefix, mode):
         ext = None  # The reads then use Python threads, which RowTable refuses on a GPU.
     table = OpenTable(path, TableSpec(leaf.raw_name, rows, dim, "bf16"), cfg.release.digest(name), mode)
     return _StreamedEmbeddingMethod(RowTable(table, device=device, ext=ext, inline_rows=EMBED_INLINE_ROWS[mode]),
-                                     eager_break_during_capture)
+                                     eager_break_during_capture, BreakableCUDAGraphCapture.is_active)
 
 
 def host_steps_can_run(vllm_config):
