@@ -4,7 +4,7 @@
 
 vLLM builds, loads and runs the registered model class from a small release with the released names and 40 layers. One rank,
 two pipeline stages, two tensor ranks and two expert ranks run as processes that talk over gloo. Only what needs a GPU is
-replaced: streams, the device generation, the gate and routing kernels, the tokenizer files, and the plans of pqx_ext."""
+replaced: streams, the device generation, the gate and routing kernels, the tokenizer files, and pqx_ext."""
 
 import json
 import os
@@ -19,12 +19,14 @@ import torch
 
 import _dsv41
 import _native
-import _oracle
 
 BF16 = torch.bfloat16
 REFERENCE, PARTIAL = "moe_reference_boundaries", "moe_tp_fp32_partial"
-# name -> (token, tensor parallel size, pipeline parallel size, expert parallel)
-TOPOLOGIES = {"tp1": (REFERENCE, 1, 1, False), "pp2": (REFERENCE, 1, 2, False), "ep2": (REFERENCE, 2, 1, True), "tp2": (PARTIAL, 2, 1, False)}
+# name of a release -> what it differs in from the released layout. A ring release declares its Engram tables in the config.
+RELEASES = {"raw": {}, "ring": {"rings": True}, "ring partial": {"rings": True, "boundary": PARTIAL}, "headless": {"head": False}}
+# name -> (release, tensor parallel size, pipeline parallel size, expert parallel, tier of embed_tokens)
+TOPOLOGIES = {"tp1": ("raw", 1, 1, False, "resident"), "pp2": ("ring", 1, 2, False, "nvme"), "ep2": ("raw", 2, 1, True, "nvme"),
+              "tp2": ("ring partial", 2, 1, False, "nvme")}
 results, HERE = {}, Path(__file__)
 
 
@@ -157,7 +159,8 @@ def one_rank(root, name, rank, out):
     from vllm.forward_context import set_forward_context
     from vllm.model_executor.models.registry import ModelRegistry
 
-    token, tp, pp, ep = TOPOLOGIES[name]
+    kind, tp, pp, ep, tier = TOPOLOGIES[name]
+    partial, os.environ["PQX_EMBED_MODE"] = RELEASES[kind].get("boundary") == PARTIAL, tier
     stand_ins()
     config = engine(root, tp=tp, pp=pp, ep=ep)
     connect(config, rank, tp * pp, 29540 + list(TOPOLOGIES).index(name), tp, pp)
@@ -177,7 +180,7 @@ def one_rank(root, name, rank, out):
     # The expert sums, through vLLM's router, runner and shared expert.
     with set_current_vllm_config(config), set_forward_context(None, config, num_tokens=len(x)):
         got = text.model.layers[layers[3]].ffn(x, torch.zeros(len(x), dtype=torch.long))
-    want = reference_moe(t, layers[3], x, token == PARTIAL)
+    want = reference_moe(t, layers[3], x, partial)
     found["same"]["experts"] = same(got, want)
     assert got.dtype == BF16 and (got == want).float().mean() > (0.999 if tp == 1 else 0.97), found["same"]
     assert (got.float() - want.float()).abs().max() <= want.float().abs().max() / 128  # One BF16 step at the largest value.
@@ -193,11 +196,18 @@ def one_rank(root, name, rank, out):
     else:
         assert type(text.lm_head).__name__ == "PPMissingLayer" and "language_model.lm_head" in cfg._stage_leaves
 
+    # Token embeddings: from the file or resident, over the vocabulary shards.
+    if stage == 0:
+        ids = torch.tensor([0, 255, 127, 128, 0, 9])
+        assert text.model.embed_tokens.weight.numel() == (0 if tier == "nvme" else 256 * 128 // tp)
+        assert torch.equal(model.embed_input_ids(ids.clone()), t["embed.weight"][ids])
+
     # Engram rows of this rank's heads, a step that dies between the two callbacks, and a step of the same length after it.
     engrams = {i: text.model.layers[i].engram for i in layers if text.model.layers[i].engram is not None}
     assert list(engrams) == ([1, 14] if stage == 0 else []) and not any(list(e.embed_tokens.parameters()) for e in engrams.values())
     for i, engram in engrams.items():
         table = engram.embed_tokens
+        table.source.table.ext = SimpleNamespace(ngram_dequant=_dsv41.ring_dequant)
         sizes = text.model.engram_layout.primes[engram.layer_hash_index]
         sizes, offsets = [p for order in sizes for p in order], text.model.engram_layout.offsets[engram.layer_hash_index]
         g = torch.Generator().manual_seed(i)
@@ -223,9 +233,8 @@ def one_rank(root, name, rank, out):
         refused("has no request for 4 tokens", lambda: engram._ready_rows(4))
         engram.prepare_embeddings(ids[1])
         rows = engram._ready_rows(4)
-        planes = _dsv41.table_planes(root, i)
-        first, count = table.head_start, table.part_n_hash_cols
-        want = [[_oracle.engram_row(planes[0][r].tolist(), planes[1][r].tolist()) for r in row[first:first + count]] for row in ids[1].tolist()]
+        row, first = _dsv41.table_row(root, i), table.head_start
+        want = [[row(r, h) for h, r in enumerate(line) if first <= h < first + table.part_n_hash_cols] for line in ids[1].tolist()]
         assert rows.tolist() == want, i
     found["engram_heads"] = {i: [e.embed_tokens.head_start, e.embed_tokens.part_n_hash_cols] for i, e in engrams.items()}
     state = model.get_model_state_cls()
@@ -256,7 +265,6 @@ def refusals(root, headless, out):
         with set_default_torch_dtype(BF16):
             return initialize_model(config, model_class=kind)
 
-
     host(True)
     found["no memory limit"] = refused("--gpu-memory-utilization below 1.0", lambda: build(engine(root, share=None)))
     found["memory limit of 1"] = refused("--gpu-memory-utilization below 1.0", lambda: build(engine(root, share=1.0)))
@@ -276,6 +284,15 @@ def refusals(root, headless, out):
     bias = engine(root)
     bias.model_config.hf_config.vision_n_layers = 2
     assert build(bias).language_model.model.layers[0].ffn.gate.bias_vl is None  # No bias_vl in the artifact, so none in the model.
+    copy = root.parent / "copy" / "engram"  # Another copy of the release may serve the rows, but only with the same bytes.
+    copy.mkdir(parents=True)
+    for layer in (1, 14):
+        blob = bytearray((root / f"engram/L{layer}.safetensors").read_bytes())
+        blob[-1] ^= layer // 14
+        (copy / f"L{layer}.safetensors").write_bytes(blob)
+    os.environ["PQX_NVME_ROOT"] = str(copy.parent)
+    found["changed table"] = refused("layers.14.engram.embed: file sha256 differs", lambda: build(engine(root)))
+    del os.environ["PQX_NVME_ROOT"]
     lost = engine(root)
     files = lost.quant_config.release.digests
     files.pop("engram/L14.safetensors")
@@ -309,7 +326,7 @@ def parent(config_path, out):
     text = _dsv41.text_config(released)
     base, env, children = Path(tempfile.mkdtemp()), dict(os.environ), {}
     pins = {}
-    for name, options in ((REFERENCE, {}), (PARTIAL, {"boundary": PARTIAL}), ("headless", {"head": False})):
+    for name, options in RELEASES.items():
         (base / name).mkdir()
         pins[name] = _dsv41.release(base / name, text, **options)
         (base / name / "PIN").write_text(pins[name])
@@ -318,10 +335,10 @@ def parent(config_path, out):
         with open(out / f"{tag}.log", "w") as log:
             children[tag] = subprocess.Popen([sys.executable, "-B", str(HERE), *map(str, args)], stdout=log, stderr=log, env=env | {"PQX_RELEASE_SHA256": pins[root]})
 
-    for name, (token, tp, pp, _) in TOPOLOGIES.items():
+    for name, (kind, tp, pp, *_) in TOPOLOGIES.items():
         for rank in range(tp * pp):
-            start(f"{name}-{rank}", token, "--rank", base / token, name, rank, out / f"{name}-{rank}.json")
-    start("refusals", REFERENCE, "--refusals", base / REFERENCE, base / "headless", out / "refusals.json")
+            start(f"{name}-{rank}", kind, "--rank", base / kind, name, rank, out / f"{name}-{rank}.json")
+    start("refusals", "raw", "--refusals", base / "raw", base / "headless", out / "refusals.json")
 
     @check
     def registered_classes():

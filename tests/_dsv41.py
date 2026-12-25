@@ -2,10 +2,13 @@
 Engram tables in files of their own."""
 
 import hashlib
+import json
+import struct
 
 import torch
 
-from _checkpoint import shard
+import _oracle
+from _checkpoint import QCFG, descriptors, shard
 from _urtq1 import checkpoint, descriptor
 from vllm_pqx.dsv41 import auxiliary_groups
 from vllm_pqx.dsv41_tables import table_specs
@@ -87,21 +90,49 @@ def body(text, *, head=True, bias_vl=False, content=None):
     return data, rates
 
 
-def release(root, text, *, boundary="moe_reference_boundaries", tables=True, seal=True, config=None, **kwargs):
-    """Write the release and return the digest that pins it."""
+def raw_table(spec, g):
+    """The value and scale planes of the source checkpoint."""
+    values = torch.randint(0, 127, (spec.rows, spec.dim), dtype=torch.uint8, generator=g)
+    scales = torch.randint(110, 130, (spec.rows, spec.dim // 32), dtype=torch.uint8, generator=g)
+    return {f"{spec.owner}.weight": ("F8_E4M3", [*values.shape], values.numpy().tobytes()), f"{spec.owner}.scale": ("F8_E8M0", [*scales.shape], scales.numpy().tobytes())}, None
+
+
+def ring_table(spec, g):
+    """A strict ring sidecar in two shards, with one bias for each hash head."""
+    rows = torch.randint(-32768, 32768, (spec.rows, 1 + spec.dim * spec.k // 16), dtype=torch.int16, generator=g)
+    rows[:, 0] = (torch.rand(spec.rows, generator=g) * 0.2 + 0.01).half().view(torch.int16)
+    size = -(-spec.rows // 2)
+    data = {f"{spec.owner}.shard_{i}.trellis": raw(part) for i, part in enumerate(rows.split(size))}
+    data[f"{spec.owner}.head_bias"] = raw((torch.randn(spec.heads, spec.dim, generator=g) * 0.1).half())
+    data |= {f"{spec.owner}.{name}": ("I64", [len(v)], torch.tensor(v).numpy().tobytes()) for name, v in spec.companions.items()}
+    return data, dict(format="pqx_ngram_trellis", version="1", codebook="mul1", source="", K=str(spec.k), row_dim=str(spec.dim), rows=str(spec.rows), shard_rows=str(size))
+
+
+def ring_dequant(packed, k, heads, aux, out, rotate):
+    """pqx_ext.ngram_dequant on the CPU: row i uses row i % len(aux) of the bias."""
+    assert heads is None and rotate is False and packed.dtype == torch.int16
+    out.copy_(torch.stack([torch.from_numpy(_oracle.ring_row(row.numpy(), k, aux[i % len(aux)].numpy())) for i, row in enumerate(packed)]))
+
+
+def release(root, text, *, boundary="moe_reference_boundaries", rings=False, **kwargs):
+    """Write the release and return the digest that pins it. rings declares the tables in the config, else they are raw files."""
     data, rates = body(text, **kwargs)
-    checkpoint(root, data, rates, tokens=("per_expert_mixed_k", *((boundary,) if boundary else ())), index=True,
+    g = torch.Generator().manual_seed(5)
+    tables = {f"engram/{name}.safetensors": (ring_table if rings else raw_table)(spec, g)
+              for name, spec in table_specs(text, engram_k=4 if rings else None).items() if name != "embed"}
+    checkpoint(root, data, rates, tokens=("per_expert_mixed_k", *((boundary,) if boundary else ())), index=True, changes=dict(ngram_sidecars=[*tables]) if rings else None,
                config=dict(architectures=["DeepseekV41ForCausalLM"], model_type="deepseek_v41", dtype="bfloat16", tie_word_embeddings=False,
-                           text_config=text | dict(tie_word_embeddings=False), vision_config={}, **(config or {})))
-    if tables:
-        (root / "engram").mkdir()
-        g = torch.Generator().manual_seed(5)
-        for name, spec in table_specs(text, engram_k=None).items():
-            if name != "embed":
-                values, scales = torch.randint(0, 127, (spec.rows, spec.dim), dtype=torch.uint8, generator=g), torch.randint(110, 130, (spec.rows, spec.dim // 32), dtype=torch.uint8, generator=g)
-                shard(root / f"engram/{name}.safetensors", {f"{spec.owner}.weight": ("F8_E4M3", [*values.shape], values.numpy().tobytes()),
-                                                            f"{spec.owner}.scale": ("F8_E8M0", [*scales.shape], scales.numpy().tobytes())})
-    return pin(root) if seal else None
+                           text_config=text | dict(tie_word_embeddings=False), vision_config={}))
+    (root / "engram").mkdir()
+    for file, (table, meta) in tables.items():
+        shard(root / file, table, (lambda head, meta=meta: head.update(__metadata__=meta)) if meta else None)
+    if rings:
+        path = root / QCFG
+        config = json.loads(path.read_text())
+        for table, _ in tables.values():
+            config["tensor_storage"] |= descriptors(table)
+        path.write_text(json.dumps(config))
+    return pin(root)
 
 
 def pin(root):
@@ -111,16 +142,18 @@ def pin(root):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def table_planes(root, layer):
-    """The value and scale bytes of a raw table, read with no code of the reader."""
-    import json
-    import struct
-
+def table_row(root, layer):
+    """row(row ID, hash head) -> the BF16 values, read and decoded with no code of the reader."""
     blob = (root / f"engram/L{layer}.safetensors").read_bytes()
     n, = struct.unpack("<Q", blob[:8])
-    out = []
-    for name in ("weight", "scale"):
-        d = json.loads(blob[8:8 + n])[f"layers.{layer}.engram.embed.{name}"]
-        a, b = d["data_offsets"]
-        out.append(torch.frombuffer(bytearray(blob[8 + n + a:8 + n + b]), dtype=torch.uint8).view(d["shape"]))
-    return out
+    planes = {name.split(".embed.")[-1].split(".embed_tokens.")[-1]: (d, blob[8 + n + d["data_offsets"][0]:8 + n + d["data_offsets"][1]])
+              for name, d in json.loads(blob[8:8 + n]).items() if name != "__metadata__"}
+    if "weight" in planes:
+        (w, values), (s, scales) = planes["weight"], planes["scale"]
+        return lambda r, head: _oracle.engram_row(values[r * w["shape"][1]:(r + 1) * w["shape"][1]], scales[r * s["shape"][1]:(r + 1) * s["shape"][1]])
+    width = planes["shard_0.trellis"][0]["shape"][1]
+    rows = torch.frombuffer(bytearray(planes["shard_0.trellis"][1] + planes["shard_1.trellis"][1]), dtype=torch.int16).view(-1, width)
+    d, bias = planes["head_bias"]
+    bias = torch.frombuffer(bytearray(bias), dtype=torch.half).view(d["shape"])
+    k = 16 * (width - 1) // d["shape"][1]
+    return lambda r, head: torch.from_numpy(_oracle.ring_row(rows[r].numpy(), k, bias[head].numpy())).to(torch.bfloat16).tolist()

@@ -137,10 +137,9 @@ def open_engram(cfg, text, layers):
     local, tier = [n for n in text["engram_layer_ids"] if n in layers], parse_engram_mode(os.environ.get(ENGRAM_MODE_ENV))
     if not local:
         return {}
-    try:
+    device, ext = torch.get_default_device(), None
+    if device.type == "cuda":
         import pqx_ext as ext
-    except ImportError:
-        ext = None  # RowTable refuses to serve a GPU without it.
     root = os.environ.get(RDMA_ROOT_ENV if tier == "rdma" else NVME_ROOT_ENV) or cfg.release.root
     rings = {table.prefix: table.k for table in cfg.checkpoint.sidecar_specs}
     specs, files, digests = {}, {}, {}
@@ -149,7 +148,7 @@ def open_engram(cfg, text, layers):
         name = cfg.checkpoint.sidecar_files.get(owner, f"engram/L{layer}.safetensors")
         specs[layer] = table_specs(text, engram_k=rings.get(owner))[f"L{layer}"]
         files[layer], digests[layer] = os.path.join(root, name), cfg.release.digest(name)
-    tables = open_tables(specs, files, digests, tier=tier, device=torch.get_default_device(), ext=ext)
+    tables = open_tables(specs, files, digests, tier=tier, device=device, ext=ext)
     return {(source := FileRowSource(table, layer)).owner: source for layer, table in tables.items()}
 
 

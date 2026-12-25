@@ -12,6 +12,7 @@ import pytest
 import torch
 
 import _oracle
+from _dsv41 import ring_dequant
 from vllm_pqx import dsv41_tables, row_tables as rt, tiering
 
 DTYPE = {"BF16": 2, "F8_E4M3": 1, "F8_E8M0": 1, "I16": 2, "F16": 2, "I64": 8}
@@ -537,19 +538,13 @@ def by_oracle(rows, bias, heads, k):
     return torch.from_numpy(np.stack([_oracle.ring_row(rows[r].numpy(), k, bias[h].numpy()) for r, h in heads]))
 
 
-def dequant(packed, k, heads, aux, out, rotate):
-    """pqx_ext.ngram_dequant on the CPU: row i uses row i % len(aux) of the bias."""
-    assert heads is None and rotate is False and packed.dtype == torch.int16
-    out.copy_(by_oracle(packed, aux, [(i, i % len(aux)) for i in range(len(packed))], k))
-
-
 @pytest.mark.parametrize("shards", (1, 3))
 @pytest.mark.parametrize("ranks", (1, 2))
 def test_a_ring_sidecar_serves_the_heads_of_each_rank(tmp_path, shards, ranks):
     spec = ring_spec()
     path, sha, rows, bias = ring_file(tmp_path, spec, shards)
     table = opened(path, spec, sha)
-    table.ext = NS(ngram_dequant=dequant)
+    table.ext = NS(ngram_dequant=ring_dequant)
     offsets, sizes = spec.companions["head_offsets"], spec.companions["head_vocab_sizes"]
     g = torch.Generator().manual_seed(4)
     ids = torch.stack([o + torch.randint(0, n, (5,), generator=g) for o, n in zip(offsets, sizes)], 1)
