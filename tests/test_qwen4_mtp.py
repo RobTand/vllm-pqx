@@ -13,7 +13,7 @@ from _checkpoint import INDEX, MODEL, QCFG, dense, descriptors, shard
 from _qwen4 import SMALL_TEXT_CONFIG, fake_ngram_ext, write_native_qwen4_checkpoint
 from test_qwen4_model import _install_fake_qwen4_backend
 from vllm_pqx import qwen4_model as qm
-from vllm_pqx import qwen4_tiering as tiering
+from vllm_pqx import tiering
 from vllm_pqx import spec, stacked_linear
 from vllm_pqx.spec_ext import URTQ1_WEIGHT
 

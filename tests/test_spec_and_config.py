@@ -2011,7 +2011,7 @@ def test_stripped_excluded_component_mapped_skipped_and_unknown_still_fails(runt
 def test_generic_host_ram_embedding_discrete_vs_uma(runtime, tmp_path, monkeypatch):
     import torch
     import vllm_pqx.config as cfg_mod
-    from vllm_pqx.qwen4_tiering import HostTopology
+    from vllm_pqx.tiering import HostTopology
 
     emb_key = "model.embed_tokens.weight"
     root = write(tmp_path, dense() | {emb_key: ("BF16", [8, 16], bytes(8 * 16 * 2))})
@@ -2826,7 +2826,7 @@ def test_config_embed_mode_auto_placement_discrete_vs_uma_and_tied(runtime, tmp_
     """Non-Qwen4 PQX_EMBED_MODE=auto offloads embed_tokens to UVA host_ram on tight discrete GPUs
     while staying resident on UMA, roomy discrete GPUs, TP-sharded roomy ranks, tied heads, and explicit resident."""
     import vllm_pqx.config as cfg_mod
-    from vllm_pqx.qwen4_tiering import HostTopology
+    from vllm_pqx.tiering import HostTopology
 
     GB = 1 << 30
     emb_key = "model.embed_tokens.weight"

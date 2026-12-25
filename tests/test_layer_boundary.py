@@ -64,7 +64,7 @@ class Block:
         assert name.split('.')[0] not in {blocked!r}, name
 sys.meta_path.insert(0, Block())
 import vllm_pqx
-from vllm_pqx import stacked_linear, _runtime, spec_ext, tp_spans, spec, runtime_contract, delegate, ring, qwen4_tiering
+from vllm_pqx import stacked_linear, _runtime, spec_ext, tp_spans, spec, runtime_contract, delegate, ring, tiering
 assert callable(vllm_pqx.register)
 assert not {blocked!r}.intersection(sys.modules)
 """

@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from _qwen4 import SMALL_TEXT_CONFIG, write_ple_sidecar
-from vllm_pqx import qwen4_ple, qwen4_tiering as tiering
+from vllm_pqx import qwen4_ple, tiering
 
 GB = 1 << 30
 

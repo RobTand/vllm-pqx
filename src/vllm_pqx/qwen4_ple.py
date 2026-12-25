@@ -13,7 +13,7 @@ import torch
 from torch import nn
 
 from . import ops, ring
-from .qwen4_tiering import (
+from .tiering import (
     PLE_SOURCE_ENV,
     FdPreadRowSource,
     PinnedRamRowSource,

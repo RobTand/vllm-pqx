@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from _qwen4 import SMALL_TEXT_CONFIG, fake_ngram_ext, write_ple_sidecar
-from vllm_pqx import qwen4_ple as ple, qwen4_tiering as tiering, ring
+from vllm_pqx import qwen4_ple as ple, tiering, ring
 
 GB = 1 << 30
 

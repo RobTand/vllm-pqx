@@ -18,7 +18,7 @@ from . import ops, ring
 from .delegate import NativeDelegationRegistry, _stock_config, declared_activation_bits
 from .linear import PqxLinearMethod
 from .native_dispatch import detect_hardware_profile, plan_native_dispatch
-from .qwen4_tiering import (EMBED_MODE_ENV, detect_host_topology, parse_embed_mode,
+from .tiering import (EMBED_MODE_ENV, detect_host_topology, parse_embed_mode,
                             select_embed_placement)
 from .spec import (component_names, in_component, load_and_validate_checkpoint, mapped_tensor_key,
                    register_auxiliary_group, validate_raw_quant_config)

@@ -26,7 +26,7 @@ from .qwen4_ple import (
     read_and_validate_ple_companions,
     resolve_ple_sidecar_binding,
 )
-from .qwen4_tiering import (
+from .tiering import (
     ALLOW_CUDAGRAPH_ENV,
     EMBED_MODE_ENV,
     PLE_MODE_ENV,

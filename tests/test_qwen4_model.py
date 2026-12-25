@@ -14,7 +14,7 @@ from torch import nn
 from _checkpoint import MODEL
 from _qwen4 import SMALL_TEXT_CONFIG, fake_ngram_ext, write_native_qwen4_checkpoint
 import vllm_pqx
-from vllm_pqx import qwen4_model as qm, qwen4_ple as ple, qwen4_tiering as tiering, spec, stacked_linear
+from vllm_pqx import qwen4_model as qm, qwen4_ple as ple, tiering, spec, stacked_linear
 
 GB = 1 << 30
 
@@ -584,7 +584,7 @@ def test_qwen4_host_ram_defers_uva_canary_until_post_load_and_refuses_cpu_ids_in
 
 
 def test_qwen4_uva_ple_graph_gates_amd_bypass_and_trusted_input_validation(runtime, monkeypatch, tmp_path):
-    from vllm_pqx import ops, qwen4_ple as ple, qwen4_tiering as tiering
+    from vllm_pqx import ops, qwen4_ple as ple, tiering
 
     monkeypatch.setattr(spec, "_AUXILIARY_GROUPS", {})
     monkeypatch.setattr(stacked_linear, "_REGISTRY", {})
