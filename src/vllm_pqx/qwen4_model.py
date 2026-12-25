@@ -411,7 +411,11 @@ class StreamingNGramMixin:
         return out
 
     def _validate_trusted_ngram_inputs(self, input_ids, query_start_loc, ngram_context, table):
-        """Zero-sync host-metadata validation of inputs and bound companions before trusted internal UVA PLE gather."""
+        """Validate step inputs and bound companions before trusted internal UVA PLE gather.
+
+        Runs zero-sync host-metadata validation during torch.compile and CUDA/HIP graph capture, and verifies
+        exact query_start_loc boundaries and public companion values on eager non-capturing calls.
+        """
         exec_dev = table.head_bias.device
         require(
             isinstance(input_ids, torch.Tensor)

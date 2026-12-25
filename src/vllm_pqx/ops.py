@@ -198,7 +198,8 @@ def _uva_embedding_fake(
             require(
                 weight.device.type == "cpu"
                 and tuple(weight.shape) == entry.key[1]
-                and weight.dtype == entry.key[2],
+                and weight.dtype == entry.key[2]
+                and weight.is_contiguous(),
                 "host_ram embed_tokens supplied weight metadata mismatch",
             )
     return ids.new_empty((*ids.shape, w_uva.shape[1]), dtype=w_uva.dtype)
@@ -217,8 +218,12 @@ def _verify_uva_call(binding_id: str, w_uva: Tensor, weight: Optional[Tensor] = 
     )
     if weight is not None:
         require(
-            not weight.is_meta and weight.device.type == "cpu",
-            "host_ram embed_tokens supplied weight must be a materialized CPU tensor",
+            not weight.is_meta
+            and weight.device.type == "cpu"
+            and weight.is_contiguous()
+            and not weight.is_neg()
+            and not weight.is_conj(),
+            "host_ram embed_tokens supplied weight must be a materialized contiguous CPU tensor",
         )
         cur_key, cur_storage = _uva_cache_key(weight, entry.key[6])
         require(
@@ -354,6 +359,7 @@ def _uva_cache_key(weight: Tensor, dev: torch.device):
         int(weight.storage_offset()),
         int(storage.data_ptr()),
         dev,
+        tuple(weight.stride()),
     ), storage
 
 

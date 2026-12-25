@@ -2452,6 +2452,52 @@ def test_host_ram_embedding_torch_compile_fullgraph_and_swap_rejection(runtime, 
         lib._destroy()
 
 
+def test_uva_verify_call_rejects_transposed_and_lazy_neg_views(runtime, monkeypatch):
+    import torch
+    from vllm_pqx import ops
+
+    w = torch.arange(8 * 64, dtype=torch.bfloat16).reshape(8, 64).contiguous()
+    transposed = w.view(64, 8).t()
+    assert transposed.data_ptr() == w.data_ptr() and transposed.shape == w.shape and not transposed.is_contiguous()
+    neg_view = torch._neg_view(w)
+    assert neg_view.is_neg() and neg_view.data_ptr() == w.data_ptr() and neg_view.is_contiguous()
+
+    dev = torch.device("cpu")
+    key, storage = ops._uva_cache_key(w, dev)
+    assert ops._uva_cache_key(transposed, dev)[0] != key
+    bid = f"uva:{next(ops._UVA_BINDING_COUNTER)}"
+    owner = torch.nn.Module()
+    entry = ops._UvaCacheEntry(
+        key=key,
+        view=w.detach().clone(),
+        detached=w.detach(),
+        storage=storage,
+        storage_cdata=getattr(storage, "_cdata", None),
+        param_ref=ops.weakref.ref(w),
+        owner_ref=ops.weakref.ref(owner),
+        weight_attr=None,
+        binding_id=bid,
+        frozen=True,
+    )
+    owner._pqx_uva_weight_cache = entry
+    ops._register_uva_binding(entry)
+    ids = torch.tensor([0, 3, 7], dtype=torch.int64)
+    try:
+        ops._verify_uva_call(bid, entry.view, w)
+        with pytest.raises(ValueError, match="contiguous CPU tensor"):
+            ops._verify_uva_call(bid, entry.view, transposed)
+        with pytest.raises(ValueError, match="contiguous CPU tensor"):
+            ops.pqx_uva_embedding(ids, entry.view, bid, transposed)
+        with pytest.raises(ValueError, match="contiguous CPU tensor"):
+            ops._verify_uva_call(bid, entry.view, neg_view)
+        with pytest.raises(ValueError, match="contiguous CPU tensor"):
+            ops.pqx_uva_embedding(ids, entry.view, bid, neg_view)
+        with pytest.raises(ValueError, match="metadata mismatch"):
+            ops._uva_embedding_fake(ids, entry.view, bid, transposed)
+    finally:
+        ops.invalidate_host_ram_uva_view(owner, allow_frozen=True)
+
+
 def test_pqx_uva_embedding_normalizes_lazy_neg_view_ids(monkeypatch):
     import torch
     from vllm_pqx import ops

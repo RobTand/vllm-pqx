@@ -329,10 +329,10 @@ def select_ple_placement(topology: HostTopology, *, ple_bytes: int, body_bytes: 
                                     topology=topology, requested_source=source)
     host_avail = max(0, topology.host_free_bytes - safety_margin_bytes)
     can_pin_whole = source not in ("file", "rdma") and host_avail >= pinned_alloc_bytes
-    cache = host_avail > 0 and source not in ("file", "rdma")
-    size = min(ple_bytes, host_avail) if cache else 0
     transport = pick_transport(can_pin_whole)
-    if source == "auto" and cache and not can_pin_whole and transport != "pinned_host":
+    cache = transport == "pinned_host"
+    size = ple_bytes if cache else 0
+    if source == "auto" and host_avail > 0 and not can_pin_whole and transport != "pinned_host":
         reason += (f"; pinned_host skipped (needs {pinned_alloc_bytes} B power-of-2 slab "
                    f"for {ple_bytes} B PLE, host headroom {host_avail} B)")
     return PlePlacementDecision("streaming", tier(transport), ladder, cache, size, source != "file", chunk_rows, False,

@@ -477,3 +477,109 @@ def test_uva_pinned_ple_discrete_bind_bounds_dedup_compile_and_teardown(runtime,
         ("host_emptyCache", True),  # Pinned table refcount hit 0 BEFORE _host_emptyCache() in GC finalizer!
     ]
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+
+def test_uva_pinned_ple_resolves_cuda_device_and_closes_on_sync_error(monkeypatch, tmp_path):
+    import weakref as _weakref
+    from vllm_pqx import ops
+
+    sidecar = tmp_path / "ngram_embedding.safetensors"
+    write_ple_sidecar(sidecar, SMALL_TEXT_CONFIG, k=4)
+    layout = ple.read_and_validate_ple_companions(sidecar, SMALL_TEXT_CONFIG)
+    ext = fake_ngram_ext()
+    discrete = tiering.HostTopology(False, 2 * GB, 32 * GB)
+    decision = tiering.select_ple_placement(discrete, ple_bytes=layout.spec.rows * layout.row_bytes,
+                                            mode="streaming", ple_source="pinned_ram")
+
+    class _FakePinnedTable(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data):
+            return torch.Tensor._make_subclass(cls, data, require_grad=False)
+
+        def is_pinned(self, device=None):
+            return True
+
+    class _FakeCudaView(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data, dev):
+            obj = torch.Tensor._make_subclass(cls, data, require_grad=False)
+            obj._fake_dev = dev
+            return obj
+
+        @property
+        def device(self):
+            return self._fake_dev
+
+        @property
+        def is_cuda(self):
+            return True
+
+    class _CpuBiasPle(ple.PqxPleRingEmbedding):
+        def _bind_companions(self, ple_embedding, dev):
+            return super()._bind_companions(ple_embedding, torch.device("cpu"))
+
+    resolved_dev = torch.device("cuda", 1)
+    orig_empty = torch.empty
+
+    def _cpu_empty_for_packed(size, *, dtype=None, device=None, **kwargs):
+        if device is not None and torch.device(device).type == "cuda":
+            return orig_empty(size, dtype=dtype, device="cpu", **kwargs)
+        return orig_empty(size, dtype=dtype, device=device, **kwargs)
+
+    def _fake_bind_resolved(owner, weight, target_device, *, freeze=False, weight_attr=None):
+        key, storage = ops._uva_cache_key(weight, resolved_dev)
+        bid_r = f"uva:{next(ops._UVA_BINDING_COUNTER)}"
+        view_r = _FakeCudaView(weight.detach().clone(), resolved_dev)
+        entry_r = ops._UvaCacheEntry(
+            key=key,
+            view=view_r,
+            detached=weight.detach(),
+            storage=storage,
+            storage_cdata=getattr(storage, "_cdata", None),
+            param_ref=ops.weakref.ref(weight),
+            owner_ref=ops.weakref.ref(owner),
+            weight_attr=weight_attr,
+            binding_id=bid_r,
+            frozen=True,
+        )
+        owner._pqx_uva_weight_cache = entry_r
+        ops._register_uva_binding(entry_r)
+        return view_r
+
+    monkeypatch.setattr(torch, "empty", _cpu_empty_for_packed)
+    monkeypatch.setattr(ops, "register_custom_ops", lambda: None)
+    monkeypatch.setattr(ops, "_capturing_device", lambda dev: False)
+    monkeypatch.setattr(ops, "ensure_host_ram_uva_view", _fake_bind_resolved)
+
+    src_res = tiering.PinnedRamRowSource.from_sidecar(sidecar, layout, discrete, pin_memory=False)
+    src_res.table = _FakePinnedTable(src_res.table)
+    res_tbl_ref = _weakref.ref(src_res.table)
+    res_tbl = _CpuBiasPle(layout, out_dtype=torch.bfloat16, ext=ext)
+    res_tbl.bind_streaming_sidecar(sidecar, placement=decision, device="cuda", row_source=src_res)
+    res_tbl._owns_source = True
+    res_tbl._state.owns_source = True
+    assert res_tbl._state.uva_device == resolved_dev and res_tbl._state.uva_device.index == 1
+
+    res_bid = res_tbl._uva_binding_id
+    sync_err_events = []
+
+    def _fail_sync(d=None):
+        sync_err_events.append(("sync_fail", d))
+        raise RuntimeError("simulated sticky CUDA sync failure")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", _fail_sync)
+    monkeypatch.setattr(
+        torch._C,
+        "_host_emptyCache",
+        lambda: sync_err_events.append(("host_emptyCache", res_tbl_ref() is None)),
+        raising=False,
+    )
+    with pytest.raises(RuntimeError, match="simulated sticky CUDA sync failure"):
+        res_tbl.close()
+    assert res_bid not in ops._UVA_BINDING_REGISTRY
+    assert src_res.table is None and res_tbl._closed is True and res_tbl._state is None
+    assert sync_err_events == [
+        ("sync_fail", resolved_dev),
+        ("host_emptyCache", True),  # Teardown still released pinned slab at refcount 0 despite sync error!
+    ]

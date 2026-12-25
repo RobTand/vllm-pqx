@@ -182,6 +182,7 @@ def test_uma_and_discrete_ple_placement(tmp_path):
     assert d_k4_26g.active_transport == "pinned_host"
     d_k8_26g = tiering.select_ple_placement(host_26g, ple_bytes=k8_bytes, kv_bytes=2 * GB)
     assert d_k8_26g.active_transport == "fd_pread" and d_k8_26g.backing_tier == "nvme"
+    assert not d_k8_26g.use_pinned_host_cache and d_k8_26g.pinned_host_cache_bytes == 0
     assert "power-of-2 slab" in d_k8_26g.reason
     with pytest.raises(ValueError, match="power-of-2 slab"):
         tiering.select_ple_placement(host_26g, ple_bytes=k8_bytes, kv_bytes=2 * GB, ple_source="pinned_ram")

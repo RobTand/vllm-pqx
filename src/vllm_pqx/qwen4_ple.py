@@ -600,10 +600,11 @@ class PqxPleRingEmbedding(nn.Module):
         if use_uva_pinned:
             os.close(fd)
             fd = None
+        uva_dev = (uva_view.device if uva_view is not None and uva_view.is_cuda else target) if use_uva_pinned else None
         state = _StreamingState(
             fd, source, row_source is None, stages,
             uva_binding_id=uva_binding_id,
-            uva_device=target if use_uva_pinned else None,
+            uva_device=uva_dev,
             uva_holder=self._uva_holder if use_uva_pinned else None,
         )
         self._state = state
@@ -622,26 +623,35 @@ class PqxPleRingEmbedding(nn.Module):
         if state is None and not had_uva:
             return
         finalizer = self._finalizer
-        if finalizer is not None:
-            finalizer.detach()
         uva_dev = (state.uva_device if state is not None else None) or (
             uva_view.device if uva_view is not None and uva_view.is_cuda else None
         )
-        if uva_dev is not None and uva_dev.type == "cuda" and torch.cuda.is_available():
-            # Ensure every in-flight UVA read across all streams completes before invalidating/freeing pinned memory.
-            torch.cuda.synchronize(uva_dev)
+        sync_err = None
+        try:
+            if uva_dev is not None and uva_dev.type == "cuda" and torch.cuda.is_available():
+                # Ensure every in-flight UVA read across all streams completes before invalidating/freeing pinned memory.
+                torch.cuda.synchronize(uva_dev)
+        except BaseException as exc:
+            sync_err = exc
+        finally:
             if state is not None:
                 state.uva_device = None
-        # Invalidate and release detached UVA references BEFORE state.release() so PinnedRamRowSource.close()
-        # drops the final reference to the pinned table before calling torch._C._host_emptyCache().
-        ops.invalidate_host_ram_uva_view(self, allow_frozen=True)
-        self._uva_holder.clear()
-        del uva_view
-        self._uva_binding_id = ""
-        self._state = self._finalizer = self._fd = self._row_source = self._pending_prefetch = None
-        self._stage_buffers, self._stage_events, self._closed = None, [None, None], True
-        if state is not None:
-            state.release()
+            if finalizer is not None:
+                finalizer.detach()
+            # Invalidate and release detached UVA references BEFORE state.release() so PinnedRamRowSource.close()
+            # drops the final reference to the pinned table before calling torch._C._host_emptyCache().
+            try:
+                ops.invalidate_host_ram_uva_view(self, allow_frozen=True)
+            finally:
+                self._uva_holder.clear()
+                del uva_view
+                self._uva_binding_id = ""
+                self._state = self._finalizer = self._fd = self._row_source = self._pending_prefetch = None
+                self._stage_buffers, self._stage_events, self._closed = None, [None, None], True
+                if state is not None:
+                    state.release()
+        if sync_err is not None:
+            raise sync_err
 
     def _require_prefetch(self):
         if self._fd is None:
