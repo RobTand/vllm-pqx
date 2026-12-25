@@ -384,6 +384,45 @@ def parent(config_path, out):
         return sorted(reads)
 
     @check
+    def kv_worker_on_the_vllm_class():
+        """The KV worker moves blocks through vLLM's thread pool, and a submit that fails leaves no transfer behind."""
+        import inspect
+        import threading
+
+        from vllm.v1.kv_offload.fs.worker import FileOp, ThreadPoolFSWorker
+        from vllm_pqx.kv_store import PinnedKVWorker
+
+        assert list(inspect.signature(PinnedKVWorker.submit_io).parameters) == list(inspect.signature(ThreadPoolFSWorker.submit_io).parameters)
+        pages, store = torch.randint(0, 256, (4, 8192), dtype=torch.uint8), base / "kv"
+        want = pages.clone()
+        worker = PinnedKVWorker(SimpleNamespace(), 1, None, SimpleNamespace(tensors=[SimpleNamespace(tensor=pages)]), str(store), {"min_free_bytes": 0})
+        ready, block = SimpleNamespace(synchronize=lambda: None), lambda name, row: (str(store / name), [FileOp(pages[row].data_ptr(), 8192, 0)])
+        for is_store, rows in ((True, (0, 1)), (False, (2, 3))):
+            for transfer in worker.submit_io([block(f"{i}.bin", row) for i, row in enumerate(rows)], is_store, ready):
+                transfer.result(30)
+        assert torch.equal(pages[2:], want[:2])
+        worker._pool.shutdown()
+        worker._pool, real = type(worker._pool)(4), threading.Thread.start
+        started = []
+
+        def start(thread):
+            started.append(thread)
+            if len(started) > 1:
+                raise RuntimeError("can't start new thread")
+            real(thread)
+
+        threading.Thread.start = start
+        try:
+            worker.submit_io([block("0.bin", 3), block("1.bin", 2)], False, ready)
+            raise AssertionError("the second submit found a thread")
+        except RuntimeError as error:
+            assert "can't start new thread" in str(error)
+        finally:
+            threading.Thread.start = real
+        worker.shutdown()
+        return {"direct_io": bool(worker.direct), "row_of_the_first_file": torch.equal(pages[3], want[0])}
+
+    @check
     def flashinfer_has_the_sm120_sparse_mla_kernels():
         from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120_config
 

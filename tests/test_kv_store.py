@@ -590,14 +590,14 @@ def test_a_failed_file_ends_the_job_only_after_its_other_files(kv, tmp_path, mon
 def test_a_late_transfer_fails_the_wait_and_holds_the_stop(kv, tmp_path, monkeypatch):
     monkeypatch.setattr(kv, "DRAIN_SECONDS", 0.05)
     w, gate, landed, began = worker(kv, tmp_path, random_pages(1, PAGE), io_threads=1), threading.Event(), [], threading.Event()
-    transfer = lambda n: (began.set(), gate.wait(30), landed.append(n))
+    transfer = lambda n: (began.set(), gate.wait(5), landed.append(n))
     w.submit(1, [(transfer, 1), (transfer, 2)])
     assert began.wait(30)
     with pytest.raises(RuntimeError, match="2 transfers did not end"):
         w.wait({1})
     monkeypatch.setattr(kv.logger, "error", lambda text, late, seconds: gate.set() if late == 1 else pytest.fail(text))
     w.shutdown()  # It reports the transfer that it waits for, and returns only after that one. The queued one was cancelled.
-    assert landed == [1] and w.stopped and not w._transfers
+    assert gate.is_set() and landed == [1] and w.stopped and not w._transfers
 
 
 def test_a_failed_submit_ends_the_files_in_flight(kv, tmp_path, monkeypatch, one_pool_thread):
