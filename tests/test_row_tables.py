@@ -114,7 +114,9 @@ def test_two_plane_rows_are_exact_in_caller_order(tmp_path, ext, budget):
     address = fixed.data_ptr()
     table.finish(table.start(ids.flip(0)), out=fixed)
     assert fixed.data_ptr() == address and torch.equal(fixed, packed.view(40, 3, -1).flip(0).reshape(120, -1))
-    assert table.finish(table.start(ids[:0])).shape == (0, spec.row_bytes)
+    empty = table.start(ids[:0])
+    assert empty.inverse is None and not empty.flights
+    assert torch.equal(table.finish(empty), packed[:0])
     table.close()
 
 
@@ -344,7 +346,7 @@ def test_pageable_inverse_transfer_blocks(tmp_path, monkeypatch):
     table.close()
 
 
-def test_sync_before_slab_reuse(tmp_path, monkeypatch):
+def test_sync_before_slab_reuse_cpu(tmp_path, monkeypatch):
     path, sha, spec, data = bf16(tmp_path)
     native, trace = Native(), []
     table = opened(path, spec, sha, ext=native, budget_bytes=2 * spec.row_bytes)
@@ -478,7 +480,7 @@ def cuda(tmp_path, monkeypatch):
     return stream
 
 
-def test_sync_before_slab_reuse(cuda, monkeypatch):
+def test_sync_before_slab_reuse_cuda(cuda, monkeypatch):
     table = cuda.open()
 
     def fence(io, slab, device):
@@ -494,7 +496,8 @@ def test_sync_before_slab_reuse(cuda, monkeypatch):
 def test_inverse_reuses_the_last_slabs_buffer_and_event(cuda):
     table = cuda.open(inline_rows=1)
     io, initial = table._io, table.staging_bytes
-    for ids in (torch.arange(0), torch.tensor([2])):
+    single = torch.tensor([2])
+    for ids in (single[:0], single):
         assert torch.equal(table.decode(table.finish(table.start(ids))), cuda.data[ids])
     assert io.inverses == [None, None] and table.staging_bytes == initial
     io.events[0].done = True
@@ -513,6 +516,30 @@ def test_inverse_reuses_the_last_slabs_buffer_and_event(cuda):
             ("copy", buf.data_ptr(), len(ids)), ("record", step + 1)]
         io.events[0].done = True
         cuda.trace.clear()
+    table.close()
+
+
+def test_inverse_survives_inference_mode_changes(cuda):
+    table = cuda.open()
+    initial = table.staging_bytes
+
+    def step(n, capacity):
+        ids = torch.arange(n).flip(0) % 4
+        assert torch.equal(table.decode(table.finish(table.start(ids))), cuda.data[ids])
+        buf, other = table._io.inverses
+        assert buf.is_pinned() and not buf.is_inference() and other is None
+        assert buf.numel() == capacity and table.staging_bytes == initial + capacity * 8
+        return buf
+
+    with torch.inference_mode():
+        first = step(40, 512)
+    assert step(3, 512) is first
+    with torch.inference_mode():
+        grown = step(513, 1024)
+        assert grown is not first
+    assert step(240, 1024) is grown
+    with torch.inference_mode():
+        assert step(512, 1024) is grown
     table.close()
 
 

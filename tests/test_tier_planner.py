@@ -17,7 +17,8 @@ from vllm_pqx import spec_ext, tier_planner, tiering
 from vllm_pqx.tier_planner import (
     HardwareTopology, NvmeMount, PlacementConstraints, PlacementError, RdmaTierEndpoint, SlowMount,
     TableInventoryItem, classify_mount_storage, detect_hardware_topology, dsv41_table_inventory,
-    plan_table_placement, qwen4_table_inventory, rank_candidate_tiers, route_status_for, row_table_staging_bytes,
+    plan_table_placement, qwen4_table_inventory, rank_candidate_tiers, route_status_for, row_table_inverse_bytes,
+    row_table_staging_bytes,
 )
 
 GIB = 1 << 30
@@ -65,7 +66,7 @@ def test_integer_byte_counts(bad):
         (HardwareTopology(False, 1), ("device_free_bytes", "device_total_bytes", "host_free_bytes")),
         (DRIVES[0], ("available_bytes",)), (IB, ("available_bytes",)),
         (SlowMount("s", Path("/data"), "disk", 10), ("available_bytes",)),
-        (COLD, ("rows", "row_bytes", "table_bytes", "staging_bytes")),
+        (COLD, ("rows", "row_bytes", "table_bytes", "staging_bytes", "max_inverse_rows", "inverse_slabs")),
         (SMALL, ("body_bytes", "kv_bytes", "device_safety_margin_bytes", "host_safety_margin_bytes",
                  "uma_bounce_budget_bytes", "discrete_staging_bytes_per_table")),
     ):
@@ -693,11 +694,33 @@ def test_fabrics_namespaces_are_not_local(tmp_path, monkeypatch, location):
     assert kind() == "disk"
 
 
+def actual_staging(monkeypatch, spec, budget, rows=0, slabs=2, pinned=True):
+    """Use real CPU allocations. Simulate only the pinned allocator and its query."""
+    import torch
+    from vllm_pqx.row_tables import RowTable
+
+    source = SimpleNamespace(spec=spec, close=lambda: None, companions={"head_bias": bytes(2 * spec.heads * spec.dim)})
+    table = RowTable(source, budget_bytes=budget)
+    empty = torch.empty
+    try:
+        with monkeypatch.context() as scope:
+            scope.setattr(torch, "empty", lambda *a, pin_memory, **kw: empty(*a, **kw))
+            if rows:
+                for i in range(slabs):
+                    table._io.stage_inverse(i, torch.arange(rows))
+            buffers = [p for slab in table._io.slabs for p in slab] + [b for b in table._io.inverses if b is not None]
+            for buf in buffers:
+                scope.setattr(buf, "is_pinned", lambda: pinned)
+            assert table.staging_bytes == sum(tiering._pinned_alloc_bytes(b.nbytes) if pinned else b.nbytes for b in buffers)
+            return table.staging_bytes
+    finally:
+        table.close()
+
+
 @pytest.mark.parametrize("k", [None, 4])
 @pytest.mark.parametrize("shared", [True, False])
 def test_staging_matches_real_row_table_slabs(monkeypatch, k, shared):
     from vllm_pqx.dsv41_tables import table_specs
-    from vllm_pqx.row_tables import RowTable
 
     specs = table_specs(dict(vocab_size=129280, hidden_size=5120, engram_max_ngram_size=4, engram_n_heads=8,
                              engram_vocab_size=16_000_000, engram_compressed_vocab_size=98304, engram_head_dim=256,
@@ -712,18 +735,9 @@ def test_staging_matches_real_row_table_slabs(monkeypatch, k, shared):
     for item, a, name in zip(tables, plan.assignments, ("embed", "L1", "L14"), strict=True):
         spec = specs[name]
         assert item.effective_plane_widths == tuple(w for _, _, _, w in spec.planes())
-        source = SimpleNamespace(spec=spec, close=lambda: None, companions={"head_bias": bytes(2 * spec.heads * spec.dim)})
-        table = RowTable(source, budget_bytes=a.staging_budget_bytes)
-        try:
-            # CPU tensors have the same shapes. Select the pinned branch of the real property on these slabs only.
-            slabs = [p for slab in table._io.slabs for p in slab]
-            with monkeypatch.context() as scope:
-                for p in slabs:
-                    scope.setattr(p, "is_pinned", lambda: True)
-                assert a.staging_bytes == table.staging_bytes == sum(tiering._pinned_alloc_bytes(p.numel()) for p in slabs)
-                actual += table.staging_bytes
-        finally:
-            table.close()
+        size = actual_staging(monkeypatch, spec, a.staging_budget_bytes)
+        assert a.staging_bytes == size
+        actual += size
     pool = plan.pool_usage.device if shared else plan.pool_usage.pinned_host
     assert pool.staging_bytes == actual and pool.headroom_bytes == pool.capacity_bytes - pool.table_bytes - actual >= 0
     if shared:
@@ -731,6 +745,58 @@ def test_staging_matches_real_row_table_slabs(monkeypatch, k, shared):
     else:
         assert pool.table_bytes == 2 * GIB
         assert [a.staging_bytes for a in plan.assignments] == [16 * MIB] + [17_301_504 if k is None else 16 * MIB] * 2
+
+
+@pytest.mark.parametrize("rows,unit", [(0, 0), (1, 4096), (40, 4096), (240, 4096), (512, 4096),
+                                       (513, 8192), (2048, 16384), (12288, 131072), (49152, 524288)])
+@pytest.mark.parametrize("slabs", [0, 1, 2])
+def test_inverse_staging_matches_allocations(monkeypatch, rows, unit, slabs):
+    from vllm_pqx.row_tables import TableSpec
+
+    assert row_table_inverse_bytes(rows, inverse_slabs=slabs) == unit * slabs
+    for codec in ("bf16", "mul1_ring", "e4m3_ue8m0"):
+        spec = TableSpec("table", 65536, 256, codec, k=4)
+        widths = tuple(w for *_, w in spec.planes())
+        for budget, pinned in ((2 * spec.row_bytes, True), (256 << 10, False), (8 << 20, True)):
+            price = row_table_staging_bytes(widths, budget, max_inverse_rows=rows, inverse_slabs=slabs,
+                                            pinned_power_of_two=pinned)
+            assert price == actual_staging(monkeypatch, spec, budget, rows, slabs, pinned)
+
+
+@pytest.mark.parametrize("rows,slabs", [(-1, 0), (0, -1), (0, 3), (True, 2), (1, False)])
+def test_invalid_inverse_counts(rows, slabs):
+    with pytest.raises(ValueError):
+        replace(COLD, max_inverse_rows=rows, inverse_slabs=slabs)
+    with pytest.raises(ValueError):
+        row_table_staging_bytes((64,), 128, max_inverse_rows=rows, inverse_slabs=slabs)
+
+
+@pytest.mark.parametrize("mode", ["uma", "staged_nvme", "staged_host"])
+def test_inverse_staging_at_capacity(monkeypatch, mode):
+    from vllm_pqx.row_tables import TableSpec
+
+    shared, host = mode == "uma", mode == "staged_host"
+    spec = TableSpec("raw", 65536, 256, "e4m3_ue8m0")
+    first = TableInventoryItem("first", "other", spec.rows, 264, spec.rows * 264, 1, plane_widths=(256, 8),
+                               max_inverse_rows=49152)
+    tables = (first, replace(first, name="second", inverse_slabs=1))
+    stages = (MIB + 16384, MIB // 2 + 16384)
+    resident = 64 * MIB if host else 0
+    capacity = resident + sum(stages)
+    h = HardwareTopology(shared, capacity if shared else 0, host_free_bytes=0 if shared else capacity,
+                         uva_supported=False, nvme_mounts=() if host else DRIVES)
+    c = replace(SMALL, pinned_power_of_two=True, uma_bounce_budget_bytes=sum(stages), discrete_staging_bytes_per_table=528)
+    plan = plan_table_placement(h, tables, c)
+    for t, a, expected in zip(tables, plan.assignments, stages, strict=True):
+        assert a.gather_mode == ("staged_host" if host else "staged_nvme")
+        assert a.staging_bytes == expected == actual_staging(monkeypatch, spec, a.staging_budget_bytes,
+                                                            t.max_inverse_rows, t.inverse_slabs)
+    pool = plan.pool_usage.device if shared else plan.pool_usage.pinned_host
+    assert (pool.table_bytes, pool.staging_bytes, pool.used_bytes, pool.headroom_bytes) == (resident, sum(stages), capacity, 0)
+    short = replace(h, device_free_bytes=capacity - 1) if shared else replace(h, host_free_bytes=capacity - 1)
+    refused("INSUFFICIENT_CAPACITY", short, tables, c)
+    field = "uma_bounce_budget_bytes" if shared else "discrete_staging_bytes_per_table"
+    refused("INVALID_STAGING_BUDGET", h, tables, replace(c, **{field: getattr(c, field) - 1}))
 
 
 def test_nominal_and_rounded_overrides_compete_with_the_host_slab():
@@ -903,6 +969,11 @@ def brute_force(h, tables, c):
             rows = t.staging_bytes or (2 * t.row_bytes if shared else default)
             count = rows // (2 * t.row_bytes)
             stage += sum(2 * slab(count * w) for w in t.plane_widths or (t.row_bytes,))
+            if t.max_inverse_rows:
+                capacity = 512
+                while capacity < t.max_inverse_rows:
+                    capacity *= 2
+                stage += t.inverse_slabs * capacity * 8
         if shared:
             if stage > c.uma_bounce_budget_bytes:
                 changes.add("uma_bounce_budget_bytes")
@@ -933,7 +1004,8 @@ def brute_force(h, tables, c):
     return best, repairs
 
 
-def test_exact_solver_matches_exhaustive_grid():
+@pytest.mark.parametrize("inverse", [False, True])
+def test_exact_solver_matches_exhaustive_grid(inverse):
     rng = random.Random(21041)
     codes = dict(cudagraph_mode="CUDAGRAPH_FULL_INFEASIBLE", allow_slow_storage="SLOW_STORAGE_REFUSED",
                  explicit_tier="EXPLICIT_TIER_INFEASIBLE", require_runtime_supported_routes="RUNTIME_ROUTE_UNSUPPORTED",
@@ -962,6 +1034,8 @@ def test_exact_solver_matches_exhaustive_grid():
                     discrete_staging_bytes_per_table=rng.choice((256, 1024, 16384)), pinned_power_of_two=rng.choice((True, False)),
                     require_runtime_supported_routes=rng.choice((True, False)), allow_slow_storage=rng.choice((True, False)),
                     cudagraph_mode=rng.choice(("full", "breakable_piecewise", "eager")))
+        if inverse:
+            tables = [replace(t, max_inverse_rows=513 if i else 40, inverse_slabs=i % 3 or 2) for i, t in enumerate(tables)]
         best, repairs = brute_force(h, tables, c)
         if best:
             plan = plan_table_placement(h, tables, c)

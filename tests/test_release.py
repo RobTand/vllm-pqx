@@ -65,8 +65,8 @@ def test_worker_never_caches_a_failed_replacement(tmp_path):
     code = """
 import pickle, sys
 from vllm_pqx import release
-r = pickle.load(sys.stdin.buffer)
-name, = r.verified
+r, name = pickle.load(sys.stdin.buffer)
+assert r.verified == r.digests.keys()
 original = r.seen[name]
 for _ in range(2):
     try:
@@ -77,7 +77,7 @@ for _ in range(2):
     else:
         raise AssertionError('accepted changed file')
 """
-    subprocess.run([sys.executable, "-B", "-c", code], input=pickle.dumps(r), check=True)
+    subprocess.run([sys.executable, "-B", "-c", code], input=pickle.dumps((r, MODEL)), check=True)
 
 
 @pytest.mark.parametrize("name", (MODEL, QCFG, "config.json", INDEX))

@@ -256,6 +256,10 @@ def rank_backing_tiers(topology: HostTopology, *, safety_margin_bytes: int = 0) 
     return (*(m.tier_id for m in measured), *rest)
 
 
+def _inverse_capacity(rows: int) -> int:
+    return max(512, 1 << (rows - 1).bit_length())
+
+
 def _pinned_alloc_bytes(nbytes: int) -> int:
     """PyTorch's CachingHostAllocator rounds pin_memory=True slabs up to the next power of two (min 4 KiB):
     e.g. 9.84 GiB -> 16 GiB, 19.37 GiB -> 32 GiB."""

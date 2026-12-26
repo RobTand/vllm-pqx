@@ -336,6 +336,8 @@ class TableInventoryItem:
     staging_bytes: int | None = None
     plane_widths: tuple[int, ...] = ()
     model_family: Literal["generic", "dsv41", "qwen4"] = "generic"
+    max_inverse_rows: int = 0
+    inverse_slabs: int = 2
 
     def __post_init__(self):
         require(_name(self.name) and self.kind in ("embed_tokens", "ngram_embedding", "engram", "other"),
@@ -345,6 +347,7 @@ class TableInventoryItem:
         _counts(*self.plane_widths, minimum=1)
         require(not self.plane_widths or sum(self.plane_widths) == self.row_bytes, "wrong sum of plane widths")
         _counts(self.rows, self.row_bytes, self.table_bytes, minimum=1)
+        _inverse_counts(self.max_inverse_rows, self.inverse_slabs)
         require(self.table_bytes >= self.rows * self.row_bytes, "table is smaller than its rows")
         _rate(self.rows_per_step, 0)
         _rate(self.access_frequency, 0)
@@ -369,15 +372,32 @@ class TableInventoryItem:
         return tiering._pinned_alloc_bytes(self.table_bytes) if power_of_two else self.table_bytes
 
 
-def row_table_staging_bytes(plane_widths: tuple[int, ...], budget_bytes: int, *, pinned_power_of_two: bool = True) -> int:
-    """Price both RowTable buffers. Each plane has a separate allocation in each buffer."""
+def _inverse_counts(rows, slabs):
+    _counts(rows, slabs)
+    require(slabs <= 2, "a row table has at most two inverse slabs")
+
+
+def row_table_inverse_bytes(max_inverse_rows: int, *, inverse_slabs: int = 2, pinned_power_of_two: bool = True) -> int:
+    """Count retained int64 indices for the largest input before deduplication."""
+    _inverse_counts(max_inverse_rows, inverse_slabs)
+    if not max_inverse_rows or not inverse_slabs:
+        return 0
+    raw = tiering._inverse_capacity(max_inverse_rows) * 8
+    return inverse_slabs * (tiering._pinned_alloc_bytes(raw) if pinned_power_of_two else raw)
+
+
+def row_table_staging_bytes(plane_widths: tuple[int, ...], budget_bytes: int, *, pinned_power_of_two: bool = True,
+                            max_inverse_rows: int = 0, inverse_slabs: int = 2) -> int:
+    """Price both sets of planes plus the inverse buffers outside the plane budget."""
     require(bool(plane_widths), "expected at least one plane")
     _counts(*plane_widths, minimum=1)
     _counts(budget_bytes)
     chunk = budget_bytes // (2 * sum(plane_widths))
     if chunk < 1:
         raise PlacementError("INVALID_STAGING_BUDGET", budget_bytes=budget_bytes, minimum=2 * sum(plane_widths))
-    return 2 * sum(tiering._pinned_alloc_bytes(chunk * w) if pinned_power_of_two else chunk * w for w in plane_widths)
+    planes = 2 * sum(tiering._pinned_alloc_bytes(chunk * w) if pinned_power_of_two else chunk * w for w in plane_widths)
+    return planes + row_table_inverse_bytes(max_inverse_rows, inverse_slabs=inverse_slabs,
+                                            pinned_power_of_two=pinned_power_of_two)
 
 
 def _embed(rows, width, tp, include, family):
@@ -593,7 +613,8 @@ class _Option:
 
 
 def _stage(item, budget, c):
-    return row_table_staging_bytes(item.effective_plane_widths, budget, pinned_power_of_two=c.pinned_power_of_two)
+    return row_table_staging_bytes(item.effective_plane_widths, budget, pinned_power_of_two=c.pinned_power_of_two,
+                                   max_inverse_rows=item.max_inverse_rows, inverse_slabs=item.inverse_slabs)
 
 
 def _route(item, tier, mode):

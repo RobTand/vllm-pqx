@@ -35,6 +35,8 @@ Pass `staging_budget_bytes` to `RowTable` as `budget_bytes`. A table override se
 Each of two buffers holds `floor(budget_bytes / (2 × row_bytes))` rows, with at least one row per buffer.
 Each plane uses a separate slab. On CUDA, including UMA, round each pinned slab up to a power of two with a 4 KiB minimum.
 Charge their sum as `staging_bytes`. Both fields are zero for resident and UVA reads.
+Set `max_inverse_rows` to the largest input count before deduplication to include pinned inverse indices in `staging_bytes`.
+Each of `inverse_slabs` buffers (default two) adds eight bytes per index, rounded to a power of two with a 4 KiB minimum.
 Never infer the allocation from file length alone. A 49,920,801,840 B table needs a 64 GiB pinned slab.
 
 Use `detect_hardware_topology` for configured roots, backend memory attributes and available host memory.

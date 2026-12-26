@@ -17,8 +17,8 @@ import torch
 from .release import VerifiedFile, hash_fd, identity, pread_exact
 from .ring import _decode, validate_ple_sidecar_header
 from .spec_ext import MAX_SAFETENSORS_HEADER_BYTES, WIRE_WIDTH, read_header, require
-from .tiering import (NVME_ROOT_ENV, RDMA_ROOT_ENV, _ReaderPool, _pinned_alloc_bytes, fadvise, require_tier,
-                      run_all, settle, submit)
+from .tiering import (NVME_ROOT_ENV, RDMA_ROOT_ENV, _ReaderPool, _inverse_capacity, _pinned_alloc_bytes,
+                      fadvise, require_tier, run_all, settle, submit)
 
 PAGE = 4096
 E8M0_GROUP = 32
@@ -219,8 +219,8 @@ class _Io:
         self.sync(slab)
         n, buf = len(inverse), self.inverses[slab]
         if buf is None or buf.numel() < n:
-            cap = max(512, 1 << (n - 1).bit_length())
-            buf = torch.empty(cap, dtype=torch.int64, device="cpu", pin_memory=True)
+            with torch.inference_mode(False):
+                buf = torch.empty(_inverse_capacity(n), dtype=torch.int64, device="cpu", pin_memory=True)
             self.inverses[slab] = buf
         dst = buf[:n]
         dst.copy_(inverse)
@@ -365,10 +365,7 @@ class RowTable:
                             rows[chunk * self.chunk:chunk * self.chunk + part, at:at + width].copy_(plane[:part], non_blocking=True)
                             at += width
                         if last and op.inverse is not None and self.device.type == "cuda":
-                            if len(op.inverse) == 0:
-                                inverse = torch.empty(0, dtype=torch.int64, device=self.device)
-                            else:
-                                inverse = io.stage_inverse(slab, op.inverse).to(self.device, non_blocking=True)
+                            inverse = io.stage_inverse(slab, op.inverse).to(self.device, non_blocking=True)
                     finally:
                         io.fence(slab, self.device)  # Also after a failed copy: an earlier one may still run.
                     op.flights.pop(0)
