@@ -15,19 +15,18 @@ the load without a pause and holds the interpreter lock, so the transfer threads
 
 The store has no eviction; min_free_bytes is its only limit. DeepSeek V4.1 at 1,048,576 tokens takes 1.91 GB without
 windows. If vLLM stores every window block that it computes, 256 tokens are 17 files of 466,944 B, or 32.5 GB in all.
+An upgrade of vllm, vllm_pqx or pqx_ext selects a new store directory and leaves the old directories on disk.
 """
 
 import contextlib
 import ctypes
 import hashlib
-import importlib.metadata
 import json
 import logging
 import mmap
 import os
 import re
 import struct
-import sys
 import threading
 import uuid
 from concurrent.futures import wait as futures_wait
@@ -109,16 +108,17 @@ def describe(text, kv_cache_config, *, allow_window_replay=False) -> dict:
 
 
 def _runtime_versions():
-    """The scheduler can read package metadata before a worker imports the extension."""
-    def version(name):
-        if loaded := getattr(sys.modules.get(name), "__version__", None):
-            return loaded
-        try:
-            return importlib.metadata.version(name.replace("_", "-"))
-        except importlib.metadata.PackageNotFoundError:
-            return None
+    """The scheduler and workers read the same module versions, even without package metadata."""
+    import vllm
 
-    return {name: version(name) for name in ("vllm", "pqx_ext")}
+    from . import __version__
+
+    try:
+        import pqx_ext
+    except ImportError:
+        pqx_ext = None
+    return {"vllm": getattr(vllm, "__version__", None), "vllm_pqx": __version__,
+            "pqx_ext": getattr(pqx_ext, "__version__", None)}
 
 
 class PqxKVConnector(OffloadingConnector):
@@ -136,7 +136,7 @@ class PqxKVConnector(OffloadingConnector):
         replay = extra.get("allow_window_replay", False)
         require(type(replay) is bool, f"KV store: allow_window_replay must be true or false, not {replay!r}")
         config = json.loads(release.read("config.json"))
-        extra["descriptor"] = {"release": release.pin, "runtime": _runtime_versions()} | describe(
+        extra["descriptor"] = {"release": release.pin} | describe(
             config.get("text_config", config), kv_cache_config, allow_window_replay=replay)
         super().__init__(vllm_config, role, kv_cache_config)
 
