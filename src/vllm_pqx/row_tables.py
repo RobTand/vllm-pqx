@@ -11,7 +11,7 @@ import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from os import O_CLOEXEC, O_RDONLY, close, fstat, open as open_fd
+from os import O_CLOEXEC, O_RDONLY, close, open as open_fd
 
 import torch
 
@@ -82,10 +82,14 @@ def table_source(release, name, tier):
 class OpenTable:
     """One descriptor from verification to last row. Check the storage tier even if the release verified the bytes."""
 
-    def __init__(self, source: str | os.PathLike | VerifiedFile, spec: TableSpec, sha256: str, tier: str):
+    def __init__(self, source: str | os.PathLike | VerifiedFile = None, spec: TableSpec = None,
+                 sha256: str = None, tier: str = None, *, path=None):
+        if source is None:  # Older callers pass the path by keyword.
+            source, path = path, None
         verified = type(source) is VerifiedFile
         self.fd = source.take_fd() if verified else open_fd(source, O_RDONLY | O_CLOEXEC)
         try:
+            require(path is None, "specify only one table source")
             require(isinstance(sha256, str) and len(sha256) == 64, f"{spec.owner}: a trusted sha256 is required")
             self.spec, self.sha256 = spec, sha256.lower()
             mismatch = f"{spec.owner}: file sha256 differs from the trusted digest"

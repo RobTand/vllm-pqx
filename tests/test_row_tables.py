@@ -586,6 +586,26 @@ def test_engram_keeps_both_verified_files_across_a_path_swap(rings, tmp_path, mo
             os.fstat(fd)
 
 
+def test_engram_verifies_a_separate_mirror(rings, tmp_path, monkeypatch):
+    mirror = tmp_path / "mirror"
+    (mirror / "engram").mkdir(parents=True)
+    name = rings.names[0]
+    path = mirror / name
+    path.write_bytes((rings.root / name).read_bytes())
+    monkeypatch.setenv(tiering.NVME_ROOT_ENV, str(mirror))
+    source, = dsv41_model.open_engram(rings, small_config(), [1]).values()
+    assert rings.hashed.count(path.stat().st_ino) == 1
+    assert os.path.samestat(os.fstat(source.table._io.table.fd), path.stat())
+    source.table.close()
+
+
+def test_path_keyword_keeps_the_digest_check(tmp_path):
+    path, sha, spec, _ = bf16(tmp_path)
+    with pytest.raises(ValueError, match="sha256 differs"):
+        rt.OpenTable(path=path, spec=spec, sha256="0" * 64, tier=here(path))
+    rt.OpenTable(path=path, spec=spec, sha256=sha, tier=here(path)).close()
+
+
 def test_raw_engram_still_hashes_the_file(tmp_path, monkeypatch):
     (tmp_path / "engram").mkdir()
     path, _, _, values, scales = raw_engram(tmp_path / "engram", rows=ring_spec("L1").rows, dim=32)
