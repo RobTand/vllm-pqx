@@ -113,11 +113,14 @@ def probe_uva_capability(device=None, *, ext=None, topology=None, backend=None) 
         return UvaCapability(False, False, "not_cuda_device")
     try:
         ext = get_uva_gather_ext(required=True) if ext is None else _check_abi(ext)
+        if ext is None:
+            return UvaCapability(False, False, "ext_unavailable", device_index=dev.index)
     except _Incompatible:
         return UvaCapability(False, False, "abi_mismatch", device_index=dev.index)
     except Exception:
         return UvaCapability(False, False, "ext_unavailable", device_index=dev.index)
-    failed = UvaCapability(True, False, "capability_probe_failed", device_index=dev.index, abi_version=1)
+    failed = UvaCapability(True, False, "capability_probe_failed", device_index=dev.index,
+                           abi_version=UVA_GATHER_ABI_VERSION)
     try:
         caps = ext.uva_device_capabilities(dev.index)
         flags = ("integrated", "unified_addressing", "can_map_host_memory", "discrete_uva_eligible")
@@ -136,7 +139,8 @@ def probe_uva_capability(device=None, *, ext=None, topology=None, backend=None) 
             return replace(cap, reason="cuda_unified_addressing_required")
         if not cap.discrete_uva_eligible:
             return replace(cap, reason="discrete_uva_ineligible")
-        if ext.validate_discrete_uva_topology(caps) is False:
+        verdict = ext.validate_discrete_uva_topology(caps)
+        if verdict is not None and verdict is not True:
             return replace(cap, reason="topology_validation_failed")
         return replace(cap, eligible=True, reason="eligible")
     except (KeyError, TypeError):
@@ -362,5 +366,9 @@ def resolve_tier_plan_activations(plan: PlacementPlan, topology: HardwareTopolog
 def detect_uva_hardware_topology(*, device=None, ext=None, backend=None, **kwargs) -> HardwareTopology:
     h = detect_hardware_topology(device=device, **kwargs)
     cap = probe_uva_capability(device, topology=h, ext=ext, backend=backend)
-    return replace(h, uva_supported=h.uva_supported and cap.eligible,
-                   is_uma=True if cap.is_uma is True or cap.integrated == 1 else h.is_uma)
+    uma = h.is_uma
+    if cap.integrated == 1 or cap.is_uma is True:
+        uma = True
+    elif cap.reason == "uma_prohibited":
+        uma = None
+    return replace(h, uva_supported=h.uva_supported and cap.eligible, is_uma=uma)

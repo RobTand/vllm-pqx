@@ -662,3 +662,127 @@ def test_activation_matrix(gpu, monkeypatch):
     with pytest.raises(RuntimeError, match="ext_unavailable"):
         routes(backend="native")
     assert not uva.detect_uva_hardware_topology(device=DEV, host_probe=lambda **kw: HOST).uva_supported
+
+
+def test_qwen4_model_honors_plan_and_closes_both_bindings(gpu, monkeypatch, tmp_path):
+    from vllm_pqx import qwen4_model as qm
+
+    path = tmp_path / "table.safetensors"
+    write_ple_sidecar(path)
+    layout = ple.read_and_validate_ple_companions(path, SMALL_TEXT_CONFIG)
+    topo = tp.HardwareTopology.from_host_topology(HOST)
+    items = (tp.TableInventoryItem("embed_tokens", "embed_tokens", 8, 16, 128, 1, explicit_tier="pinned_host"),
+             tp.TableInventoryItem(ple.PLE_SIDECAR_OWNER, "ngram_embedding", layout.spec.rows, layout.row_bytes,
+                                   layout.spec.rows * layout.row_bytes, 4, explicit_tier="pinned_host"))
+    plan = tp.plan_table_placement(topo, items, tp.PlacementConstraints(0, 0, 0, 0, cudagraph_mode="full"))
+
+    class Base(torch.nn.Module):
+        def load_weights(self, weights):
+            assert not list(weights)
+            self.embed_tokens.weight.copy_(torch.arange(64).view(8, 8))
+            return set()
+
+    class Model(qm._PqxQwen4Model, Base):
+        def __init__(self):
+            Base.__init__(self)
+            self.embed_tokens = torch.nn.Module()
+            self.embed_tokens.weight = Pinned(torch.zeros(8, 8, dtype=BF16))
+            self.ple = torch.nn.Module()
+            table = self.ple.ngram_embedding = ple.PqxPleRingEmbedding(layout)
+            table.packed, table.head_bias = Accelerator(table.packed), Accelerator(table.head_bias)
+            self._pqx_ple_topology, self._pqx_placement_plan, self._pqx_ple_kv_bytes = HOST, plan, 0
+            leaves = {qm.EMBED: NS(name="embed_tokens", is_ring_embedding=False),
+                      ple.PLE_SIDECAR_OWNER: NS(name="ple.ngram_embedding")}
+            cfg = NS(_raw_leaves=leaves, release=None, verify_complete_consumption=lambda *a, **kw: None,
+                     mark_sidecar_bound=lambda *a: None)
+            self._pqx_source = (cfg, path, None, False, True, "resident", "resident", None, "device", None, 0)
+
+    m = Model()
+    monkeypatch.setattr(ops, "register_custom_ops", lambda: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch._C, "_host_emptyCache", lambda: None, raising=False)
+    monkeypatch.setattr(m.ple.ngram_embedding, "_bind_companions", lambda parent, dev: None)
+    m.load_weights([])
+    assert m._pqx_embed_decision.mode == "host_ram" and m.ple.ngram_embedding.uva_backend == "native"
+    assert all(a.runtime_backend == "native_uva" for a in m._pqx_activations.values())
+    assert torch.equal(host(m.embed_tokens(Accelerator(torch.tensor([7])))), torch.arange(56, 64).view(1, 8))
+    entries = [t._pqx_uva_weight_cache for t in (m.embed_tokens, m.ple.ngram_embedding)]
+    m.close()
+    assert all(e.native_plan.closed and e.binding_id not in ops._UVA_BINDING_REGISTRY for e in entries)
+
+
+def test_resident_staged_and_external_routes_need_no_mapper(gpu, tmp_path):
+    h = tp.HardwareTopology(False, 4096, host_free_bytes=4096, uva_supported=False,
+                            nvme_mounts=(tp.NvmeMount("disk", tmp_path, 4096),))
+    items = tuple(tp.TableInventoryItem(tier, "other", 4, 8, 32, 1, explicit_tier=tier)
+                  for tier in ("device", "pinned_host", "nvme"))
+    plan = tp.plan_table_placement(h, items, tp.PlacementConstraints(0, 0, 0, 0,
+                                   pinned_power_of_two=False, discrete_staging_bytes_per_table=128))
+    actual = uva.resolve_tier_plan_activations(plan, h, device="cpu", backend="native")
+    assert [(r.runtime_backend, r.reason) for r in actual.values()] == [
+        ("resident_device", "resident_device"), ("staged", "staged_host"), ("staged", "staged_nvme")]
+
+
+def test_full_graph_requires_device_reads(runtime, monkeypatch):
+    from test_dsv41_model import engine
+
+    cfg = engine(eager=False, graphs="FULL")
+    with pytest.raises(ValueError, match="full CUDA graph"):
+        dm.check_engine(cfg, HOST)
+    monkeypatch.setenv(uva.ENGRAM_UVA_POLICY_ENV, "pinned_host_uva")
+    dm.check_engine(cfg, HOST)
+    for uma in (True, None):
+        with pytest.raises(ValueError, match="uma_prohibited"):
+            dm.check_engine(cfg, replace(HOST, is_uma=uma))
+    for tier in ("nvme", "rdma"):
+        monkeypatch.setenv(tiering.EMBED_MODE_ENV, tier)
+        with pytest.raises(ValueError, match="full CUDA graph"):
+            dm.check_engine(cfg, HOST)
+
+
+def test_native_engram_capture_keeps_live_tp_hashes(gpu, runtime):
+    from vllm_pqx import dsv41
+
+    runtime.module("vllm.distributed", get_tensor_model_parallel_rank=lambda: 1,
+                   get_tensor_model_parallel_world_size=lambda: 2)
+    runtime.module("vllm.compilation.breakable_cudagraph",
+                   BreakableCUDAGraphCapture=NS(is_active=lambda: True),
+                   eager_break_during_capture=lambda fn: pytest.fail("native read requested a graph break"))
+
+    class Base(torch.nn.Module):
+        def __init__(self, prefix):
+            super().__init__()
+            layout = NS(num_embeddings=[4], head_dim=32, max_ngram_size=3, n_heads=2)
+            self.embed_tokens = self._create_embedding(layout, 0)
+            self.staged_rows = Accelerator(torch.zeros(2, 2, 32, dtype=BF16))
+
+    spec = row_tables.TableSpec("layers.1.engram.embed", 4, 32, "e4m3_ue8m0", heads=4)
+    w = Pinned(torch.arange(1, 5).float().view(4, 1).expand(4, 32).to(torch.float8_e4m3fn).contiguous())
+    scale = Pinned(torch.full((4, 1), 127, dtype=torch.uint8))
+    source = UvaEngramRowSource(spec, 1, w, scale, device=DEV, topology=HOST)
+    steps = dsv41.Steps()
+    layer = dsv41.tiered_engram(Base, {source.owner: source}, steps)(prefix="layers.1.engram")
+    gpu.capturing = True
+    steps.begin()
+    layer.prepare_embeddings(Accelerator(torch.tensor([[1, 2, 0, 3], [0, 0, 2, -1]])))
+    out = layer._ready_rows(2)
+    assert torch.equal(host(out), torch.tensor([[1, 4], [3, 0]], dtype=BF16)[..., None].expand_as(host(out)))
+    gpu.capturing = False
+    source.close()
+
+
+def test_generic_host_method_binds_loaded_bytes_and_closes(gpu, runtime, monkeypatch):
+    from vllm_pqx.config import _HostRamEmbeddingMethod
+
+    layer = torch.nn.Module()
+    layer._pqx_host_ram_exec_device = DEV
+    layer.weight = Pinned(torch.arange(16).view(4, 4).half())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    method = _HostRamEmbeddingMethod()
+    method.process_weights_after_loading(layer)
+    entry = layer._pqx_uva_weight_cache
+    assert entry.frozen and entry.backend == "native"
+    ids = Accelerator(torch.tensor([3, 0]))
+    assert torch.equal(host(method.embedding(layer, ids)), torch.tensor([[12, 13, 14, 15], [0, 1, 2, 3]]).half())
+    method.close(layer)
+    assert entry.native_plan.closed and layer._pqx_uva_weight_cache is None

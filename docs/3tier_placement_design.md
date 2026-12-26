@@ -3,7 +3,7 @@
 ## Phase 1 scope
 
 `src/vllm_pqx/tier_planner.py` plans a single tensor-parallel rank. It allocates no weights and starts no transfers.
-The current selectors, loader, kernels and runtime contract stay unchanged.
+The Phase 1 route matrix describes the original binders. Phase 3 resolves each assignment at load time.
 A CPU plan predicts resource use. It cannot qualify a transport, a graph mode or a release for serving.
 
 Call `plan_table_placement(topology, tables, constraints)` before you reserve the body and KV cache.
@@ -130,7 +130,7 @@ TP2 halves the token shard and the Engram reads per token. Each Engram store sti
 
 These Engram file reads require eager execution or a breakable graph.
 The 11 GB/s verbs example is a Phase 2 projection. Use a measured RDMA mount for 0.3.1.
-A smaller KV reservation can make a K4 table fit on device. Resident and UVA Engram still need Phase 2 binders.
+A smaller KV reservation can make a K4 table fit on device. The Phase 1 matrix treats resident and UVA Engram as projections.
 
 | Qwen4-35B-A3B, 16 GiB device, 14 GiB body, 1 GiB KV | Token table | PLE K4 | PLE K8 |
 | --- | --- | --- | --- |
@@ -144,7 +144,7 @@ Verify the full embedding file extent when TP ranks share a file. The inventory 
 ## Phase 2 native UVA kernels in pqx-ext
 
 Keep the binding registry and custom operation boundary in `ops.py`.
-The current `pqx_uva_embedding` uses Triton. The Qwen4 path gathers packed rows and calls the ring decoder.
+The original `pqx_uva_embedding` uses Triton. The Qwen4 path gathers packed rows and calls the ring decoder.
 Compare the following proposed CUDA and HIP operations against these implementations.
 
 | Proposed operation | Inputs and output |
@@ -167,6 +167,28 @@ Before capture, bind and retain the pinned owner, storage, view and device. Comp
 Include rows on both sides of each 4, 8 and 16 GiB boundary. Check fused outputs against the reference decoder.
 Reject stale bindings and failed canaries. Stop new replays before teardown. Fence every reader stream before unregistering a view.
 Release the pinned owner last. Retain the allocation if completion cannot be proved.
+
+## Phase 3 runtime activation
+
+Use `detect_uva_hardware_topology` and `resolve_tier_plan_activations` to check a plan against the live device.
+Qwen4 accepts an optional `_pqx_placement_plan` on the vLLM config or model before load.
+Use device or pinned host UVA assignments for token and PLE tables.
+A missing plan keeps the existing placement selectors.
+
+`PQX_UVA_BACKEND=auto` selects ABI v1 of `pqx_ext.uva_gather` for discrete CUDA and HIP devices.
+HIP can map host memory with unified addressing off. CUDA requires unified addressing.
+An absent or incompatible extension permits the Triton mapper. A failed hardware check blocks this fallback.
+`native` and `triton` require their selected backend. `staged` disables zero-copy binding.
+The existing embedding operation reads raw 16-bit rows. PLE still decodes the packed rows on the device.
+Use `UvaFp8RowScaleTable` for FP8 rows with FP32 row scales.
+Bind before capture. Stop replay before close. A failed native fence retains the pinned storage for retry.
+
+Keep `PQX_ENGRAM_UVA_POLICY=disabled` until P2-1 closes.
+The default uses the file reader with pinned staging slabs on NVMe or RDMA.
+Only `pinned_host_uva` opts into native E4M3 and UE8M0 reads.
+Set `PQX_ENGRAM_UVA_MAX_BYTES` to limit each table in bytes.
+The loader checks the combined rounded allocations against free host RAM and refuses ring tables, UMA and unknown memory.
+A dummy hash of `-1` returns a zero row.
 
 ## Phase 2 one-sided InfiniBand and RoCE reads
 

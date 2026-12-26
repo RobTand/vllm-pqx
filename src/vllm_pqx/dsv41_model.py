@@ -19,7 +19,8 @@ from .dsv41_tables import FileRowSource, UvaEngramRowSource, open_tables, table_
 from .release import LOAD_FORMAT, RELEASE_ENV, VerifiedFile
 from .row_tables import OpenTable, table_source
 from .spec_ext import LEAF_TRELLIS_FORMATS, MOE_BOUNDARY_TOKENS, MOE_REFERENCE_TOKEN, require, split_tensor_key
-from .tiering import ENGRAM_MODE_ENV, _pinned_alloc_bytes, detect_host_topology, parse_engram_mode, run_all
+from .tiering import (EMBED_MODE_ENV, ENGRAM_MODE_ENV, _pinned_alloc_bytes, detect_host_topology,
+                      parse_embed_mode, parse_engram_mode, run_all)
 from .uva_gather import EngramUvaPolicy, require_discrete_uva_capability
 
 ARCHITECTURE = "DeepseekV41ForCausalLM"
@@ -74,7 +75,11 @@ def check_engine(vllm_config, topology):
             f"DeepSeek V4.1 serves a pinned release: set {RELEASE_ENV} and --load-format {LOAD_FORMAT}")
     require(model.multimodal_config is None or model.multimodal_config.get_limit_per_prompt("image") == 0,
             "a PQX DeepSeek V4.1 artifact holds the text model only; pass --language-model-only")
-    require(host_steps_can_run(vllm_config) or EngramUvaPolicy.from_env().mode == "pinned_host_uva", "the Engram rows are read from files in each step, which a full CUDA graph cannot do: pass --enforce-eager, "
+    use_uva = EngramUvaPolicy.from_env().mode == "pinned_host_uva"
+    require(not use_uva or topology.is_uma is False, "Engram UVA: uma_prohibited")
+    device_reads = use_uva and parse_embed_mode(os.environ.get(EMBED_MODE_ENV)) not in ("nvme", "rdma")
+    require(host_steps_can_run(vllm_config) or device_reads,
+            "the model reads rows from files in each step, which a full CUDA graph cannot do: pass --enforce-eager, "
             "or --compilation-config '{\"cudagraph_mode\": \"PIECEWISE\", \"use_breakable_cudagraph\": true}'")
     share = cache_config.gpu_memory_utilization
     require(topology.is_uma is not True or share is not None and share < 1.0,
@@ -142,9 +147,12 @@ def open_engram(cfg, text, layers):
     device, ext = torch.get_default_device(), None
     policy = EngramUvaPolicy.from_env()
     rings = {table.prefix: table.k for table in cfg.checkpoint.sidecar_specs}
-    specs = {n: table_specs(text, engram_k=rings.get(f"layers.{n}.engram.embed_tokens"))[f"L{n}"] for n in local}
-    if policy.mode == "pinned_host_uva":
-        require(all(s.codec == "e4m3_ue8m0" for s in specs.values()), "Engram UVA requires e4m3_ue8m0, ring refused")
+    rates = {n: rings.get(f"layers.{n}.engram.embed_tokens") for n in local}
+    use_uva = policy.mode == "pinned_host_uva"
+    require(not use_uva or all(k is None for k in rates.values()), "Engram UVA requires e4m3_ue8m0, ring refused")
+    inventory = {k: table_specs(text, engram_k=k) for k in set(rates.values())}
+    specs = {n: inventory[k][f"L{n}"] for n, k in rates.items()}
+    if use_uva:
         topology = detect_host_topology(device=device)
         require_discrete_uva_capability(device, topology=topology)
         sizes = [s.rows * s.row_bytes for s in specs.values()]
@@ -165,7 +173,7 @@ def open_engram(cfg, text, layers):
             files[layer] = table_source(cfg.release, name, tier)
             if type(files[layer]) is VerifiedFile:
                 cleanup.callback(files[layer].close)
-        if policy.mode == "pinned_host_uva":
+        if use_uva:
             for layer in local:
                 table = OpenTable(files[layer], specs[layer], digests[layer], tier)
                 source = UvaEngramRowSource.from_open_table(table, layer, device=device, topology=topology, policy=policy)

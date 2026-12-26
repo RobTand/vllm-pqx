@@ -79,7 +79,7 @@ class TieredTable(nn.Module):
 
 def tiered_engram(base, sources, steps):
     """A subclass of the vLLM Engram layer that reads each table from sources[owner]. It keeps wkv, the gates and the staging buffer.
-    In a breakable graph both file steps run between the segments. In a full graph the source refuses."""
+    File reads run between graph segments. Native UVA reads run on the captured stream."""
     from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture, eager_break_during_capture
 
     device_only = all(getattr(s, "supports_cuda_graph", False) for s in sources.values())

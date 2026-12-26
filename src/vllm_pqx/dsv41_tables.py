@@ -147,8 +147,8 @@ class UvaEngramRowSource:
     def from_open_table(cls, open_table, layer, *, device, topology, ext=None, policy=None):
         """Take the verified descriptor. Read directly into one pinned allocation, then check identity again."""
         table, s = open_table, open_table.spec
-        policy = policy or EngramUvaPolicy.from_env()
         try:
+            policy = policy or EngramUvaPolicy.from_env()
             require(s.codec == "e4m3_ue8m0", "Engram UVA requires e4m3_ue8m0")
             size = s.rows * s.row_bytes
             reason = policy.refusal(size, topology.host_free_bytes)
