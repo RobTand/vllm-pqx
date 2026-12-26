@@ -321,6 +321,43 @@ def test_an_interrupted_wait_retires_the_table(tmp_path):
     rt._RETIRED.remove(table._io)
 
 
+def test_pageable_inverse_transfer_blocks(tmp_path, monkeypatch):
+    path, sha, spec, data = bf16(tmp_path)
+    table = opened(path, spec, sha)
+    op = table.start(torch.tensor([3, 1, 3]))
+    transfer, calls = op.inverse.to, []
+
+    def copy(device, *, non_blocking=False):
+        calls.append((device, non_blocking))
+        return transfer(device, non_blocking=non_blocking)
+
+    monkeypatch.setattr(op.inverse, "to", copy)
+    assert torch.equal(table.decode(table.finish(op)), data[[3, 1, 3]])
+    assert calls == [(table.device, False)]
+    table.close()
+
+
+def test_sync_before_slab_reuse(tmp_path, monkeypatch):
+    path, sha, spec, data = bf16(tmp_path)
+    native, trace = Native(), []
+    table = opened(path, spec, sha, ext=native, budget_bytes=2 * spec.row_bytes)
+    start = native.ngram_gather_start_cpu
+    slabs = {plane.data_ptr(): i for i, (plane,) in enumerate(table._io.slabs)}
+
+    def fence(slab, device):
+        table._io.events[slab] = NS(synchronize=lambda: trace.append(("sync", slab)))
+
+    def read(fd, base, width, ids, first, rows, out):
+        trace.append(("read", slabs[out.data_ptr()]))
+        return start(fd, base, width, ids, first, rows, out)
+
+    monkeypatch.setattr(table._io, "fence", fence)
+    monkeypatch.setattr(native, "ngram_gather_start_cpu", read)
+    assert torch.equal(table.decode(table.finish(table.start(torch.arange(4)))), data[:4])
+    assert trace == [("read", 0), ("read", 1), ("sync", 0), ("read", 0), ("sync", 1), ("read", 1)]
+    table.close()
+
+
 def test_a_failed_copy_is_fenced_before_the_slab_is_free(tmp_path, monkeypatch):
     """The second plane cannot be copied, while the copy of the first one may still run on the device."""
     path, sha, spec, *_ = raw_engram(tmp_path)

@@ -328,7 +328,7 @@ class RowTable:
                 self._pages = 0
             if op.inverse is None:
                 return rows
-            inverse = op.inverse.to(self.device, non_blocking=True)
+            inverse = op.inverse.to(self.device)
             return rows.index_select(0, inverse) if out is None else torch.index_select(rows, 0, inverse, out=out)
 
     def cancel(self, op: ReadOp):
