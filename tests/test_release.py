@@ -11,14 +11,8 @@ import pytest
 import torch
 
 from _checkpoint import INDEX, MODEL, QCFG, configured, dense, ple, write
+from _dsv41 import pin as seal
 from vllm_pqx import release, spec
-
-
-def seal(root):
-    names = sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() and p.name != release.MANIFEST)
-    text = "".join(f"{hashlib.sha256((root / n).read_bytes()).hexdigest()}  {n}\n" for n in names)
-    (root / release.MANIFEST).write_text(text)
-    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def load(root, pin):
@@ -30,7 +24,7 @@ def load(root, pin):
 def test_any_changed_byte_is_refused(tmp_path, name):
     pin = seal(write(tmp_path, index=True))
     ck, r = load(tmp_path, pin)
-    assert ck.physical_non_pad_keys and r.verified == {MODEL}
+    assert ck.physical_non_pad_keys and r.verified == {MODEL, QCFG, "config.json", INDEX}
     r.recheck()
     path = tmp_path / name
     raw, at = bytearray(path.read_bytes()), -2
@@ -45,6 +39,54 @@ def test_any_changed_byte_is_refused(tmp_path, name):
             r.recheck()
     with pytest.raises(ValueError, match=f"{name} differs from SHA256SUMS"):
         load(tmp_path, pin)
+
+
+@pytest.mark.parametrize("name", ["tokenizer.json", "tokenizer_config.json", "generation_config.json", "chat_template.jinja",
+                                  "aux/data.safetensors", "engram/L1.safetensors"])
+def test_listed_auxiliary_files_are_required(tmp_path, name):
+    write(tmp_path)
+    path = tmp_path / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b"original")
+    pin = seal(tmp_path)
+    _, pinned = load(tmp_path, pin)
+    path.write_bytes(b"modified!")
+    with pytest.raises(ValueError, match=f"{name} changed after"):
+        spec.load_and_validate_checkpoint(tmp_path, release=pinned)
+    with pytest.raises(ValueError, match=f"{name} differs from SHA256SUMS"):
+        load(tmp_path, pin)
+    path.unlink()
+    with pytest.raises(FileNotFoundError, match=name):
+        load(tmp_path, pin)
+
+
+@pytest.mark.parametrize("rings", [False, True])
+def test_only_raw_engram_tables_wait_for_their_stage(tmp_path, monkeypatch, rings):
+    from _dsv41 import one_layer, release as write_release
+    from vllm_pqx import dsv41_model as dm, tiering
+
+    text = one_layer()
+    pin = write_release(tmp_path, text, rings=rings)
+    name = "engram/L0.safetensors"
+    path = tmp_path / name
+    raw = bytearray(path.read_bytes())
+    raw[-1] ^= 1
+    path.write_bytes(raw)
+    if rings:
+        with pytest.raises(ValueError, match=f"{name} differs from SHA256SUMS"):
+            load(tmp_path, pin)
+    else:
+        ck, r = load(tmp_path, pin)
+        assert name not in r.fds and r.verified == r.digests.keys() - {name}
+        monkeypatch.setattr(dm, "parse_engram_mode", lambda mode: tiering.storage_of(path).kind)
+        with pytest.raises(ValueError, match="file sha256 differs"):
+            dm.open_engram(NS(checkpoint=ck, release=r), text, [0])
+        extra = tmp_path / "engram/L1.safetensors"
+        extra.write_bytes(raw)
+        pin = seal(tmp_path)
+        extra.unlink()
+        with pytest.raises(FileNotFoundError, match="engram/L1.safetensors"):
+            load(tmp_path, pin)
 
 
 def test_sidecars_are_hashed_too(tmp_path):
@@ -172,7 +214,7 @@ def test_header_and_digest_read_one_descriptor(swapped, monkeypatch):
 
     monkeypatch.setattr(spec, "_read_shard", read_then_swap)
     _, r = load(swapped.live, os.environ[release.RELEASE_ENV])
-    assert opened.count(MODEL) == 1 and r.verified == {MODEL}
+    assert opened.count(MODEL) == 1 and r.verified == {MODEL, QCFG, "config.json", INDEX}
     r.verified.clear()
     r.digests[MODEL] = "0" * 64
     with pytest.raises(ValueError, match="differs from SHA256SUMS"):

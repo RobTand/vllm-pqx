@@ -720,14 +720,21 @@ def _tied(cfg, hf_config, leaves):
 
 def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=SUPPORTED_TOKENS,
                                  auxiliary_groups=None, release=None) -> CheckpointSpec:
-    """release (release.Release) binds every byte to one outside digest. Metadata is parsed from verified bytes. The
-    headers, pads and markers of each shard and sidecar are read from the descriptor that is then hashed in full."""
+    """Parse pinned metadata from verified bytes. Hash each shard and declared sidecar through its header descriptor."""
     root = Path(model_dir)
+    if release is not None:
+        release.recheck()
     cfg = read_metadata(root / "config.json", release and release.read("config.json"))
     q, sidecar_sha256 = _config(root, cfg, supported_tokens, release)
     shards, tables, pads, locations = _physical(root, q, release)
     if release is not None:
-        release.verify(sorted({path.name for path, _ in locations.values()} | {rel for rel, _, _ in tables.values()}))
+        pending = release.digests.keys() - release.verified
+        if cfg.get("model_type") == "deepseek_v41":
+            # open_engram hashes the raw table on the tier that serves this layer.
+            for layer in cfg["text_config"]["engram_layer_ids"]:
+                if type(layer) is int and f"layers.{layer}.engram.embed_tokens" not in tables:
+                    pending.discard(f"engram/L{layer}.safetensors")
+        release.verify(sorted(pending | {path.name for path, _ in locations.values()} | {rel for rel, _, _ in tables.values()}))
     excluded = tuple(q.get("excluded_components", ()))
     covered = sorted(p for p in tables for c in excluded if in_component(p, c))
     require(not covered, f"excluded_components cover sidecars {covered}")

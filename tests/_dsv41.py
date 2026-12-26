@@ -29,6 +29,12 @@ def text_config(released, **changes):
     return released | SMALL | changes
 
 
+def one_layer():
+    return text_config(dict(hc_mult=2, num_hidden_layers=1, o_groups=8, compress_ratios=[1],
+                            kv_source_layer_ids=[], index_source_layer_ids=[], engram_layer_ids=[0],
+                            engram_max_ngram_size=4), engram_num_embeddings=[sum(PRIMES[:6])])
+
+
 class Content:
     """Seeded tensors. A leaf has the same content on every rank that builds the release."""
 

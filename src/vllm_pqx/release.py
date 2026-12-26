@@ -1,4 +1,5 @@
-"""One digest from outside the artifact vouches for every byte of it: the digest of the release's SHA256SUMS file."""
+"""Pin SHA256SUMS with an external digest. Check listed files at load time, except for raw DeepSeek V4.1
+Engram tables. OpenTable checks those files when the stage that uses them opens them."""
 
 import hashlib
 import os
@@ -48,8 +49,7 @@ def _close_all(fds):
 
 
 class Release:
-    """The files of a pinned release. Each one is opened once, and the header parser, the digest and the weight loader
-    all read that descriptor. A path that changes during the load therefore supplies nothing."""
+    """The header parser, digest check and weight loader share a descriptor for each shard."""
 
     def __init__(self, root, pin):
         self.root, self.pin, self.seen, self.verified = Path(root), (pin or "").lower(), {}, set()
@@ -108,6 +108,7 @@ class Release:
         """The bytes that were verified. Parse these, never the path again."""
         raw = self._small(name)
         require(hashlib.sha256(raw).hexdigest() == self.digest(name), f"{name} differs from {MANIFEST}")
+        self.verified.add(name)
         return raw
 
     def verify(self, names, workers=8):
