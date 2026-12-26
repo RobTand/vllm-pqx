@@ -1,11 +1,13 @@
 """Pin SHA256SUMS with an external digest. Check listed files at load time, except for raw DeepSeek V4.1
 Engram tables. OpenTable checks those files when the stage that uses them opens them."""
 
+import fcntl
 import hashlib
 import os
 import re
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import InitVar, dataclass
 from pathlib import Path
 
 from .spec_ext import MAX_METADATA_BYTES, require
@@ -14,6 +16,7 @@ RELEASE_ENV = "PQX_RELEASE_SHA256"
 MANIFEST = "SHA256SUMS"
 LOAD_FORMAT = "pqx"  # loader.PqxModelLoader, the only loader that reads the verified descriptors.
 BLOCK = 1 << 24
+_ISSUER = object()
 
 
 def identity(fd):
@@ -46,6 +49,25 @@ def hash_fd(fd, size, head=b""):
 def _close_all(fds):
     while fds:
         os.close(fds.popitem()[1])
+
+
+@dataclass(frozen=True, eq=False)
+class VerifiedFile:
+    """One verified descriptor. Only its first reader can take ownership."""
+
+    name: str
+    sha256: str
+    identity: tuple
+    fd: int
+    issuer: InitVar[object]
+
+    def __post_init__(self, issuer):
+        require(issuer is _ISSUER, "only Release can issue a verified file")
+        object.__setattr__(self, "close", weakref.finalize(self, os.close, self.fd))
+
+    def take_fd(self):
+        require(self.close.detach() is not None, f"{self.name}: descriptor already consumed")
+        return self.fd
 
 
 class Release:
@@ -81,13 +103,30 @@ class Release:
         """The one descriptor of a file. vLLM copies the config to its workers, and a copy opens the file again: the same
         unchanged file has the same identity, and any other file must pass the digest again."""
         if name not in self.fds:
-            self.fds[name] = os.open(self.root / name, os.O_RDONLY | os.O_CLOEXEC)
-            now = identity(self.fds[name])
-            if self.seen.setdefault(name, now) != now:
-                self.seen[name] = now
-                if name in self.verified:
-                    self.verify([name])
+            fd = os.open(self.root / name, os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                now = identity(fd)
+                if name in self.verified and self.seen[name] != now:
+                    self._verify(name, fd, now)
+            except BaseException:
+                os.close(fd)
+                raise
+            self.seen[name], self.fds[name] = now, fd
         return self.fds[name]
+
+    def open_verified(self, name) -> VerifiedFile:
+        """Give a table its own descriptor so it can keep reading after the loader closes the release."""
+        require(name in self.verified, f"{name} is not verified")
+        fd, expected = self.fd(name), self.seen[name]
+        error = f"{name} changed after its digest was verified"
+        require(identity(fd) == expected, error)
+        dup = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 0)
+        try:
+            require(identity(dup) == expected, error)
+            return VerifiedFile(name, self.digest(name), expected, dup, _ISSUER)
+        except BaseException:
+            os.close(dup)
+            raise
 
     def file(self, name):
         """A new unbuffered binary file object at the start of the same open file."""
@@ -111,13 +150,15 @@ class Release:
         self.verified.add(name)
         return raw
 
+    def _verify(self, name, fd, expected):
+        require(hash_fd(fd, expected[2]) == self.digest(name), f"{name} differs from {MANIFEST}")
+        require(identity(fd) == expected, f"{name} changed while it was hashed")
+
     def verify(self, names, workers=8):
         """Hash whole files in parallel. A file must keep the identity that it had when it was opened, so bytes that were
         parsed before the hash are the bytes that the hash covers."""
         def one(name):
-            fd = self.fd(name)
-            require(hash_fd(fd, os.fstat(fd).st_size) == self.digest(name), f"{name} differs from {MANIFEST}")
-            require(identity(fd) == self.seen[name], f"{name} changed while it was hashed")
+            self._verify(name, self.fd(name), self.seen[name])
 
         with ThreadPoolExecutor(workers) as pool:
             list(pool.map(one, names))

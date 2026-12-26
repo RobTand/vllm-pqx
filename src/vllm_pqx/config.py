@@ -24,7 +24,7 @@ from .grouped_linear import PqxGroupedLinearMethod, group_leaves, is_grouped_lin
 from .linear import PqxLinearMethod
 from .native_dispatch import detect_hardware_profile, plan_native_dispatch
 from .release import LOAD_FORMAT, RELEASE_ENV, Release
-from .tiering import (EMBED_MODE_ENV, NVME_ROOT_ENV, RDMA_ROOT_ENV, EmbedPlacementDecision, detect_host_topology,
+from .tiering import (EMBED_MODE_ENV, NVME_ROOT_ENV, EmbedPlacementDecision, detect_host_topology,
                       parse_embed_mode, select_embed_placement, storage_of)
 from .spec import (component_names, in_component, load_and_validate_checkpoint, mapped_tensor_key,
                    register_auxiliary_group, validate_raw_quant_config)
@@ -321,32 +321,35 @@ class _StreamedEmbeddingMethod:
 EMBED_INLINE_ROWS = {"nvme": 4, "rdma": 1}
 
 
-def _embed_path(cfg, leaf, mode):
-    """The shard that holds embed_tokens, in the local or RDMA copy of the release that the environment names."""
+def _embed_shard(cfg, leaf):
     key, = leaf.stored_tensors
-    name = cfg.checkpoint.key_files[key]
-    return name, os.path.join(os.environ.get(RDMA_ROOT_ENV if mode == "rdma" else NVME_ROOT_ENV) or cfg.release.root, name)
+    return cfg.checkpoint.key_files[key]
 
 
 def _streamed_embedding(cfg, leaf, prefix, mode):
     """embed_tokens from a verified copy of its shard on the storage kind that mode names. Nothing else is accepted."""
     from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture, eager_break_during_capture
 
-    from .row_tables import OpenTable, RowTable, TableSpec
+    from .row_tables import OpenTable, RowTable, TableSpec, table_source
 
     require(cfg.release is not None, f"{EMBED_MODE_ENV}={mode} needs {RELEASE_ENV}")
     (_, desc), = leaf.stored_tensors.items()
     require(desc["dtype"] in ("BF16", "bfloat16") and len(desc["shape"]) == 2, f"{prefix}: {mode} needs one BF16 table")
-    name, path = _embed_path(cfg, leaf, mode)
+    name = _embed_shard(cfg, leaf)
     rows, dim = desc["shape"]
     device = torch.get_default_device()
     try:
         import pqx_ext as ext
     except ImportError:
         ext = None  # The reads then use Python threads, which RowTable refuses on a GPU.
-    table = OpenTable(path, TableSpec(leaf.raw_name, rows, dim, "bf16"), cfg.release.digest(name), mode)
-    return _StreamedEmbeddingMethod(RowTable(table, device=device, ext=ext, inline_rows=EMBED_INLINE_ROWS[mode]),
-                                     eager_break_during_capture, BreakableCUDAGraphCapture.is_active)
+    spec, digest = TableSpec(leaf.raw_name, rows, dim, "bf16"), cfg.release.digest(name)
+    table = OpenTable(table_source(cfg.release, name, mode), spec, digest, mode)
+    try:
+        table = RowTable(table, device=device, ext=ext, inline_rows=EMBED_INLINE_ROWS[mode])
+        return _StreamedEmbeddingMethod(table, eager_break_during_capture, BreakableCUDAGraphCapture.is_active)
+    except BaseException:
+        table.close()
+        raise
 
 
 def host_steps_can_run(vllm_config):
@@ -1035,8 +1038,11 @@ class PqxConfig(QuantizationConfig):
                     body_bytes = (raw_body_bytes + tp_size - 1) // tp_size if raw_body_bytes else 0
                     kv_bytes = _estimate_auto_embed_kv_bytes(topo) if topo.is_uma is False else None
                     streams = topo.is_uma is True and _embed_can_stream(self, leaf)
-                    if streams and storage_of(path := _embed_path(self, leaf, "nvme")[1]).kind == "nvme":
-                        topo = replace(topo, nvme_roots=(Path(path).parent,))
+                    if streams:
+                        name, mirror = _embed_shard(self, leaf), os.environ.get(NVME_ROOT_ENV)
+                        path = Path(mirror or self.release.root) / name
+                        if storage_of(path if mirror or name not in self.release.verified else self.release.fd(name)).kind == "nvme":
+                            topo = replace(topo, nvme_roots=(path.parent,))
                     decision = select_embed_placement(
                         topo,
                         embed_bytes=embed_bytes,

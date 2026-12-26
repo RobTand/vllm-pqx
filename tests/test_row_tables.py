@@ -12,8 +12,10 @@ import pytest
 import torch
 
 import _oracle
+import _checkpoint
 from _dsv41 import ring_dequant
-from vllm_pqx import dsv41_tables, row_tables as rt, tiering
+from test_release import load, record_hashes, seal
+from vllm_pqx import dsv41_model, dsv41_tables, release, row_tables as rt, tiering
 
 DTYPE = {"BF16": 2, "F8_E4M3": 1, "F8_E8M0": 1, "I16": 2, "F16": 2, "I64": 8}
 
@@ -545,7 +547,7 @@ def test_hash_matches_the_definition_and_keeps_tokens_older_than_a_pad():
     assert not torch.equal(dsv41_tables.engram_rows(a, vectors, pad), dsv41_tables.engram_rows(b, vectors, pad))
 
 
-def ring_file(tmp_path, spec, shards=1, metadata=None, edit=None, drop=(), change=None):
+def ring_tensors(spec, shards=1, change=None):
     """A sidecar with finite scales and random trellis bits: every bit pattern of a trellis is a valid code."""
     g, width, owner = torch.Generator().manual_seed(11), spec.row_bytes // 2, spec.owner
     rows = torch.randint(-32768, 32768, (spec.rows, width), dtype=torch.int16, generator=g)
@@ -560,14 +562,148 @@ def ring_file(tmp_path, spec, shards=1, metadata=None, edit=None, drop=(), chang
     for name, values in spec.companions.items():
         tensors[f"{owner}.{name}"] = ("I64", (len(values),), struct.pack(f"<{len(values)}q", *values))
     meta = {"format": "pqx_ngram_trellis", "version": "1", "codebook": "mul1", "source": "", "K": str(spec.k), "row_dim": str(spec.dim),
-            "rows": str(spec.rows), "shard_rows": str(per)} | (metadata or {})
+            "rows": str(spec.rows), "shard_rows": str(per)}
+    return tensors, meta, rows, bias
+
+
+def ring_file(tmp_path, spec, shards=1, metadata=None, edit=None, drop=(), change=None):
+    tensors, meta, rows, bias = ring_tensors(spec, shards, change)
     path = tmp_path / "ring.safetensors"
-    return path, write(path, {k: v for k, v in tensors.items() if k not in drop}, metadata=meta, edit=edit), rows, bias
+    sha = write(path, {k: v for k, v in tensors.items() if k not in drop}, metadata=meta | (metadata or {}), edit=edit)
+    return path, sha, rows, bias
 
 
 def ring_spec(layer="L14", **changes):
     spec = dsv41_tables.table_specs(small_config(), engram_k=4)[layer]
     return rt.TableSpec(**{f: getattr(spec, f) for f in ("owner", "rows", "dim", "codec", "heads", "k", "companions")} | changes)
+
+
+@pytest.fixture
+def rings(tmp_path, monkeypatch):
+    root, live = tmp_path / "release", tmp_path / "live"
+    (root / "engram").mkdir(parents=True)
+    live.symlink_to(root)
+    rows, storage, names = {}, {}, []
+    for layer in ("L1", "L14"):
+        spec = ring_spec(layer)
+        tensors, meta, rows[spec.owner], _ = ring_tensors(spec)
+        names.append(f"engram/{layer}.safetensors")
+        write(root / names[-1], tensors, metadata=meta)
+        storage.update(_checkpoint.descriptors(tensors))
+        storage[spec.owner]["quant_format"] = "mul1_ring"
+    _checkpoint.write(root, index=True, changes={"ngram_sidecars": names}, edit=lambda s: s.update(storage))
+    hashed = record_hashes(monkeypatch)
+    ck, r = load(live, seal(root))
+    monkeypatch.setattr(tiering, "storage_of", lambda fd: NS(kind="nvme"))
+    yield NS(checkpoint=ck, release=r, root=root, live=live, rows=rows, hashed=hashed, names=names)
+    r.close()
+
+
+def test_engram_keeps_both_verified_files_across_a_path_swap(rings, tmp_path, monkeypatch):
+    other = tmp_path / "other"
+    (other / "engram").mkdir(parents=True)
+    for name, rows in zip(rings.names, rings.rows.values()):
+        raw = (rings.root / name).read_bytes()
+        payload = rows.numpy().tobytes()
+        (other / name).write_bytes(raw.replace(payload, bytes(len(payload))))
+        assert (other / name).read_bytes() != raw
+    (tmp_path / "next").symlink_to(other)
+    os.replace(tmp_path / "next", rings.live)
+    monkeypatch.setattr(rt, "open_fd", lambda *a: pytest.fail("reopened a sidecar"))
+    sources = dsv41_model.open_engram(rings, small_config(), [1, 14])
+    rings.release.close()
+    assert sources.keys() == rings.rows.keys()
+    for name, owner in zip(rings.names, rings.rows):
+        assert rings.hashed.count((rings.root / name).stat().st_ino) == 1
+        table, rows = sources[owner].table, rings.rows[owner]
+        fd = table._io.table.fd
+        assert torch.equal(table.finish(table.start(torch.arange(len(rows)))).view(torch.int16), rows)
+        table.close()
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+
+def test_engram_verifies_a_separate_mirror(rings, tmp_path, monkeypatch):
+    mirror = tmp_path / "mirror"
+    (mirror / "engram").mkdir(parents=True)
+    name = rings.names[0]
+    path = mirror / name
+    path.write_bytes((rings.root / name).read_bytes())
+    monkeypatch.setenv(tiering.NVME_ROOT_ENV, str(mirror))
+    source, = dsv41_model.open_engram(rings, small_config(), [1]).values()
+    assert rings.hashed.count(path.stat().st_ino) == 1
+    assert os.path.samestat(os.fstat(source.table._io.table.fd), path.stat())
+    source.table.close()
+
+
+def test_path_keyword_keeps_the_digest_check(tmp_path):
+    path, sha, spec, _ = bf16(tmp_path)
+    with pytest.raises(ValueError, match="sha256 differs"):
+        rt.OpenTable(path=path, spec=spec, sha256="0" * 64, tier=here(path))
+    rt.OpenTable(path=path, spec=spec, sha256=sha, tier=here(path)).close()
+
+
+def test_raw_engram_still_hashes_the_file(tmp_path, monkeypatch):
+    (tmp_path / "engram").mkdir()
+    path, _, _, values, scales = raw_engram(tmp_path / "engram", rows=ring_spec("L1").rows, dim=32)
+    hashed = record_hashes(monkeypatch)
+    ck, r = load(tmp_path, seal(_checkpoint.write(tmp_path)))
+    monkeypatch.setattr(tiering, "storage_of", lambda fd: NS(kind="nvme"))
+    source, = dsv41_model.open_engram(NS(checkpoint=ck, release=r), small_config(), [1]).values()
+    assert hashed.count(path.stat().st_ino) == 1
+    table = source.table
+    assert torch.equal(table.finish(table.start(torch.arange(len(values)))), torch.cat((values, scales), 1))
+    table.close()
+    r.close()
+
+
+@pytest.mark.parametrize("fault", ["digest", "tier", "changed"])
+def test_bad_verified_source_closes_its_fd(rings, fault):
+    r, name = rings.release, rings.names[0]
+    source = r.open_verified(name)
+    digest = "0" * 64 if fault == "digest" else r.digest(name)
+    if fault == "changed":
+        with (rings.root / name).open("ab") as file:
+            file.write(b"x")
+        with pytest.raises(ValueError, match="changed after"):
+            r.open_verified(name)
+    match = {"digest": "sha256 differs", "tier": "tier rdma is required", "changed": "changed after"}
+    with pytest.raises(ValueError, match=match[fault]):
+        rt.OpenTable(source, ring_spec("L1"), digest, "rdma" if fault == "tier" else "nvme")
+    with pytest.raises(OSError):
+        os.fstat(source.fd)
+
+
+@pytest.mark.parametrize("fault", ["issue", "open", "budget", "missing"])
+def test_partial_engram_failure_closes_all_descriptors(rings, monkeypatch, fault):
+    r, issued = rings.release, []
+    real = r.open_verified
+
+    def issue(name):
+        if issued and fault == "issue":
+            raise ValueError("cannot issue")
+        issued.append(real(name))
+        return issued[-1]
+
+    monkeypatch.setattr(r, "open_verified", issue)
+    if fault == "issue":
+        with pytest.raises(ValueError, match="cannot issue"):
+            dsv41_model.open_engram(rings, small_config(), [1, 14])
+    else:
+        files = {n: issue(n) for n in rings.names}
+        specs = dict(zip(files, (ring_spec("L1"), ring_spec("L14"))))
+        digests = {n: r.digest(n) for n in files}
+        if fault == "open":
+            digests[rings.names[1]] = "0" * 64
+        if fault == "missing":
+            del digests[rings.names[1]]
+        match = {"open": "sha256 differs", "budget": "below two rows", "missing": "L14"}
+        with pytest.raises(KeyError if fault == "missing" else ValueError, match=match[fault]):
+            dsv41_tables.open_tables(specs, files, digests, tier="nvme", budget_bytes=1 if fault == "budget" else 4096)
+    assert len(issued) == (1 if fault == "issue" else 2)
+    for source in issued:
+        with pytest.raises(OSError):
+            os.fstat(source.fd)
 
 
 def by_oracle(rows, bias, heads, k):

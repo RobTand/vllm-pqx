@@ -9,16 +9,17 @@ import json
 import os
 import re
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import cache
 
 import torch
 
 from .dsv41 import Steps, TieredTable, step_state, tiered_engram
 from .dsv41_tables import FileRowSource, open_tables, table_specs
-from .release import LOAD_FORMAT, RELEASE_ENV
+from .release import LOAD_FORMAT, RELEASE_ENV, VerifiedFile
+from .row_tables import table_source
 from .spec_ext import LEAF_TRELLIS_FORMATS, MOE_BOUNDARY_TOKENS, MOE_REFERENCE_TOKEN, require, split_tensor_key
-from .tiering import ENGRAM_MODE_ENV, NVME_ROOT_ENV, RDMA_ROOT_ENV, detect_host_topology, parse_engram_mode
+from .tiering import ENGRAM_MODE_ENV, detect_host_topology, parse_engram_mode
 
 ARCHITECTURE = "DeepseekV41ForCausalLM"
 # A checkpoint with the second name gets a clear refusal, because vLLM keys the settings of this model on the first one.
@@ -140,16 +141,23 @@ def open_engram(cfg, text, layers):
     device, ext = torch.get_default_device(), None
     if device.type == "cuda":
         import pqx_ext as ext
-    root = os.environ.get(RDMA_ROOT_ENV if tier == "rdma" else NVME_ROOT_ENV) or cfg.release.root
     rings = {table.prefix: table.k for table in cfg.checkpoint.sidecar_specs}
     specs, files, digests = {}, {}, {}
-    for layer in local:
-        owner = f"layers.{layer}.engram.embed_tokens"
-        name = cfg.checkpoint.sidecar_files.get(owner, f"engram/L{layer}.safetensors")
-        specs[layer] = table_specs(text, engram_k=rings.get(owner))[f"L{layer}"]
-        files[layer], digests[layer] = os.path.join(root, name), cfg.release.digest(name)
-    tables = open_tables(specs, files, digests, tier=tier, device=device, ext=ext)
-    return {(source := FileRowSource(table, layer)).owner: source for layer, table in tables.items()}
+    with ExitStack() as cleanup:
+        for layer in local:
+            owner = f"layers.{layer}.engram.embed_tokens"
+            name = cfg.checkpoint.sidecar_files.get(owner, f"engram/L{layer}.safetensors")
+            specs[layer] = table_specs(text, engram_k=rings.get(owner))[f"L{layer}"]
+            digests[layer] = cfg.release.digest(name)
+            files[layer] = table_source(cfg.release, name, tier)
+            if type(files[layer]) is VerifiedFile:
+                cleanup.callback(files[layer].close)
+        tables = open_tables(specs, files, digests, tier=tier, device=device, ext=ext)
+        for table in tables.values():
+            cleanup.callback(table.close)
+        sources = {(source := FileRowSource(table, layer)).owner: source for layer, table in tables.items()}
+        cleanup.pop_all()
+        return sources
 
 
 def join_experts(routed, shared, reduce, *, partial):
