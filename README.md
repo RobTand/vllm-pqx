@@ -61,10 +61,10 @@ The checkpoint declares `quant_method: "pqx"`, so no `--quantization` option is 
 - Rotated native layers apply the Hadamard transforms on the specified sides.
 - Token embeddings support ring quantization. The reader validates n-gram (PLE)
   sidecars (`pqx_ngram_trellis`, with wire-reader compatibility for existing
-  `exl3_ngram_trellis` sidecar files). Qwen4 (`Qwen4Exp` / `Qwen4Moe`) binds its PLE
-  sidecar automatically through `vllm_pqx:register`; other architectures require an
-  explicit binding. A `pqx-1.0` configuration can list several tables in
-  `ngram_sidecars`.
+  `exl3_ngram_trellis` sidecar files). `vllm_pqx:register` binds sidecars automatically for
+  Qwen4 (`Qwen4Exp` / `Qwen4Moe`) and DeepSeek V4.1 (`DeepseekV41ForCausalLM`).
+  Other architectures need an explicit binding. A `pqx-1.0` configuration can list
+  several tables in `ngram_sidecars`.
 - The plugin reports `get_min_capability() == 80`. MPS does not support `.double()`.
 - Unknown `must_understand` capability tokens fail closed. Call
   `config.verify_complete_consumption(model)` after loading to check model
@@ -131,9 +131,11 @@ Optional environment overrides:
 
 ### Pinned releases
 
-`PQX_RELEASE_SHA256` is the SHA-256 of the `SHA256SUMS` file in the checkpoint directory. With it, every file is hashed
-through one open descriptor, and `--load-format pqx` reads the weights from those same descriptors. A pinned release
-refuses every other load format.
+`PQX_RELEASE_SHA256` pins the SHA-256 digest of `SHA256SUMS` in the checkpoint directory.
+At load start, PQX checks each shard, each declared n-gram sidecar and all other listed files, including tokenizer files.
+Only raw DeepSeek V4.1 Engram tables for configured layers without a ring sidecar wait until their pipeline stage opens them.
+`OpenTable` then checks the full file on the selected storage tier against `SHA256SUMS`.
+A pinned release requires `--load-format pqx`, which reads weights from the verified shard descriptors.
 
 ### KV cache files
 
@@ -148,15 +150,21 @@ vLLM's `NixlConnector`.
 other checkpoint gets vLLM's own class. The class serves the text model on CUDA:
 
 ```bash
-PQX_RELEASE_SHA256=<digest of SHA256SUMS> vllm serve RELEASE_DIRECTORY --load-format pqx \
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PQX_RELEASE_SHA256="$RELEASE_DIGEST" \
+  vllm serve RELEASE_DIRECTORY --load-format pqx \
   --language-model-only --enforce-eager --gpu-memory-utilization 0.85
 ```
+
+Set `RELEASE_DIGEST` to the trusted SHA-256 digest of `SHA256SUMS`.
+Expandable segments reduce CUDA allocator fragmentation on unified memory.
+At 128K, PyTorch held 3.14 GB with this setting and 18.00 GB by default, excluding the KV cache.
 
 - The artifact uses the names of the released checkpoint, with `lm_head` for the head, `wo_a.g0` to `wo_a.g7` for the grouped
   projection and `ffn.gate.e_score_correction_bias` for the router bias. `lm_head` is a URTQ leaf, and its logits are FP32.
 - The two Engram tables stay in files of the release: a ring sidecar in `ngram_sidecars`, or `engram/L<layer>.safetensors`
   with the planes of the source checkpoint. `SHA256SUMS` must list them. `PQX_ENGRAM_MODE` selects `nvme` (default) or
   `rdma`, and `PQX_NVME_ROOT` or `PQX_RDMA_ROOT` can name another copy of the release. The tables are never resident.
+- ZFS datasets have no `/sys/class/block/<name>` entry. PQX classifies them as `disk` even on NVMe, so the default `nvme` tier refuses them.
 - The rows are read in each step, so full CUDA graphs are refused. Use eager mode, or breakable graphs with
   `--compilation-config '{"cudagraph_mode": "PIECEWISE", "use_breakable_cudagraph": true}'`.
 - On unified memory, `--gpu-memory-utilization` below 1.0 is required, because vLLM's KV cache can grow to all of the memory.
