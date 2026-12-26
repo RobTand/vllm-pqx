@@ -5,6 +5,7 @@ import json
 import os
 import pickle
 import struct
+import sys
 from types import SimpleNamespace as NS
 
 import pytest
@@ -142,6 +143,26 @@ def test_a_shard_that_changes_in_place_during_the_load_is_refused(swapped):
     config = NS(quant_config=swapped.cfg, model=NS(load_weights=load_weights))
     with pytest.raises(ValueError, match="changed after its digest"):
         swapped.loader.load_model(config, NS(model=str(swapped.live)))
+
+
+def test_only_expert_parallel_loading_needs_the_vllm_filter(tmp_path, runtime, monkeypatch):
+    import vllm_pqx
+
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.ep_weight_filter", None)
+    vllm_pqx.register()
+    assert runtime.registered == [("pqx", runtime.config)]
+    write(tmp_path, weights(1), index=True)
+    monkeypatch.setenv(release.RELEASE_ENV, seal(tmp_path))
+    seen, loader = {}, runtime.loaders["pqx"]()
+    config = NS(quant_config=configured(runtime, tmp_path), model=NS(load_weights=seen.update))
+    model = NS(model=str(tmp_path))
+    loader.local_expert_ids = {0}
+    with pytest.raises(ImportError, match="ep_weight_filter"):
+        loader.load_model(config, model)
+    assert not seen
+    loader.local_expert_ids = None
+    assert loader.load_model(config, model) is config.model
+    assert seen.keys() == weights(1).keys() and seen["norm.weight"].tolist() == [1.0] * 4
 
 
 def test_the_loader_serves_only_the_pinned_release(swapped, monkeypatch):
