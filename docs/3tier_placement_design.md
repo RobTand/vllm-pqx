@@ -7,7 +7,8 @@ The current selectors, loader, kernels and runtime contract stay unchanged.
 A CPU plan predicts resource use. It cannot qualify a transport, a graph mode or a release for serving.
 
 Call `plan_table_placement(topology, tables, constraints)` before you reserve the body and KV cache.
-Use a single snapshot of free bytes for all three inputs. Exclude the planned tables from the body.
+Supply both `body_bytes` and `kv_bytes` explicitly. Use a single snapshot of free bytes.
+Exclude the planned tables from the body. Include file headers and companion tensors in separate reservations.
 Include all other persistent tensors, runtime workspaces and page-cache allowances in the reservations.
 Supply one ID per independent physical pool. Do not count aliases or shared free space twice.
 Coordinate shared store reservations across ranks before each plan.
@@ -20,23 +21,36 @@ Coordinate shared store reservations across ranks before each plan.
 
 On UMA, a host copy frees 0 B and can double memory use. An unknown memory type has the same restriction.
 No host table or separate host capacity is available in either case.
-The device pool pays for the shared staging budget once. The default is 16 MiB.
-Reserve each override. Divide the balance in proportion to expected traffic, with at least two rows per stream.
-With only fixed overrides, charge their sum. Refuse a sum above the budget or a share below two rows.
+The device pool must have space for the full UMA budget when any staged table has no override.
+The default is 16 MiB. Deduct the actual bytes of fixed overrides first.
+Divide the balance by traffic. Give each stream its minimum allocation for two rows first if its proportional share is too small.
+Process the largest ratio of minimum allocation to traffic first.
+Select the largest whole row count per buffer that fits each share after rounding. Leave any unused bytes free.
+With only fixed overrides, require space for their actual sum. Never exceed the budget.
 
 On discrete devices, reserve the full host margin before allocation. Refuse a snapshot that cannot cover the margin.
-Count each pinned table and each external stream's staging allocation.
-The default staging allocation is 16 MiB per table. Each allocation rounds up to a power of two with a 4 KiB minimum.
-Use one allocation per stream with two views. If the binder uses separate plane allocations, price each slab before admission.
+Count each pinned table and all staging slabs, including those for `staged_host` without UVA.
+The default nominal staging budget is 16 MiB per table.
+Pass `staging_budget_bytes` to `RowTable` as `budget_bytes`. A table override sets this nominal value.
+Each of two buffers holds `floor(budget_bytes / (2 × row_bytes))` rows, with at least one row per buffer.
+Each plane uses a separate slab. On CUDA, including UMA, round each pinned slab up to a power of two with a 4 KiB minimum.
+Charge their sum as `staging_bytes`. Both fields are zero for resident and UVA reads.
 Never infer the allocation from file length alone. A 49,920,801,840 B table needs a 64 GiB pinned slab.
 
 Use `detect_hardware_topology` for configured roots, backend memory attributes and available host memory.
+If no roots are supplied, use `PQX_NVME_ROOT`, then `release_root`. An explicit empty list disables this search.
 Use `HardwareTopology.from_host_topology` for an existing snapshot. The bridge retains the original tier measurements.
 An exact tier ID overrides a family measurement. Divide `gather_32k_mbps` in decimal MB/s by 1,000 for GB/s.
-Use the median gather latency in microseconds. For an unmeasured link, multiply Gbit/s by 0.88 and divide by eight.
-A 100 Gbit/s link gives an estimate of 11 GB/s. Replace estimates with measured values for qualification.
-The mount probe requires a device source, a block entry in sysfs and NVMe evidence for every physical member.
-Read-only mounts have no space for new copies. A mount option alone cannot prove RDMA traffic.
+Use the median gather latency in microseconds. Explicit device and host settings take precedence.
+For `ib_verbs` only, estimate GB/s as Gbit/s × 0.88 / 8. A 100 Gbit/s link gives 11 GB/s.
+Exclude an unmeasured RDMA mount with `rdma_unmeasured`. An unreachable endpoint takes precedence.
+The receipt gives the `rate_source` for each eligible tier and assignment. Replace estimates with measurements before qualification.
+The mount probe requires a device source, a block entry in sysfs and local NVMe evidence for every physical member.
+Reject virtual namespaces and fabrics transports. A reported controller transport must be `pcie`.
+Refuse duplicate mount and source pairs or a repeated device ID across all roots, including the RDMA mount.
+Exclude RAM filesystems and failed probes. Use slow defaults or exact measurements for disks and NFS.
+Read-only mounts have no space for new copies. Supply verified names in `existing_tables_by_root` or `rdma_existing_tables`.
+A mount option alone cannot prove RDMA traffic.
 Retain the open-descriptor transport and release checks at bind time.
 
 `rank_candidate_tiers` returns the eligible tiers and the exclusions. Sort by decreasing bandwidth, then increasing latency, kind and ID.
@@ -51,7 +65,19 @@ An explicit kind or ID restricts the search. No other kind or ID can replace it.
 Each table has one placement. Count its full bytes against the store unless its name is in that store's `existing_tables`.
 A verified existing copy still incurs transfer time and staging charges. Recheck its identity before use.
 A full graph admits only `resident_device` and `uva_zero_copy`.
-Use eager execution or breakable piecewise graphs for all staged reads.
+Each assignment has a `route_status` of `supported` or `planned_phase2` for the requested graph mode.
+The default permits projections. Set `require_runtime_supported_routes=True` to permit only routes with a 0.3.1 binder.
+Check `all_routes_runtime_supported` for the requested mode. The full graph flag also requires binder support for every table in full mode.
+
+| Table | Resident or UVA | NVMe or measured RDMA mount |
+| --- | --- | --- |
+| DSV4.1 token embedding | All graph modes | Eager or breakable piecewise |
+| DSV4.1 Engram | Phase 2 | Eager or breakable piecewise |
+| Qwen4 token embedding | All graph modes | Phase 2 |
+| Qwen4 PLE at TP1 | All graph modes | Eager only |
+
+Staged Qwen4 PLE requires `enforce_eager` in 0.3.1. Breakable graphs cannot run this route.
+One-sided IB verbs, staged host reads without UVA and slow storage are Phase 2 routes.
 
 For frequency `f`, rows `r`, row bytes `w`, latency `L` in µs and bandwidth `B` in GB/s, use
 `cost = f × (L + r × w / (1000 × B))` µs. A short read can favor a lower latency over a higher bandwidth.
@@ -63,8 +89,23 @@ Minimize these values in order.
 4. Tuple of tier IDs in inventory order.
 
 The branch-and-bound search uses rational costs. The sum of the remaining individual minima bounds the remaining time from below.
+Check each remaining table against free space. Bound peak load by the mean over all remaining candidate tiers.
+Skip an equal store only if all remaining tables have the same costs, charges and options on both stores.
 Stop with a structured error above 16 tables or 1,000,000 search states. Never return a partial answer.
 `PlacementError.reason_code` identifies the refusal. Its context records the conflicting inputs.
+Refuse overrides below two rows before the search. Keep memory margins, UMA restrictions and tied or ring embeddings fixed.
+For an infeasible plan, test each change alone in this order.
+
+1. Use eager execution.
+2. Permit slow storage.
+3. Remove placement pins from tables that can move.
+4. Permit Phase 2 routes.
+5. Increase the staging budget to fit the minimum allocations.
+
+Report the first successful change and list all successful fields in `relaxations_that_succeed`.
+A pin to slow storage gives consent priority if consent alone works.
+If only a combination works, report `COMBINED_CONSTRAINTS_INFEASIBLE` and the first smallest set in `required_relaxations`.
+Report `INSUFFICIENT_CAPACITY` if no change works.
 The `vllm_pqx.tier_placement_plan.v1` receipt includes exclusions, charges, headroom, modes, costs and search size.
 The effective bandwidth is the traffic-weighted harmonic mean of link rates. The time estimates also include latency.
 
@@ -84,17 +125,17 @@ TP2 halves the token shard and the Engram reads per token. Each Engram store sti
 | Discrete 24 GiB, 60 or 64 GiB host, 2 GiB KV | 12 GiB | Device | RDMA, else NVMe |
 | Same, 11 GiB KV | 12 GiB | Host UVA, 2 GiB slab | RDMA, else NVMe |
 
-All these Engram reads require eager execution or a breakable graph.
-A smaller KV reservation can make a K4 table resident. Do not force a spill from the model name.
+These Engram file reads require eager execution or a breakable graph.
+The 11 GB/s verbs example is a Phase 2 projection. Use a measured RDMA mount for 0.3.1.
+A smaller KV reservation can make a K4 table fit on device. Resident and UVA Engram still need Phase 2 binders.
 
 | Qwen4-35B-A3B, 16 GiB device, 14 GiB body, 1 GiB KV | Token table | PLE K4 | PLE K8 |
 | --- | --- | --- | --- |
 | 64 GiB host, UVA, full graph | Host, 1 GiB slab | Host, 16 GiB slab | Host, 32 GiB slab |
-| 26 GiB host, UVA, breakable graph | Host | Host | RDMA, else NVMe |
+| 26 GiB host, UVA, enforce_eager | Host | Host | Measured RDMA mount or NVMe |
 | 64 GiB host, no UVA, full graph | Refuse | Refuse | Refuse |
 
-The Qwen4 planner name `model.language_model.ngram_embedding` identifies the logical table.
-Bind it to the exact `spec_ext.PLE_SIDECAR_OWNER` of the release. Keep raw Engram plane names separate from ring sidecar owners.
+Qwen4 PLE requires TP1. Keep raw Engram plane names separate from ring sidecar owners.
 Verify the full embedding file extent when TP ranks share a file. The inventory prices the per-rank token shard.
 
 ## Phase 2 native UVA kernels in pqx-ext
@@ -113,8 +154,9 @@ Widen IDs, products, strides and offsets to 64 bits before address arithmetic. M
 Retain TP masking and reduction. Validate external IDs before capture. Admit only a trusted internal ID producer in a graph.
 For implicit heads, use the token's head column and rank offset. For explicit heads, validate the row and head pair.
 
-Dispatch on token count `M`. For decode through 64 tokens, gather directly with contiguous lane reads.
-For prefill above 64 tokens, tile the reads. Eager prefill may remove duplicate row and head pairs and restore the inverse order.
+Compare dispatch choices around `M = 64` tokens on each target.
+Use direct mapped reads for decode. For larger prefills, compare tiled UVA with bulk CPU gather and asynchronous H2D copy from issue #21.
+Set the crossover only after measurement. Eager prefill may remove duplicate row and head pairs and restore the inverse order.
 Use fixed shapes and stable addresses for `FULL_AND_PIECEWISE` CUDA or HIP graph replay.
 Do not allocate, synchronize with the CPU, or compute a variable output size inside capture.
 
@@ -125,9 +167,16 @@ Release the pinned owner last. Retain the allocation if completion cannot be pro
 
 ## Phase 2 one-sided InfiniBand and RoCE reads
 
-Run a memory region (MR) server on the RAMdisk host `dl380g10`. Open the immutable release read-only.
+Defer the server until paired profiles show that mount or NVMe I/O limits serving.
+Require a measured benefit that justifies the server RAM and operating cost before enabling it.
+Provision the RAMdisk host with 202,758,032,400 B for raw Engram or 99,842,970,500 B for K4, plus headroom.
+Require `RLIMIT_MEMLOCK` to cover the full registered extent before calling `ibv_reg_mr`.
+
+Run the memory region (MR) server on the RAMdisk host. Open the immutable release read-only.
 Check file lengths, plane offsets, companion metadata and SHA-256 against the trusted release.
 Register only the authorized extent with `ibv_reg_mr` and `IBV_ACCESS_REMOTE_READ`. Do not grant remote write or atomic access.
+Set `IBV_ACCESS_REMOTE_READ` on the server queue pair (QP) as well as the MR.
+Size server `max_dest_rd_atomic` and client `max_rd_atomic` for the outstanding reads within both devices' limits.
 Keep pages and the file identity stable for the registration lifetime.
 
 Use an authenticated control channel. Exchange protocol version, queue pair numbers, packet sequence numbers, GID or LID, port and MTU.
@@ -145,17 +194,23 @@ Implement the transport of `tiering.RdmaRowSource`. Preserve its attested sideca
 6. Overlap the next read with the current device copy and decode. Fence the copy before reusing its slab.
 7. In `close()`, stop submissions, drain or flush outstanding requests and fence device work. Destroy queue pairs before releasing registrations and memory.
 
+Hashed rows are rarely adjacent. A prefill of 2,048 tokens × 2 tables × 24 heads can require 98,304 scattered reads.
+For large prefills, compare per-row `IBV_WR_RDMA_READ` with server-side gather and a single `RDMA_WRITE` into an authorized client buffer.
+Include server CPU work and completion latency.
+
 Adapt the plane reads of `RowTable` to this transport. Keep its duplicate restoration, scale checks and double buffering.
 Keep `EngramRowSource.start/finish/cancel`, step identity, head slices and dummy masking. Publish only complete results to the current step.
 Keep host work outside capture. On disconnect, fail the active step and drain its buffers.
 Replan automatic placements only from a new snapshot. Never change an explicit pin.
-Qualify optional GPUDirect RDMA into a registered GPU BAR separately. Require peer access, device visibility fences and the same lifetime checks.
+GB10, other UMA devices and GPUs without peer BAR access require pinned host staging slabs.
+Qualify GPUDirect RDMA only on discrete GPUs with peer BAR access. Require device visibility fences and the same lifetime checks.
 
 ## Phase 2 acceptance gates
 
 CPU tests check arithmetic, admission, deterministic optimality and receipts. They do not measure GPU speed, memory residency or RDMA traffic.
 Before enabling a route, run paired baseline and candidate trials on UMA and discrete hardware.
 
+- Compare one-sided reads with both RDMA mount `pread` and local NVMe `preadv` in paired trials.
 - Pin the release, runtime, device, TP rank, prompt set, seed, batch, context, KV budget and graph mode.
 - Measure decode and prefill around 64 tokens. Include repeated IDs, different heads, TP shards, missing links and multi-drive reads.
 - Record before and after profiles in the process and Netdata series on client and server. Measure link traffic and energy over the same interval.

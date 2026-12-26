@@ -1,4 +1,4 @@
-"""CPU contracts for per-rank placement. No tensor or table allocation is needed."""
+"""CPU contracts for per-rank placement. RowTable tests allocate CPU slabs only."""
 
 import json
 import os
@@ -13,18 +13,18 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_pqx import tiering
+from vllm_pqx import spec_ext, tier_planner, tiering
 from vllm_pqx.tier_planner import (
     HardwareTopology, NvmeMount, PlacementConstraints, PlacementError, RdmaTierEndpoint, SlowMount,
     TableInventoryItem, classify_mount_storage, detect_hardware_topology, dsv41_table_inventory,
-    plan_table_placement, qwen4_table_inventory, rank_candidate_tiers,
+    plan_table_placement, qwen4_table_inventory, rank_candidate_tiers, route_status_for, row_table_staging_bytes,
 )
 
 GIB = 1 << 30
 MIB = 1 << 20
 IB = RdmaTierEndpoint("ram", "rdma://ramdisk-host:18515", 240 * GIB)
 DRIVES = (NvmeMount("0", Path("/nvme0"), 240 * GIB), NvmeMount("1", Path("/nvme1"), 240 * GIB))
-SMALL = PlacementConstraints(device_safety_margin_bytes=0, host_safety_margin_bytes=0,
+SMALL = PlacementConstraints(0, 0, device_safety_margin_bytes=0, host_safety_margin_bytes=0, pinned_power_of_two=False,
                              uma_bounce_budget_bytes=512, discrete_staging_bytes_per_table=512)
 COLD = TableInventoryItem("cold", "other", 64, 64, 4096, 1.0)
 HOT = replace(COLD, name="hot", rows_per_step=32)
@@ -51,7 +51,7 @@ class Block:
         assert name.split('.')[0] not in blocked, name
 sys.meta_path.insert(0, Block())
 from vllm_pqx.tier_planner import *
-plan = plan_table_placement(HardwareTopology(None, 32 << 30), qwen4_table_inventory())
+plan = plan_table_placement(HardwareTopology(None, 32 << 30), qwen4_table_inventory(), PlacementConstraints(0, 0))
 assert plan.all_tables_cudagraph_full_safe
 assert blocked.isdisjoint(sys.modules)
 """
@@ -149,6 +149,25 @@ def test_mount_requires_real_block_devices_for_all_members(tmp_path, monkeypatch
     assert kind("tmpfs", "tmpfs") == "ram"
 
 
+def test_nvme_evidence_is_required_independently(tmp_path, monkeypatch):
+    blocks = tmp_path / "class/block"
+    for name in ("dm-3", "nvme0n1", "nvme-models"):
+        (blocks / name).mkdir(parents=True)
+
+    def kind(source, *names):
+        mount = tiering.Storage("nvme", "/data", "ext4", source, False)
+        monkeypatch.setattr(tiering, "storage_of", lambda *a, **kw: mount)
+        monkeypatch.setattr(tiering, "_physical_devices", lambda *a: [blocks / n for n in names])
+        return classify_mount_storage("/data", sysfs=tmp_path).kind
+
+    assert kind("/dev/dm-3", "nvme0n1") == "nvme"
+    assert kind("pool/dm-3", "nvme0n1") == "disk"
+    assert kind("/dev/dm-8", "nvme0n1") == "disk"
+    assert kind("/dev/dm-3") == "disk"
+    assert kind("/dev/dm-3", "nvme0n1", "nvme1n1") == "disk"
+    assert kind("/dev/dm-3", "nvme0n1", "nvme-models") == "disk"
+
+
 def test_topology_bridge_preserves_transport_and_per_mount_metrics():
     ep = tiering.RdmaEndpoint("ram", IB.uri, 777, mount_root=Path("/store/rdma"), expected_file_sha256="a" * 64)
     paths = (Path("/nvme0"), Path("/nvme1"), Path("/data/models"))
@@ -157,20 +176,23 @@ def test_topology_bridge_preserves_transport_and_per_mount_metrics():
     def convert(h):
         return HardwareTopology.from_host_topology(
             h, available_bytes_fn=dict(zip(paths, (100, 200, 300))).__getitem__,
-            classify_fn=lambda p: tiering.Storage("nvme" if p != paths[2] else "nfs", str(p), "", "", False))
+            stat_dev_fn=lambda p: p.name, classify_fn=lambda p: tiering.Storage(
+                "rdma" if p == ep.mount_root else "nfs" if p == paths[2] else "nvme", str(p), "", "", False))
 
     h = convert(host)
     assert (h.is_uma, h.device_free_bytes, h.host_free_bytes, h.device_total_bytes) == (False, 111, 222, 333)
-    assert h.rdma_endpoints == (RdmaTierEndpoint("ram", IB.uri, 777, 11.0, 3.0, True, "rdma_mount",
-                                                ep.mount_root, expected_file_sha256="a" * 64),)
+    endpoint, = h.rdma_endpoints
+    assert (endpoint.transport_kind, endpoint.rate_source, endpoint.mount_root, endpoint.available_bytes,
+            endpoint.expected_file_sha256) == ("rdma_mount", "unmeasured", ep.mount_root, 777, "a" * 64)
+    assert ("rdma:ram", "rdma_unmeasured") in {(x.tier_id, x.reason_code) for x in rank_candidate_tiers(h)[1]}
     assert [m.available_bytes for m in h.nvme_mounts] == [100, 200]
-    assert h.slow_mounts == (SlowMount("nfs0", paths[2], "nfs", 300),)
+    assert h.slow_mounts == (SlowMount("nfs0", paths[2], "nfs", 300, pool_key="dev:models"),)
     metrics = tuple(tiering.TierMetrics(k, i, 90, i * 1250) for i, k in enumerate(
         ("nvme:1", "nvme", "nfs:0", "rdma:ram", "pinned_host", "device"), 1))
     h = convert(replace(host, tier_metrics=metrics))
     assert h.tier_metrics == metrics
     eligible, excluded = rank_candidate_tiers(h, replace(SMALL, allow_slow_storage=True))
-    assert not excluded
+    assert not excluded and all(t.rate_source == "measured" for t in eligible)
     assert [(t.tier_id, t.bandwidth_gb_s, t.latency_us) for t in eligible] == [
         ("device", 7.5, 6), ("pinned_host", 6.25, 5), ("rdma:ram", 5, 4),
         ("slow:nfs0", 3.75, 3), ("nvme:0", 2.5, 2), ("nvme:1", 1.25, 1)]
@@ -184,14 +206,14 @@ def test_dynamic_probes(tmp_path, monkeypatch, flag, free):
     ep = tiering.RdmaEndpoint("store", IB.uri, 121, mount_root=Path("/store/rdma"))
     probes = dict(device="cuda:0", cuda_mem_fn=lambda d: (8192, 65536),
                   cuda_props_fn=lambda d: SimpleNamespace(is_integrated=flag), meminfo_path=info,
-                  probe_rdma=lambda: ep, available_bytes_fn=lambda p: 99)
+                  probe_rdma=lambda: ep, available_bytes_fn=lambda p: 99, stat_dev_fn=lambda p: p.name)
     h = detect_hardware_topology(**probes, classify_fn=lambda p: tiering.Storage(
         "rdma" if p == ep.mount_root else "nvme", str(p), "", "", False))
     assert h.is_uma is flag and (h.host_free_bytes, h.device_free_bytes) == (65536, free)
-    assert h.nvme_mounts == (NvmeMount("0", Path("/nvme0"), 99),)
+    assert h.nvme_mounts == (NvmeMount("0", Path("/nvme0"), 99, pool_key="dev:nvme0"),)
     assert h.rdma_endpoints[0].reachable
     wrong = detect_hardware_topology(**probes, classify_fn=lambda p: tiering.Storage("disk", str(p), "", "", False))
-    assert not wrong.nvme_mounts[0].verified_nvme and not wrong.rdma_endpoints[0].reachable
+    assert not wrong.nvme_mounts and wrong.slow_mounts[0].kind == "disk" and not wrong.rdma_endpoints[0].reachable
     mirror = detect_hardware_topology(**probes, classify_fn=lambda p: tiering.Storage(
         "rdma" if p == ep.mount_root else "nvme", str(p), "", "", True))
     assert mirror.nvme_mounts[0].available_bytes == mirror.rdma_endpoints[0].available_bytes == 0
@@ -212,11 +234,11 @@ def test_shared_pool_cannot_spill_to_host(uma, code):
     assert [a.staging_bytes for a in proportional.assignments] == [128, 384]
     refused("UMA_PINNED_HOST_PROHIBITED", h, (replace(COLD, explicit_tier="pinned_host"),))
     refused("INSUFFICIENT_CAPACITY", replace(h, device_free_bytes=511), (COLD, HOT))
-    refused("INSUFFICIENT_CAPACITY", h, (COLD, HOT), replace(SMALL, uma_bounce_budget_bytes=255))
+    refused("INVALID_STAGING_BUDGET", h, (COLD, HOT), replace(SMALL, uma_bounce_budget_bytes=255))
     refused("INSUFFICIENT_CAPACITY", replace(h, nvme_mounts=()), (HOT,))
     exact = plan_table_placement(h, (replace(COLD, staging_bytes=384), HOT), SMALL)
     assert [a.staging_bytes for a in exact.assignments] == [384, 128]
-    refused("INSUFFICIENT_CAPACITY", h, (replace(COLD, staging_bytes=385), HOT))
+    refused("INSUFFICIENT_CAPACITY", h, (replace(COLD, staging_bytes=512), HOT))
 
 
 def test_ranking_respects_bandwidth_latency_kind_and_id():
@@ -257,12 +279,13 @@ def test_single_spark_engram_balance_and_capacity(k, width, l1, l14):
     plan = plan_table_placement(h, tables, c)
     assert ids(plan) == ("device", "nvme:0", "nvme:1")
     assert [a.gather_mode for a in plan.assignments] == ["resident_device", "staged_nvme", "staged_nvme"]
-    assert plan.pool_usage.device.used_bytes == 73_871_279_808 + 9 * GIB + 1_323_827_200 + 16 * MIB
+    per_table = 4_325_376 if k is None else 8 * MIB
+    assert plan.pool_usage.device.used_bytes == 73_871_279_808 + 9 * GIB + 1_323_827_200 + 2 * per_table
     assert plan.pool_usage.pinned_host.used_bytes == 0
     assert plan.pool_usage.storage["nvme:0"].used_bytes == l1
     assert plan.pool_usage.storage["nvme:1"].used_bytes == l14
     assert plan.offloaded_bytes == l1 + l14 and not plan.all_tables_cudagraph_full_safe
-    assert [a.staging_bytes for a in plan.assignments] == [0, 8 * MIB, 8 * MIB]
+    assert [a.staging_bytes for a in plan.assignments] == [0, per_table, per_table]
     single = plan_table_placement(replace(h, nvme_mounts=DRIVES[:1]), tables, c)
     assert single.total_step_transfer_time_us == plan.total_step_transfer_time_us
     assert single.max_shared_tier_time_us == 2 * plan.max_shared_tier_time_us
@@ -289,7 +312,7 @@ def test_two_sparks_each_rank_uses_remote_ram_before_nvme(k, width):
     assert ids(plan) == ("device", "rdma:ram", "rdma:ram")
     assert [a.gather_mode for a in plan.assignments] == ["resident_device", "staged_rdma", "staged_rdma"]
     assert plan.pool_usage.pinned_host.used_bytes == 0
-    assert plan.pool_usage.device.staging_bytes == 16 * MIB
+    assert plan.pool_usage.device.staging_bytes == (8_650_752 if k is None else 16 * MIB)
     assert plan.max_shared_tier_time_us == pytest.approx(2 * (4 + 12 * width / 11000))
     assert plan.total_step_transfer_time_us == pytest.approx(0.5 + 10240 / 273000 + plan.max_shared_tier_time_us)
     assert plan.eligible_tier_ladder[1].location == IB.uri
@@ -307,8 +330,9 @@ def test_two_sparks_each_rank_uses_remote_ram_before_nvme(k, width):
 def test_qwen4_discrete_uva_and_host_slab_limits(k, ple_bytes, slab):
     embed, ple = qwen4_table_inventory(ple_k=k)
     assert (embed.rows, embed.row_bytes, embed.table_bytes) == (248_320, 4096, 1_017_118_720)
-    assert qwen4_table_inventory(tp_size=2)[0].table_bytes == 508_559_360
-    assert (ple.name, ple.rows, ple.rows_per_step) == ("model.language_model.ngram_embedding", 160_003_584, 16)
+    with pytest.raises(ValueError, match="Qwen4 PLE requires TP=1"):
+        qwen4_table_inventory(tp_size=2)
+    assert (ple.name, ple.rows, ple.rows_per_step) == (spec_ext.PLE_SIDECAR_OWNER, 160_003_584, 16)
     assert ple.table_bytes == ple_bytes and ple.pinned_slab_bytes() == slab
     assert ple.pinned_slab_bytes(False) == ple_bytes
     h = HardwareTopology(False, 16 * GIB, host_free_bytes=64 * GIB, rdma_endpoints=(IB,), nvme_mounts=DRIVES)
@@ -342,20 +366,21 @@ def test_discrete_24_gib_engram_spill(k, endpoints, tier):
     c = PlacementConstraints(body_bytes=12 * GIB, kv_bytes=2 * GIB)
     tables = dsv41_table_inventory(engram_k=k)
     assert [t.pinned_slab_bytes() for t in tables] == [2 * GIB] + [128 * GIB if k is None else 64 * GIB] * 2
+    stage = 34_603_008 if k is None else 32 * MIB
     for free in (60 * GIB, 64 * GIB):
         plan = plan_table_placement(replace(h, host_free_bytes=free), tables, c)
         assert ids(plan) == ("device", tier, tier)
-        assert plan.pool_usage.pinned_host.used_bytes == GIB + 32 * MIB
+        assert plan.pool_usage.pinned_host.used_bytes == GIB + stage
     tight = plan_table_placement(h, tables, replace(c, kv_bytes=11 * GIB))
     assert ids(tight) == ("pinned_host", tier, tier)
     assert tight.assignments[0].gather_mode == "uva_zero_copy"
-    assert tight.pool_usage.pinned_host.used_bytes == 3 * GIB + 32 * MIB
+    assert tight.pool_usage.pinned_host.used_bytes == 3 * GIB + stage
     refused("EXPLICIT_TIER_INFEASIBLE", h, (replace(tables[1], explicit_tier="pinned_host"),), c)
 
 
 def test_host_staging_and_resident_slabs_compete_for_the_same_bytes():
     h = HardwareTopology(False, 0, host_free_bytes=12_292, nvme_mounts=DRIVES)
-    c = replace(SMALL, host_safety_margin_bytes=4)
+    c = replace(SMALL, host_safety_margin_bytes=4, pinned_power_of_two=True)
     tables = (replace(COLD, explicit_tier="pinned_host"), replace(HOT, explicit_tier="nvme:1", staging_bytes=4097))
     plan = plan_table_placement(h, tables, c)
     assert ids(plan) == ("pinned_host", "nvme:1")
@@ -364,21 +389,21 @@ def test_host_staging_and_resident_slabs_compete_for_the_same_bytes():
     refused("EXPLICIT_TIER_INFEASIBLE", replace(h, host_free_bytes=12_291), tables, c)
     refused("INSUFFICIENT_CAPACITY", replace(h, host_free_bytes=4095), (COLD,), c)
     raw = plan_table_placement(h, tables, replace(c, pinned_power_of_two=False))
-    assert raw.pool_usage.pinned_host.used_bytes == 8197
+    assert raw.pool_usage.pinned_host.used_bytes == 8196
     context = refused("INSUFFICIENT_CAPACITY", replace(h, host_free_bytes=3), (), c)
     assert context == {"pool": "pinned_host", "required": 4, "available": 3}
 
 
 @pytest.mark.parametrize("store", [SlowMount("s", Path("/data"), "disk", 4096),
-                                   SlowMount("s", Path("/store"), "nfs", 4096),
-                                   NvmeMount("s", Path("/data"), 4096, verified_nvme=False)])
+                                   SlowMount("s", Path("/store"), "nfs", 4096)])
 def test_slow_storage_requires_consent_and_cannot_meet_nvme_pin(store):
-    mounts = {"nvme_mounts" if isinstance(store, NvmeMount) else "slow_mounts": (store,)}
-    h = HardwareTopology(True, 512, **mounts)
+    h = HardwareTopology(True, 512, slow_mounts=(store,))
     refused("SLOW_STORAGE_REFUSED", h, (HOT,))
     allowed = replace(SMALL, allow_slow_storage=True)
-    for constraints in (SMALL, allowed):
-        refused("EXPLICIT_TIER_INFEASIBLE", h, (replace(HOT, explicit_tier="nvme"),), constraints)
+    pinned = replace(HOT, explicit_tier="nvme")
+    ctx = refused("COMBINED_CONSTRAINTS_INFEASIBLE", h, (pinned,))
+    assert ctx["required_relaxations"] == ["allow_slow_storage", "explicit_tier"]
+    refused("EXPLICIT_TIER_INFEASIBLE", h, (pinned,), allowed)
     plan = plan_table_placement(h, (HOT,), allowed)
     assert plan.slow_storage_used and ids(plan) == ("slow:s",)
     assert plan.assignments[0].gather_mode == "staged_slow"
@@ -470,59 +495,461 @@ def test_equal_cost_then_peak_then_offloaded_bytes_then_input_order():
     assert ids(plan_table_placement(faster, (fixed, COLD), SMALL)) == ("device", "pinned_host")
 
 
+ROOT = Path("/nvme0")
+MIRROR = Path("/store/rdma")
+EP = tiering.RdmaEndpoint("ram", IB.uri, 240 * GIB, mount_root=MIRROR)
+HOST = tiering.HostTopology(True, 512, 0, EP, (ROOT,), (Path("/store/slow"),))
+
+
+def storage(path):
+    kind = {ROOT: "nvme", MIRROR: "rdma"}.get(path, "nfs")
+    return tiering.Storage(kind, str(path), "", path.name, False)
+
+
+def bridge(host=HOST, **kwargs):
+    probes = dict(available_bytes_fn=lambda p: 120 * 10**9, classify_fn=storage, stat_dev_fn=lambda p: p.name)
+    return HardwareTopology.from_host_topology(host, **(probes | kwargs))
+
+
+def test_duplicate_filesystems_across_lists_and_direct_snapshots(tmp_path):
+    other = tmp_path / "second"
+    other.mkdir()
+    host = replace(HOST, rdma_store=None, nvme_roots=(tmp_path, other), nfs_roots=())
+    # Two different mount descriptors can refer to the same device.
+    with pytest.raises(PlacementError, match="DUPLICATE_STORAGE_POOL"):
+        HardwareTopology.from_host_topology(host, classify_fn=storage, available_bytes_fn=lambda p: 120 * 10**9)
+    for duplicate in (replace(HOST, nvme_roots=(ROOT, ROOT)), HOST, replace(HOST, nfs_roots=())):
+        with pytest.raises(PlacementError, match="DUPLICATE_STORAGE_POOL"):
+            bridge(duplicate, stat_dev_fn=lambda p: 7)
+    with pytest.raises(PlacementError, match="DUPLICATE_STORAGE_POOL"):
+        bridge(classify_fn=lambda p: replace(storage(p), mount="/data", source="one"))
+    with pytest.raises(PlacementError, match="DUPLICATE_STORAGE_POOL"):
+        HardwareTopology(True, 0, nvme_mounts=(DRIVES[0], replace(DRIVES[1], path=ROOT)))
+    h = bridge()
+    for overrides in (dict(slow_mounts=(replace(h.slow_mounts[0], pool_key=h.nvme_mounts[0].pool_key),)),
+                      dict(rdma_endpoints=(replace(h.rdma_endpoints[0], pool_key=h.slow_mounts[0].pool_key),))):
+        with pytest.raises(PlacementError, match="DUPLICATE_STORAGE_POOL"):
+            replace(h, **overrides)
+
+
+@pytest.mark.parametrize("uma", [True, False, None])
+def test_ram_roots_never_supply_storage(uma):
+    h = bridge(replace(HOST, is_uma=uma), classify_fn=lambda p: replace(storage(p), kind="ram"))
+    c = replace(SMALL, allow_slow_storage=True)
+    assert not (h.nvme_mounts or h.slow_mounts or h.rdma_endpoints)
+    assert {e.tier_id for e in rank_candidate_tiers(h, c)[1] if e.reason_code == "ram_mount_prohibited"} == {
+        "nvme:0", "slow:nfs0", "rdma:ram"}
+    refused("INSUFFICIENT_CAPACITY", h, (HOT,), c)
+
+
+@pytest.mark.parametrize("error", [OSError, ValueError, AttributeError])
+def test_mount_probe_errors_are_exclusions(error):
+    def fail(path):
+        raise error("unavailable")
+
+    direct = bridge(classify_fn=fail)
+    assert detect_hardware_topology(host_probe=lambda **kw: HOST, classify_fn=fail) == direct
+    assert {(e.tier_id, e.reason_code) for e in direct.probe_exclusions} == {
+        (key, "mount_probe_failed") for key in ("nvme:0", "slow:nfs0", "rdma:ram")}
+    assert {e.tier_id for e in bridge(available_bytes_fn=fail).probe_exclusions} == {"nvme:0", "slow:nfs0"}
+    if error is OSError:
+        assert bridge(stat_dev_fn=fail).nvme_mounts[0].pool_key.startswith("mount:")
+        with pytest.raises(PlacementError, match="DUPLICATE_STORAGE_POOL"):
+            bridge(stat_dev_fn=fail, classify_fn=lambda p: storage(ROOT))
+    else:
+        assert bridge(stat_dev_fn=fail).probe_exclusions == direct.probe_exclusions
+
+
+@pytest.mark.parametrize("kind", ["disk", "nfs"])
+def test_downgrade_uses_only_exact_slow_metrics(kind):
+    def convert(*keys):
+        metrics = tuple(tiering.TierMetrics(k, 5, 6, 750) for k in keys)
+        return bridge(replace(HOST, tier_metrics=metrics, nfs_roots=()),
+                      classify_fn=lambda p: replace(storage(p), kind=kind) if p == ROOT else storage(p))
+
+    h = convert("nvme", "nvme:0", kind, "slow")
+    assert not h.nvme_mounts
+    assert h.slow_mounts == (SlowMount("0", ROOT, kind, 120 * 10**9, pool_key="dev:nvme0"),)
+    for key in ("slow:0", f"{kind}:0"):
+        m, = convert(key).slow_mounts
+        assert (m.bandwidth_gb_s, m.latency_us, m.rate_source) == (0.75, 5, "measured")
+
+
+def test_rdma_mount_needs_measured_rate_and_verified_transport():
+    def plan(ep, *metrics):
+        h = bridge(replace(HOST, rdma_store=ep, tier_metrics=metrics))
+        return plan_table_placement(h, (COLD,), SMALL).to_dict()
+
+    local = tiering.TierMetrics("nvme", 10, 12, 2000)
+    for metrics in ((), (local,)):
+        receipt = plan(EP, *metrics)
+        assert receipt["assignments"][0]["tier_id"] == "nvme:0"
+        assert any(e["reason_code"] == "rdma_unmeasured" for e in receipt["excluded_tiers"])
+    offline = plan(replace(EP, reachable=False))
+    assert [e["reason_code"] for e in offline["excluded_tiers"] if e["tier_id"] == "rdma:ram"] == ["rdma_unreachable"]
+    fast = tiering.TierMetrics("rdma", 1, 2, 3000)
+    slow = tiering.TierMetrics("rdma:ram", 11, 15, 1000)
+    for metrics, first in (((fast,), "rdma:ram"), ((fast, slow), "nvme:0")):
+        receipt = plan(EP, local, *metrics)
+        chosen = receipt["assignments"][0]
+        assert chosen["tier_id"] == receipt["eligible_tier_ladder"][1]["tier_id"] == first
+        assert (chosen["rate_source"], chosen["route_status"]) == ("measured", "supported")
+    verbs = plan(replace(EP, mount_root=None, bandwidth_gbps=50, rtt_us=7))
+    link = verbs["eligible_tier_ladder"][1]
+    assert (link["rate_source"], link["bandwidth_gb_s"], link["latency_us"]) == ("estimated", 5.5, 7)
+    assert verbs["assignments"][0]["route_status"] == "planned_phase2"
+    bad = bridge(classify_fn=lambda p: replace(storage(p), kind="disk"))
+    assert not bad.rdma_endpoints[0].reachable
+
+
+def test_release_root_and_read_only_copies(monkeypatch):
+    monkeypatch.delenv(tiering.NVME_ROOT_ENV, raising=False)
+    ple, = qwen4_table_inventory(include_embed=False)
+
+    def detect(**kwargs):
+        def host_probe(nvme_roots, **kw):
+            return replace(HOST, nvme_roots=nvme_roots, tier_metrics=(tiering.TierMetrics("rdma", 1, 2, 6000),))
+        return detect_hardware_topology(host_probe=host_probe, classify_fn=lambda p: replace(storage(p), read_only=True),
+                                        stat_dev_fn=lambda p: p.name, existing_tables_by_root={str(ROOT): [ple.name],
+                                        HOST.nfs_roots[0]: ["cold"]}, rdma_existing_tables=iter([ple.name]), **kwargs)
+
+    assert not detect().nvme_mounts
+    monkeypatch.setenv(tiering.NVME_ROOT_ENV, str(ROOT))
+    assert not detect(nvme_roots=()).nvme_mounts
+    h = detect(release_root="/ignored")
+    monkeypatch.delenv(tiering.NVME_ROOT_ENV)
+    assert h == detect(release_root=ROOT)
+    assert h.slow_mounts[0].existing_tables == {"cold"}
+    for key in ("nvme:0", "rdma:ram"):
+        plan = plan_table_placement(h, (replace(ple, explicit_tier=key),), replace(SMALL, cudagraph_mode="eager"))
+        assert plan.pool_usage.storage[key].capacity_bytes == plan.assignments[0].pool_charge_bytes == 0
+        assert plan.by_name[spec_ext.PLE_SIDECAR_OWNER].staging_bytes == 396
+        assert plan.total_step_transfer_time_us > 0 and plan.all_routes_runtime_supported
+
+
+def test_missing_configured_rdma_root_is_a_probe_failure(monkeypatch, tmp_path):
+    monkeypatch.setenv(tiering.RDMA_ROOT_ENV, str(tmp_path / "missing"))
+    h = detect_hardware_topology(device="cpu", nvme_roots=(), meminfo_path=tmp_path / "meminfo")
+    assert [(e.tier_id, e.reason_code) for e in h.probe_exclusions] == [("rdma:configured_rdma", "mount_probe_failed")]
+
+
+def test_required_reservations_measurement_overrides_and_overflow():
+    for kwargs in (dict(body_bytes=0), dict(kv_bytes=0)):
+        with pytest.raises(TypeError):
+            PlacementConstraints(**kwargs)
+    with pytest.raises(TypeError):
+        plan_table_placement(bridge(), (COLD,))
+    metrics = tuple(tiering.TierMetrics(k, 2, 3, 4200) for k in ("device", "pinned_host"))
+    h = bridge(replace(HOST, tier_metrics=metrics), device_bandwidth_gb_s=200, host_pcie_bandwidth_gb_s=9,
+               device_latency_us=1, host_latency_us=8)
+    assert (h.device_bandwidth_gb_s, h.host_pcie_bandwidth_gb_s, h.device_latency_us, h.host_latency_us) == (200, 9, 1, 8)
+    refused("NUMERIC_OVERFLOW", HardwareTopology(True, GIB), (replace(COLD, rows_per_step=1e308, access_frequency=1e10),))
+
+
+@pytest.mark.parametrize("location", ["virtual", "nvme-fabrics", "controller", "class", "device"])
+def test_fabrics_namespaces_are_not_local(tmp_path, monkeypatch, location):
+    parent = tmp_path / "devices" / location / "nvme5"
+    leaf, block = parent / "nvme5n1", tmp_path / "class/block/nvme5n1"
+    leaf.mkdir(parents=True)
+    block.parent.mkdir(parents=True)
+    block.symlink_to(leaf)
+    mount = tmp_path / "mountinfo"
+    mount.write_text("42 1 0:2 / /data rw - ext4 /dev/nvme5n1 rw\n")
+    monkeypatch.setattr(tiering, "mount_id", lambda fd: 42)
+
+    def kind():
+        return classify_mount_storage(tmp_path, mountinfo=mount, sysfs=tmp_path).kind
+
+    if location not in ("virtual", "nvme-fabrics"):
+        controller = {"controller": parent, "class": tmp_path / "class/nvme/nvme5", "device": leaf / "device"}[location]
+        controller.mkdir(parents=True, exist_ok=True)
+        (controller / "transport").write_text("pcie\n")
+        assert kind() == "nvme"
+        (controller / "transport").write_text("tcp\n")
+    assert kind() == "disk"
+
+
+@pytest.mark.parametrize("k", [None, 4])
+@pytest.mark.parametrize("shared", [True, False])
+def test_staging_matches_real_row_table_slabs(monkeypatch, k, shared):
+    from vllm_pqx.dsv41_tables import table_specs
+    from vllm_pqx.row_tables import RowTable
+
+    specs = table_specs(dict(vocab_size=129280, hidden_size=5120, engram_max_ngram_size=4, engram_n_heads=8,
+                             engram_vocab_size=16_000_000, engram_compressed_vocab_size=98304, engram_head_dim=256,
+                             engram_layer_ids=[1, 14], engram_num_embeddings=[384_006_168, 384_016_682]), engram_k=k)
+    tables = dsv41_table_inventory(engram_k=k)
+    c = PlacementConstraints(0, 0, device_safety_margin_bytes=0, host_safety_margin_bytes=0)
+    h = HardwareTopology(shared, 16 * MIB if shared else 0, nvme_mounts=DRIVES,
+                         host_free_bytes=0 if shared else 4 * GIB, uva_supported=False)
+    plan = plan_table_placement(h, tables, c)
+    assert plan.assignments[0].gather_mode == ("staged_nvme" if shared else "staged_host")
+    actual = 0
+    for item, a, name in zip(tables, plan.assignments, ("embed", "L1", "L14"), strict=True):
+        spec = specs[name]
+        assert item.effective_plane_widths == tuple(w for _, _, _, w in spec.planes())
+        source = SimpleNamespace(spec=spec, close=lambda: None, companions={"head_bias": bytes(2 * spec.heads * spec.dim)})
+        table = RowTable(source, budget_bytes=a.staging_budget_bytes)
+        try:
+            # CPU tensors have the same shapes. Select the pinned branch of the real property on these slabs only.
+            slabs = [p for slab in table._io.slabs for p in slab]
+            with monkeypatch.context() as scope:
+                for p in slabs:
+                    scope.setattr(p, "is_pinned", lambda: True)
+                assert a.staging_bytes == table.staging_bytes == sum(tiering._pinned_alloc_bytes(p.numel()) for p in slabs)
+                actual += table.staging_bytes
+        finally:
+            table.close()
+    pool = plan.pool_usage.device if shared else plan.pool_usage.pinned_host
+    assert pool.staging_bytes == actual and pool.headroom_bytes == pool.capacity_bytes - pool.table_bytes - actual >= 0
+    if shared:
+        assert actual <= 16 * MIB
+    else:
+        assert pool.table_bytes == 2 * GIB
+        assert [a.staging_bytes for a in plan.assignments] == [16 * MIB] + [17_301_504 if k is None else 16 * MIB] * 2
+
+
+def test_nominal_and_rounded_overrides_compete_with_the_host_slab():
+    for planes in ((64, 1), (0, 64), (True, 63), (64.0,), [64]):
+        with pytest.raises(ValueError):
+            replace(COLD, plane_widths=planes)
+    with pytest.raises(PlacementError, match="INVALID_STAGING_BUDGET"):
+        row_table_staging_bytes((256, 8), 527)
+    assert row_table_staging_bytes((256, 8), 528) == 16384
+    h = HardwareTopology(False, 0, host_free_bytes=20480, uva_supported=False)
+    c = replace(SMALL, pinned_power_of_two=True)
+    item = replace(COLD, staging_bytes=8321)
+    a, = plan_table_placement(h, (item,), c).assignments
+    assert (a.staging_budget_bytes, a.staging_bytes, a.pool_charge_bytes) == (8321, 16384, 4096)
+    refused("INSUFFICIENT_CAPACITY", replace(h, host_free_bytes=20479), (item,), c)
+    assert plan_table_placement(replace(h, uva_supported=True), (item,), c).assignments[0].staging_budget_bytes == 0
+
+
+@pytest.mark.parametrize("frequency", [0.25, 1])
+def test_minimum_per_unit_of_traffic_precedes_proportional_split(frequency):
+    wide = TableInventoryItem("wide", "other", 8, 1024, 8192, frequency)
+    narrow = replace(COLD, rows_per_step=8)
+    fixed = replace(HOT, staging_bytes=257)
+    h = HardwareTopology(True, 2560, nvme_mounts=DRIVES)
+    c = replace(SMALL, uma_bounce_budget_bytes=2560)
+    plan = plan_table_placement(h, (fixed, narrow, wide), c)
+    assert [a.staging_budget_bytes for a in plan.assignments] == [257, 256, 2048]
+    assert [a.staging_bytes for a in plan.assignments] == [256, 256, 2048]
+    assert plan.pool_usage.device.headroom_bytes == 0
+    fixed_only = plan_table_placement(replace(h, device_free_bytes=256), (fixed,), c)
+    assert fixed_only.assignments[0].staging_budget_bytes == 257
+    assert fixed_only.pool_usage.device.used_bytes == 256
+
+
+def test_staging_refusals_require_a_feasible_larger_budget():
+    h = HardwareTopology(True, 512, nvme_mounts=DRIVES)
+    for amount in (0, 64, 127):
+        refused("INVALID_STAGING_BUDGET", HardwareTopology(True, GIB), (replace(HOT, staging_bytes=amount),))
+    refused("INVALID_STAGING_BUDGET", h, (COLD,), replace(SMALL, uma_bounce_budget_bytes=127))
+    h = HardwareTopology(False, 0, host_free_bytes=128, nvme_mounts=DRIVES)
+    c = replace(SMALL, discrete_staging_bytes_per_table=127)
+    refused("INVALID_STAGING_BUDGET", h, (COLD,), c)
+    refused("INSUFFICIENT_CAPACITY", replace(h, host_free_bytes=127), (COLD,), c)
+    assert plan_table_placement(h, (COLD,), replace(c, discrete_staging_bytes_per_table=128)).assignments[0].staging_bytes == 128
+
+
+@pytest.mark.parametrize("family,kind,memory,files", [
+    ("dsv41", "embed_tokens", True, 2), ("dsv41", "engram", False, 2),
+    ("qwen4", "embed_tokens", True, 0), ("qwen4", "ngram_embedding", True, 1),
+    ("generic", "embed_tokens", True, 2), ("generic", "other", True, 2),
+    ("generic", "engram", False, 2), ("generic", "ngram_embedding", True, 1),
+])
+def test_runtime_matrix(family, kind, memory, files):
+    item = replace(COLD, model_family=family, kind=kind)
+    for i, mode in enumerate(("eager", "breakable_piecewise", "full")):
+        for gather, transport, supported in (("resident_device", None, memory), ("uva_zero_copy", None, memory),
+                                             ("staged_nvme", "nvme", i < files), ("staged_rdma", "rdma_mount", i < files),
+                                             ("staged_rdma", "ib_verbs", False), ("staged_rdma", None, False),
+                                             ("staged_host", None, False), ("staged_slow", "disk", False)):
+            assert route_status_for(item, gather, mode, transport_kind=transport) == (
+                "supported" if supported else "planned_phase2")
+
+
+def test_strict_route_filter_and_full_graph_receipt():
+    c = replace(SMALL, require_runtime_supported_routes=True, uma_bounce_budget_bytes=16 * MIB)
+    eng = dsv41_table_inventory()[1]
+    h = HardwareTopology(True, 128 * GIB, nvme_mounts=DRIVES, rdma_endpoints=(IB,))
+    plan = plan_table_placement(h, (eng,), SMALL)
+    assert not plan.all_tables_cudagraph_full_safe and not plan.all_routes_runtime_supported
+    assert plan.to_dict()["assignments"][0]["route_status"] == "planned_phase2"
+    assert ids(plan_table_placement(h, (eng,), c)) == ("nvme:0",)
+    refused("RUNTIME_ROUTE_UNSUPPORTED", replace(h, nvme_mounts=()), (eng,), c)
+    token, ple = qwen4_table_inventory()
+    h = replace(h, device_free_bytes=16 * MIB)
+    refused("RUNTIME_ROUTE_UNSUPPORTED", h, (token,), c)
+    ctx = refused("CUDAGRAPH_MODE_INFEASIBLE", h, (ple,), c)
+    assert ctx["relaxations_that_succeed"] == ["cudagraph_mode", "require_runtime_supported_routes"]
+    eager = plan_table_placement(h, (ple,), replace(c, cudagraph_mode="eager"))
+    assert eager.all_routes_runtime_supported and ids(eager) == ("nvme:0",)
+
+
+def test_refusal_does_not_blame_an_irrelevant_constraint():
+    slow = SlowMount("s", Path("/data"), "disk", 4096)
+    h = HardwareTopology(True, 512, slow_mounts=(slow,))
+    full = replace(SMALL, cudagraph_mode="full")
+    missing = replace(HOT, explicit_tier="nvme:absent")
+    refused("INSUFFICIENT_CAPACITY", h, (missing, COLD), full)
+    ctx = refused("COMBINED_CONSTRAINTS_INFEASIBLE", h, (missing,), full)
+    assert ctx["required_relaxations"] == ["cudagraph_mode", "allow_slow_storage", "explicit_tier"]
+    strict = replace(full, require_runtime_supported_routes=True, uma_bounce_budget_bytes=1)
+    ctx = refused("COMBINED_CONSTRAINTS_INFEASIBLE", h, (missing,), strict)
+    assert ctx["required_relaxations"] == ["cudagraph_mode", "allow_slow_storage", "explicit_tier",
+                                          "require_runtime_supported_routes", "uma_bounce_budget_bytes"]
+    h = replace(h, device_free_bytes=4096)
+    ctx = refused("SLOW_STORAGE_REFUSED", h, (replace(HOT, explicit_tier="slow:s"),))
+    assert ctx["relaxations_that_succeed"] == ["allow_slow_storage", "explicit_tier"]
+    refused("EXPLICIT_TIER_INFEASIBLE", h, (missing,), full)
+    refused("INSUFFICIENT_CAPACITY", h, (replace(HOT, explicit_tier="device"), replace(COLD, table_bytes=8192)), full)
+
+
+def test_future_pin_or_existing_copy_breaks_drive_symmetry():
+    mounts = tuple(replace(m, available_bytes=4096) for m in DRIVES)
+    h = HardwareTopology(True, 512, nvme_mounts=mounts)
+    assert ids(plan_table_placement(h, (COLD, replace(HOT, explicit_tier="nvme:0")), SMALL)) == ("nvme:1", "nvme:0")
+    h = replace(h, nvme_mounts=(replace(mounts[0], existing_tables=frozenset({"hot"})), mounts[1]))
+    # Only drive 0 has the larger table. Place the first table on drive 1 to minimize peak load.
+    assert ids(plan_table_placement(h, (COLD, replace(HOT, table_bytes=8192)), SMALL)) == ("nvme:1", "nvme:0")
+
+
+def test_later_equal_score_replaces_first_solution_and_limit_is_fatal(monkeypatch):
+    mounts = tuple(NvmeMount(str(i), Path(f"/nvme{i}"), 4096, i) for i in (9, 1))
+    h = HardwareTopology(True, 512, nvme_mounts=mounts)
+    tables = (COLD, replace(COLD, name="second"))
+    assert ids(plan_table_placement(h, tables, SMALL)) == ("nvme:1", "nvme:9")
+    monkeypatch.setattr(tier_planner, "MAX_SEARCH_STATES", 3)
+    refused("SEARCH_STATE_LIMIT_EXCEEDED", h, tables)
+
+
+@pytest.mark.parametrize("drives", [3, 4, 8])
+def test_equal_drives_reach_the_exact_limit(drives):
+    mounts = tuple(NvmeMount(str(i), Path(f"/nvme{i}"), GIB) for i in range(drives))
+    h = HardwareTopology(True, 16 * MIB, nvme_mounts=mounts)
+    c = replace(SMALL, pinned_power_of_two=True, uma_bounce_budget_bytes=16 * MIB)
+    tables = tuple(replace(COLD, name=str(i), table_bytes=32 * MIB) for i in range(16))
+    plan = plan_table_placement(h, tables, c)
+    cap = (16 + drives - 1) // drives
+    assert ids(plan) == tuple(f"nvme:{i // cap}" for i in range(16))
+    assert plan.states_evaluated < tier_planner.MAX_SEARCH_STATES
+    if drives == 4:
+        small = tuple(replace(m, available_bytes=96 * MIB) for m in mounts)
+        refused("INSUFFICIENT_CAPACITY", replace(h, nvme_mounts=small), tables[:13], c)
+
+
 def brute_force(h, tables, c):
-    """Enumerate complete assignments. Use independent integer pool sums and exact costs for the generated grid."""
+    """Score complete assignments and record the policy changes each one needs."""
+    shared = h.is_uma is not False
     rates = {"device": (h.device_bandwidth_gb_s, h.device_latency_us)}
-    if h.is_uma is False:
+    if not shared:
         rates["pinned_host"] = (h.host_pcie_bandwidth_gb_s, h.host_latency_us)
     stores = {f"nvme:{m.mount_id}": m for m in h.nvme_mounts}
     stores.update({f"rdma:{e.endpoint_id}": e for e in h.rdma_endpoints if e.reachable})
-    rates.update({key: (s.bandwidth_gb_s, s.latency_us) for key, s in stores.items()})
-    best = None
+    stores.update({f"slow:{m.mount_id}": m for m in h.slow_mounts})
+    rates.update({key: (m.bandwidth_gb_s, m.latency_us) for key, m in stores.items()})
+
+    def slab(size):
+        if not c.pinned_power_of_two:
+            return size
+        capacity = 4096
+        while capacity < size:
+            capacity *= 2
+        return capacity
+
+    best, repairs = None, set()
     for assignment in product(rates, repeat=len(tables)):
         pairs = list(zip(tables, assignment))
-        streams = sum(key in stores for _, key in pairs)
-        device = sum(t.table_bytes for t, key in pairs if key == "device")
-        host = sum({2048: 4096, 4096: 4096, 6144: 8192}[t.table_bytes] for t, key in pairs if key == "pinned_host")
-        if h.is_uma is False:
-            host += streams * 4096
-        elif streams:
-            if streams * 128 > c.uma_bounce_budget_bytes:
-                continue
-            device += c.uma_bounce_budget_bytes
-        if device + c.body_bytes > h.device_free_bytes or host > h.host_free_bytes:
-            continue
         if any(sum(t.table_bytes for t, tier in pairs if tier == key and t.name not in s.existing_tables)
                > s.available_bytes for key, s in stores.items()):
+            continue
+        device = c.body_bytes + sum(t.table_bytes for t, key in pairs if key == "device")
+        host = sum(slab(t.table_bytes) for t, key in pairs if key == "pinned_host")
+        staged = [t for t, k in pairs if k in stores or k == "pinned_host" and not h.uva_supported]
+        auto = [t for t in staged if t.staging_bytes is None]
+        changes = set()
+        default = c.discrete_staging_bytes_per_table
+        if not shared and auto and max(t.row_bytes for t in auto) * 2 > default:
+            default = max(t.row_bytes for t in auto) * 2
+            changes.add("discrete_staging_bytes_per_table")
+        stage = 0
+        for t in staged:
+            rows = t.staging_bytes or (2 * t.row_bytes if shared else default)
+            count = rows // (2 * t.row_bytes)
+            stage += sum(2 * slab(count * w) for w in t.plane_widths or (t.row_bytes,))
+        if shared:
+            if stage > c.uma_bounce_budget_bytes:
+                changes.add("uma_bounce_budget_bytes")
+            device += max(stage, c.uma_bounce_budget_bytes) if auto else stage
+        else:
+            host += stage
+        if device > h.device_free_bytes or host > h.host_free_bytes:
+            continue
+        if staged and c.cudagraph_mode == "full":
+            changes.add("cudagraph_mode")
+        if not c.allow_slow_storage and any(k.startswith("slow:") for k in assignment):
+            changes.add("allow_slow_storage")
+        if any(t.explicit_tier not in (None, key, key.split(":")[0]) for t, key in pairs):
+            changes.add("explicit_tier")
+        if c.require_runtime_supported_routes and any(k.startswith(("slow:", "rdma:"))
+                                                      or k == "pinned_host" and not h.uva_supported for k in assignment):
+            changes.add("require_runtime_supported_routes")
+        if changes:
+            repairs.add(frozenset(changes))
             continue
         loads = dict.fromkeys(rates, 0)
         for t, key in pairs:
             bandwidth, latency = rates[key]
-            loads[key] += t.access_frequency * (latency + Fraction(t.rows_per_step * 64, 1000 * bandwidth))
+            loads[key] += t.access_frequency * (latency + Fraction(t.rows_per_step * t.row_bytes, 1000 * bandwidth))
         score = (sum(loads.values()), max(loads.values()), sum(t.table_bytes for t, k in pairs if k != "device"),
                  assignment)
         best = score if best is None else min(best, score)
-    return best
+    return best, repairs
 
 
 def test_exact_solver_matches_exhaustive_grid():
     rng = random.Random(21041)
-    for _ in range(120):
-        tables = tuple(TableInventoryItem(str(i), "other", 32, 64, rng.choice((2048, 4096, 6144)),
-                                          rng.randint(1, 32), rng.randint(1, 3)) for i in range(rng.randint(1, 4)))
+    codes = dict(cudagraph_mode="CUDAGRAPH_FULL_INFEASIBLE", allow_slow_storage="SLOW_STORAGE_REFUSED",
+                 explicit_tier="EXPLICIT_TIER_INFEASIBLE", require_runtime_supported_routes="RUNTIME_ROUTE_UNSUPPORTED",
+                 discrete_staging_bytes_per_table="INVALID_STAGING_BUDGET", uma_bounce_budget_bytes="INVALID_STAGING_BUDGET")
+    for _ in range(500):
+        tables = []
+        for i in range(rng.randint(1, 4)):
+            planes = rng.choice(((64,), (130,), (256, 8), (32, 32)))
+            w = sum(planes)
+            tables.append(TableInventoryItem(str(i), "other", 4, w, rng.choice((2048, 4096, 6144, 16384)),
+                                             rng.randint(1, 32), rng.randint(1, 3), plane_widths=planes,
+                                             staging_bytes=rng.choice((None, None, 2 * w, 9307)),
+                                             explicit_tier=rng.choice((None, None, None, "device", "nvme:1", "slow"))))
         mounts = tuple(replace(m, bandwidth_gb_s=rng.choice((1, 3, 11)), latency_us=rng.choice((2, 4)),
-                               available_bytes=rng.randrange(5) * 2048) for m in DRIVES)
+                               available_bytes=rng.randrange(6) * 2048,
+                               existing_tables=rng.choice((frozenset(), frozenset({"1"})))) for m in DRIVES)
         ep = replace(IB, reachable=rng.choice((True, False)), bandwidth_gb_s=11, latency_us=4,
                      available_bytes=rng.randrange(6) * 2048, existing_tables=frozenset({"0"}))
-        h = HardwareTopology(rng.choice((True, False, None)), rng.randrange(9) * 1024,
-                             device_bandwidth_gb_s=32, device_latency_us=1, host_free_bytes=rng.randrange(5) * 4096,
+        slow = SlowMount("s", Path("/data"), "disk", rng.randrange(5) * 4096, 1, 500)
+        h = HardwareTopology(rng.choice((True, False, None)), rng.randrange(9) * 4096,
+                             device_bandwidth_gb_s=32, device_latency_us=1, host_free_bytes=rng.randrange(10) * 4096,
                              host_pcie_bandwidth_gb_s=rng.choice((3, 11, 24)), host_latency_us=2,
+                             uva_supported=rng.choice((True, False)), slow_mounts=(slow,),
                              rdma_endpoints=(ep,), nvme_mounts=mounts)
-        c = replace(SMALL, body_bytes=rng.randrange(3) * 512, uma_bounce_budget_bytes=rng.choice((256, 512, 1024)))
-        best = brute_force(h, tables, c)
-        if best is None:
-            refused("INSUFFICIENT_CAPACITY", h, tables, c)
-        else:
+        c = replace(SMALL, body_bytes=rng.randrange(3) * 512, uma_bounce_budget_bytes=rng.choice((512, 8192, 24576)),
+                    discrete_staging_bytes_per_table=rng.choice((256, 1024, 16384)), pinned_power_of_two=rng.choice((True, False)),
+                    require_runtime_supported_routes=rng.choice((True, False)), allow_slow_storage=rng.choice((True, False)),
+                    cudagraph_mode=rng.choice(("full", "breakable_piecewise", "eager")))
+        best, repairs = brute_force(h, tables, c)
+        if best:
             plan = plan_table_placement(h, tables, c)
             assert (plan.total_step_transfer_time_us, plan.max_shared_tier_time_us, plan.offloaded_bytes, ids(plan)) == (
                 float(best[0]), float(best[1]), best[2], best[3])
+        elif not repairs:
+            refused("INSUFFICIENT_CAPACITY", h, tables, c)
+        elif min(map(len, repairs)) > 1:
+            ctx = refused("COMBINED_CONSTRAINTS_INFEASIBLE", h, tables, c)
+            assert frozenset(ctx["required_relaxations"]) in repairs
+            assert len(ctx["required_relaxations"]) == min(map(len, repairs))
+        else:
+            singles = [key for key in codes if frozenset([key]) in repairs]
+            ctx = refused(codes[singles[0]], h, tables, c)
+            assert ctx["relaxations_that_succeed"] == singles
