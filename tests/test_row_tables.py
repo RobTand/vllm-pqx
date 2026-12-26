@@ -6,6 +6,7 @@ import json
 import os
 import struct
 import threading
+import weakref
 from types import SimpleNamespace as NS
 
 import numpy as np
@@ -336,6 +337,259 @@ def test_a_failed_copy_is_fenced_before_the_slab_is_free(tmp_path, monkeypatch):
     with pytest.raises(TypeError):
         table.finish(op)
     assert fenced == [(0, True)] and table._io.op is None
+
+
+def test_cpu_inverse_needs_no_pinned_memory(tmp_path, monkeypatch):
+    path, sha, spec, data = bf16(tmp_path)
+    empty, copies = torch.empty, []
+
+    def allocate(*args, **kwargs):
+        assert not kwargs.get("pin_memory")
+        return empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", allocate)
+    with pytest.raises(ValueError, match="inline_rows"):
+        opened(path, spec, sha, inline_rows=-1)
+    table = opened(path, spec, sha, device="cpu", ext=Native(), budget_bytes=8 * spec.row_bytes)
+    ids = torch.tensor([5, 2, 5])
+    op = table.start(ids)
+    transfer = op.inverse.to
+
+    def copy(device, non_blocking=False):
+        copies.append((device, non_blocking))
+        return transfer(device, non_blocking=non_blocking)
+
+    monkeypatch.setattr(op.inverse, "to", copy)
+    assert torch.equal(table.decode(table.finish(op)), data[ids])
+    assert copies == [(torch.device("cpu"), False)]
+    assert table._io.inverses == [None, None] and table.staging_bytes == 8 * spec.row_bytes
+    table.close()
+
+
+@pytest.fixture
+def cuda(tmp_path, monkeypatch):
+    """Use CPU storage for CUDA copies. The trace and the pin registry keep no buffer alive."""
+    path, sha, spec, data = bf16(tmp_path)
+    target = torch.device("cuda:1")
+    empty, tensor, to = torch.empty, torch.tensor, torch.Tensor.to
+    trace, planes, pinned = [], [], weakref.WeakValueDictionary()
+    stream = NS(trace=trace, data=data, count=0, fail=None)
+
+    def allocate(size, *, device=None, pin_memory=False, **kwargs):
+        if pin_memory:
+            assert device == "cpu"
+            if kwargs["dtype"] == torch.int64:
+                trace.append(("allocate", size))
+                if stream.fail == "allocate":
+                    raise MemoryError
+        buf = empty(size, device="cpu" if device == target else device, **kwargs)
+        if pin_memory:
+            pinned[buf.data_ptr()] = buf
+            if buf.dtype == torch.uint8:
+                planes.append(buf.data_ptr())
+        return buf
+
+    def transfer(src, *args, **kwargs):
+        if not args or args[0] != target:
+            return to(src, *args, **kwargs)
+        assert src.is_pinned() and src.dtype == torch.int64 and kwargs["non_blocking"] is True
+        trace.append(("copy", src.data_ptr(), len(src)))
+        if stream.fail == "copy":
+            raise RuntimeError("inverse copy")
+        return src.clone()
+
+    class Reads(Native):
+        def ngram_gather_start_cpu(self, fd, base, width, ids, first, rows, out, **kwargs):
+            if len(ids):
+                trace.append(("read", planes.index(out.data_ptr())))
+            return super().ngram_gather_start_cpu(fd, base, width, ids, first, rows, out, **kwargs)
+
+    class Event:
+        done = False
+
+        def __init__(self):
+            self.number = stream.count
+            stream.count += 1
+            trace.append(("record", self.number))
+            if stream.fail == "record":
+                raise KeyboardInterrupt
+
+        def query(self):
+            trace.append(("query", self.number))
+            return self.done
+
+        def synchronize(self):
+            trace.append(("sync", self.number))
+
+    def current_stream(device):
+        assert device == target
+        return stream
+
+    def open_table(inline_rows=0):
+        with monkeypatch.context() as patch:
+            patch.setattr(torch, "tensor", lambda *a, device=None, **kw: tensor(*a, device="cpu" if device == target else device, **kw))
+            return opened(path, spec, sha, device=target, ext=Reads(), capturing=lambda: False,
+                          budget_bytes=8 * spec.row_bytes, inline_rows=inline_rows)
+
+    monkeypatch.setattr(torch, "empty", allocate)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda t: t.data_ptr() in pinned)
+    monkeypatch.setattr(torch.Tensor, "to", transfer)
+    monkeypatch.setattr(torch.cuda, "current_stream", current_stream)
+    stream.record_event, stream.open = Event, open_table
+    return stream
+
+
+def test_sync_before_slab_reuse(cuda, monkeypatch):
+    table = cuda.open()
+
+    def fence(io, slab, device):
+        io.events[slab] = NS(synchronize=lambda: cuda.trace.append(("sync", slab)))
+
+    monkeypatch.setattr(rt._Io, "fence", fence)
+    ids = torch.arange(16).flip(0)
+    assert torch.equal(table.decode(table.finish(table.start(ids))), cuda.data[ids])
+    assert cuda.trace[:6] == [("read", 0), ("read", 1), ("sync", 0), ("read", 0), ("sync", 1), ("read", 1)]
+    table.close()
+
+
+def test_inverse_reuses_the_last_slabs_buffer_and_event(cuda):
+    table = cuda.open(inline_rows=1)
+    io, initial = table._io, table.staging_bytes
+    for ids in (torch.arange(0), torch.tensor([2])):
+        assert torch.equal(table.decode(table.finish(table.start(ids))), cuda.data[ids])
+    assert io.inverses == [None, None] and table.staging_bytes == initial
+    io.events[0].done = True
+    cuda.trace.clear()
+    for step, ids in enumerate((torch.tensor([3, 1, 3]), torch.arange(512) % 4, torch.tensor([1, 0]))):
+        op = table.start(ids)
+        assert io.events[0] is None and not op.inverse.is_pinned()
+        out = torch.empty((len(ids), table.spec.row_bytes), dtype=torch.uint8)
+        assert table.finish(op, out=out) is out and torch.equal(table.decode(out), cuda.data[ids])
+        if not step:
+            buf = io.inverses[0]
+            assert buf.is_pinned() and buf.numel() == 512
+        assert io.inverses[0] is buf and io.inverses[1] is None
+        assert table.staging_bytes == initial + tiering._pinned_alloc_bytes(512 * 8)
+        assert cuda.trace == [("query", step), ("read", 0)] + ([("allocate", 512)] if not step else []) + [
+            ("copy", buf.data_ptr(), len(ids)), ("record", step + 1)]
+        io.events[0].done = True
+        cuda.trace.clear()
+    table.close()
+
+
+def test_inverse_growth_waits_for_the_previous_copy(cuda):
+    table = cuda.open()
+    initial = table.staging_bytes
+    table.finish(table.start(torch.arange(10) % 3))
+    old = weakref.ref(table._io.inverses[0])
+    event = table._io.events[0]
+    sync = event.synchronize
+
+    def wait():
+        assert old() is not None and old().numel() == 512
+        sync()
+
+    event.synchronize = wait
+    cuda.trace.clear()
+    ids = torch.arange(600) % 4
+    assert torch.equal(table.decode(table.finish(table.start(ids))), cuda.data[ids])
+    gc.collect()
+    buf = table._io.inverses[0]
+    assert old() is None and buf.numel() == 1024 and table.staging_bytes == initial + 8192
+    assert cuda.trace == [("query", 0), ("sync", 0), ("read", 0), ("allocate", 1024),
+                          ("copy", buf.data_ptr(), 600), ("record", 1)]
+    table.close()
+
+
+@pytest.mark.parametrize("fault, error", (("allocate", MemoryError), ("copy", RuntimeError)))
+def test_failed_inverse_still_fences_the_slab(cuda, fault, error):
+    table = cuda.open()
+    ids = torch.tensor([3, 1, 3])
+    table.finish(table.start(ids))
+    buf = table._io.inverses[0]
+    cuda.fail = fault
+    with pytest.raises(error):
+        table.finish(table.start(ids.repeat(200) if fault == "allocate" else ids))
+    assert table._io.op is None and table._io.inverses[0] is buf
+    assert cuda.trace[-2][0] == fault and cuda.trace[-1] == ("record", 1)
+    cuda.fail = None
+    cuda.trace.clear()
+    assert torch.equal(table.decode(table.finish(table.start(ids))), cuda.data[ids])
+    assert cuda.trace[:3] == [("query", 1), ("sync", 1), ("read", 0)]
+    table.close()
+
+
+@pytest.mark.parametrize("cancel", (True, False))
+def test_cancel_or_abandon_leaves_the_other_slab_fenced(cuda, cancel):
+    table = cuda.open()
+    ids = torch.tensor([7, 4, 3, 4, 2, 1])
+    assert torch.equal(table.decode(table.finish(table.start(ids))), cuda.data[ids])
+    event = table._io.events[1]
+    assert table._io.inverses[0] is None and table._io.inverses[1] is not None
+    cuda.trace.clear()
+    op = table.start(ids[:2])
+    if cancel:
+        table.cancel(op)
+    assert cuda.trace == [("query", 0), ("sync", 0), ("read", 0)]
+    assert table._io.events[1] is event
+    cuda.trace.clear()
+    assert torch.equal(table.decode(table.finish(table.start(ids))), cuda.data[ids])
+    assert cuda.trace == [("read", 0), ("query", 1), ("sync", 1), ("read", 1), ("record", 2),
+                          ("copy", table._io.inverses[1].data_ptr(), len(ids)), ("record", 3)]
+    table.close()
+
+
+@pytest.mark.parametrize("explicit", (True, False))
+def test_close_or_collection_waits_for_both_slabs(cuda, explicit):
+    table = cuda.open()
+    initial = table.staging_bytes
+    table.finish(table.start(torch.arange(3)))
+    table.finish(table.start(torch.arange(6)))
+    first, second = (weakref.ref(b, lambda _: cuda.trace.append("free")) for b in table._io.inverses)
+    assert first().data_ptr() != second().data_ptr() and table.staging_bytes == initial + 8192
+    cuda.trace.clear()
+    if explicit:
+        table.close()
+        assert table._io.events == [None, None]
+    del table
+    gc.collect()
+    assert cuda.trace == [("query", 1), ("sync", 1), ("query", 2), ("sync", 2), "free", "free"]
+    assert first() is None and second() is None
+
+
+@pytest.mark.parametrize("fault, error", (("record", KeyboardInterrupt), ("query", RuntimeError), ("synchronize", KeyboardInterrupt)))
+def test_uncertain_inverse_copy_retires_its_owner(cuda, fault, error):
+    table = cuda.open()
+    owner = weakref.ref(table._io)
+    ids = torch.tensor([3, 1, 3])
+
+    def fail():
+        raise error
+
+    try:
+        if fault == "record":
+            cuda.fail = fault
+            with pytest.raises(error):
+                table.finish(table.start(ids))
+            assert cuda.trace[-2][0] == "copy" and table._io.op is None
+        else:
+            table.finish(table.start(ids))
+            event = table._io.events[0]
+            setattr(event, fault, fail)
+            with pytest.raises(error):
+                table._io.stage_inverse(0, torch.zeros(3, dtype=torch.int64))
+            assert table._io.inverses[0][:3].tolist() == [1, 0, 1]
+            with pytest.raises(error):
+                table.close()
+            assert table._io.events[0] is event
+        buf = weakref.ref(table._io.inverses[0])
+        del table
+        gc.collect()
+        assert owner() in rt._RETIRED and owner().closed
+        assert buf() is not None and owner().inverses[0] is buf()
+    finally:
+        if owner() in rt._RETIRED:
+            rt._RETIRED.remove(owner())
 
 
 def test_small_reads_of_an_unhidden_table_run_inline(tmp_path):
