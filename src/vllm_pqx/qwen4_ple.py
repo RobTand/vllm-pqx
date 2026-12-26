@@ -18,6 +18,7 @@ from .tiering import (
     FdPreadRowSource,
     PinnedRamRowSource,
     RdmaRowSource,
+    _defer_reader_gc,
     _discrete,
     file_identity as _file_id,
 )
@@ -302,7 +303,8 @@ class _StreamingState:
 def _release_gc(state: _StreamingState):
     """Finalizer: drain the pending gather, release slabs and close the fd without raising during GC."""
     try:
-        state.release()
+        if not _defer_reader_gc(state.source, state.release):
+            state.release()
     except BaseException:
         pass
 

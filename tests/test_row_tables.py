@@ -1,5 +1,6 @@
 """File-backed row tables: identity, exact reads, stale handles, cancellation, chunking and decode."""
 
+import gc
 import hashlib
 import json
 import os
@@ -304,7 +305,8 @@ def test_a_read_that_a_failed_submit_left_in_the_queue_never_runs(tmp_path, monk
     table.close()
 
 
-def test_an_interrupted_wait_retires_the_table(tmp_path):
+@pytest.mark.parametrize("during", ("finish", "close"))
+def test_an_interrupted_wait_retires_the_table(tmp_path, during):
     """After an interrupt nobody knows if the last read has ended, so its memory is never used again."""
     path, sha, spec, *_ = raw_engram(tmp_path)
     native = Native()
@@ -312,12 +314,14 @@ def test_an_interrupted_wait_retires_the_table(tmp_path):
     op, fd = table.start(torch.arange(4)), table._io.table.fd
     native.ngram_gather_wait_cpu = lambda key: (_ for _ in ()).throw(KeyboardInterrupt)
     with pytest.raises(KeyboardInterrupt):
-        table.finish(op)
+        table.finish(op) if during == "finish" else table.close()
     with pytest.raises(ValueError, match="closed"):
         table.start(torch.arange(4))
-    assert table._io in rt._RETIRED
+    assert table._io in rt._RETIRED and table._io.retired_op is op
     table.close()
     os.fstat(fd)  # A late read still finds its own file behind the descriptor.
+    for job in native.jobs.values():
+        job.join()
     rt._RETIRED.remove(table._io)
 
 
@@ -393,9 +397,54 @@ def test_garbage_collection_waits_for_reads_in_flight(tmp_path):
     table.start(torch.arange(3))
     native.waited.set = native.gate.set  # The reads land only after the collector waits for them.
     del table
-    import gc
     gc.collect()
     assert sorted(native.landed) == [1, 2]
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+@pytest.mark.parametrize("count", (1, 32))
+def test_reader_collects_its_table_without_waiting_for_itself(tmp_path, monkeypatch, count):
+    path, sha, spec, data = bf16(tmp_path)
+    table = opened(path, spec, sha, ext=None, budget_bytes=32 * spec.row_bytes)
+    io = table._io
+    fd, close, read = io.table.fd, io.table.close, rt.pread_exact
+    collect, collected, closed = threading.Event(), threading.Event(), threading.Event()
+    first_done = threading.Event()
+    workers = min(count, 8)
+    ready = threading.Barrier(workers + 1, timeout=30)
+    joined, landed = [], {}
+
+    def pread(f, width, offset):
+        nonlocal table
+        assert threading.current_thread().name.startswith("row-table_")
+        row = (offset - io.table.offsets[0]) // width
+        ready.wait()
+        if row == 0:
+            assert collect.wait(30)
+            del table
+            gc.collect()
+            assert io.closed
+            collected.set()
+        else:
+            assert first_done.wait(30)
+        landed[row] = read(f, width, offset)
+        return landed[row]
+
+    monkeypatch.setattr(rt, "pread_exact", pread)
+    monkeypatch.setattr(threading.Thread, "join", lambda thread, *a, **kw: joined.append(thread))
+    io.table.close = lambda: (close(), closed.set())
+    table.cycle = table
+    op = table.start(torch.arange(count))
+    op.flights[0][3][0].add_done_callback(lambda _: first_done.set())
+    ready.wait()
+    collect.set()
+    assert collected.wait(30) and closed.wait(30)
+    assert io.op is None and not joined
+    for *_, handles in op.flights:
+        for job in handles:
+            assert job.done() and job.result() is None
+    assert landed == {i: data[i].view(torch.uint8).numpy().tobytes() for i in range(workers)}
     with pytest.raises(OSError):
         os.fstat(fd)
 
