@@ -224,6 +224,8 @@ class HardwareTopology:
             try:
                 storage = classify_fn(path)
                 identities = [f"mount:{(storage.mount, storage.source)!r}"]
+                if storage.fstype == "zfs" or storage.source.startswith("/dev/"):  # Subvolumes and datasets share free bytes.
+                    identities.append(f"pool:{storage.source.partition('/')[0] or os.path.realpath(storage.source)}")
                 try:
                     identities.append(f"dev:{stat_dev_fn(path)}")
                 except OSError:

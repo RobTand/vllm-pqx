@@ -532,6 +532,30 @@ def test_duplicate_filesystems_across_lists_and_direct_snapshots(tmp_path):
             replace(h, **overrides)
 
 
+@pytest.mark.parametrize("kind,fstype,first,shared,other,tiers", [
+    ("nvme", "btrfs", "/dev/nvme0n1p1", ("/dev/nvme0n1p1", "/dev/disk/by-id/models"),
+     "/dev/nvme1n1p1", {"nvme:0", "nvme:1"}),
+    ("disk", "zfs", "tank/a", ("tank/b",), "backup/b", {"slow:0", "slow:1"}),
+])
+def test_separate_mounts_cannot_share_free_space(monkeypatch, kind, fstype, first, shared, other, tiers):
+    host = tiering.HostTopology(True, 512, 0, nvme_roots=(ROOT, Path("/nvme1")))
+    links = {"/dev/disk/by-id/models": "/dev/nvme0n1p1"}
+
+    def topology(second):
+        def classify(path):
+            return tiering.Storage(kind, str(path), fstype, first if path == ROOT else second, False)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os.path, "realpath", lambda path: links.get(path, path))
+            return bridge(host, classify_fn=classify, stat_dev_fn=host.nvme_roots.index, available_bytes_fn=lambda p: 4096)
+
+    constraints = replace(SMALL, allow_slow_storage=True)
+    for source in shared:
+        with pytest.raises(PlacementError, match="DUPLICATE_STORAGE_POOL"):
+            topology(source)
+    assert set(ids(plan_table_placement(topology(other), (COLD, HOT), constraints))) == tiers
+
+
 @pytest.mark.parametrize("uma", [True, False, None])
 def test_ram_roots_never_supply_storage(uma):
     h = bridge(replace(HOST, is_uma=uma), classify_fn=lambda p: replace(storage(p), kind="ram"))

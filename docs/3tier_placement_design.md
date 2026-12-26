@@ -47,7 +47,8 @@ Exclude an unmeasured RDMA mount with `rdma_unmeasured`. An unreachable endpoint
 The receipt gives the `rate_source` for each eligible tier and assignment. Replace estimates with measurements before qualification.
 The mount probe requires a device source, a block entry in sysfs and local NVMe evidence for every physical member.
 Reject virtual namespaces and fabrics transports. A reported controller transport must be `pcie`.
-Refuse duplicate mount and source pairs or a repeated device ID across all roots, including the RDMA mount.
+Check all roots, including the RDMA mount. Refuse duplicate mount/source pairs, device IDs, backing block devices or ZFS pools.
+Separately mounted btrfs subvolumes on one device and ZFS datasets in one pool share free space.
 Exclude RAM filesystems and failed probes. Use slow defaults or exact measurements for disks and NFS.
 Read-only mounts have no space for new copies. Supply verified names in `existing_tables_by_root` or `rdma_existing_tables`.
 A mount option alone cannot prove RDMA traffic.
