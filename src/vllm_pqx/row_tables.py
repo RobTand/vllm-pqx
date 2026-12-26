@@ -158,6 +158,7 @@ class _Io:
     def __init__(self, table, slabs, ext, inline_rows):
         self.table, self.slabs, self.ext, self.inline, self.pool = table, slabs, ext, inline_rows, None
         self.lock, self.op, self.events, self.closed, self.retired = threading.RLock(), None, [None] * len(slabs), False, False
+        self.inverses = [None] * len(slabs)
 
     def launch(self, op, chunk, slab, ids):
         self.sync(slab)
@@ -206,9 +207,24 @@ class _Io:
                 raise
 
     def sync(self, slab):
-        if self.events[slab] is not None:
-            self.events[slab].synchronize()
+        event = self.events[slab]
+        if event is not None:
+            query = getattr(event, "query", None)
+            if query is None or not query():
+                event.synchronize()
             self.events[slab] = None
+
+    def stage_inverse(self, slab, inverse):
+        """The last slab owns the pinned row indices until its copy event completes."""
+        self.sync(slab)
+        n, buf = len(inverse), self.inverses[slab]
+        if buf is None or buf.numel() < n:
+            cap = max(512, 1 << (n - 1).bit_length())
+            buf = torch.empty(cap, dtype=torch.int64, device="cpu", pin_memory=True)
+            self.inverses[slab] = buf
+        dst = buf[:n]
+        dst.copy_(inverse)
+        return dst
 
     def drain(self):
         """End the read in flight. The table stays busy until all of it has ended."""
@@ -253,7 +269,8 @@ class _Io:
 
 
 class RowTable:
-    """Double-buffered reads of one table. budget_bytes bounds both slabs together. page_cache_bytes bounds the file
+    """Double-buffered reads of one table. budget_bytes bounds the row planes in both slabs. CUDA also stages the
+    inverse indices for each slab on demand. page_cache_bytes bounds the file
     pages that reads leave behind, because on UMA they are device memory. A drop after each gather would cost more than
     the small gather of a decode step. A read of at most inline_rows rows runs on the calling thread: use it for a table
     whose read no other work hides, because waking the reader pool costs more than such a read."""
@@ -261,6 +278,7 @@ class RowTable:
     def __init__(self, table: OpenTable, *, device="cpu", budget_bytes=8 << 20, page_cache_bytes=64 << 20, ext=None,
                  inline_rows=0, capturing=None):
         self.spec, self.device = table.spec, torch.device(device)
+        require(inline_rows >= 0, f"{self.spec.owner}: inline_rows must be nonnegative")
         self.chunk = budget_bytes // (2 * self.spec.row_bytes)
         require(self.chunk >= 1, f"{self.spec.owner}: budget {budget_bytes} B is below two rows")
         pin = self.device.type == "cuda"
@@ -333,9 +351,11 @@ class RowTable:
             try:
                 direct = op.inverse is None and out is not None
                 rows = out if direct else torch.empty((len(op.ids), s.row_bytes), dtype=torch.uint8, device=self.device)
+                inverse = None
                 while op.flights:
                     chunk, slab = io.land(op)
-                    if op.launched == op.nbytes and len(op.flights) == 1:
+                    last = op.launched == op.nbytes and len(op.flights) == 1
+                    if last:
                         io.table.check()
                     part, at = len(self._ids(op, chunk)), 0
                     s.check_scales(io.slabs[slab], part)
@@ -344,6 +364,11 @@ class RowTable:
                             width = plane.size(1)
                             rows[chunk * self.chunk:chunk * self.chunk + part, at:at + width].copy_(plane[:part], non_blocking=True)
                             at += width
+                        if last and op.inverse is not None and self.device.type == "cuda":
+                            if len(op.inverse) == 0:
+                                inverse = torch.empty(0, dtype=torch.int64, device=self.device)
+                            else:
+                                inverse = io.stage_inverse(slab, op.inverse).to(self.device, non_blocking=True)
                     finally:
                         io.fence(slab, self.device)  # Also after a failed copy: an earlier one may still run.
                     op.flights.pop(0)
@@ -360,7 +385,8 @@ class RowTable:
                 self._pages = 0
             if op.inverse is None:
                 return rows
-            inverse = op.inverse.to(self.device)
+            if inverse is None:
+                inverse = op.inverse.to(self.device)
             return rows.index_select(0, inverse) if out is None else torch.index_select(rows, 0, inverse, out=out)
 
     def cancel(self, op: ReadOp):
@@ -384,8 +410,9 @@ class RowTable:
 
     @property
     def staging_bytes(self):
-        """Host memory of the slabs. PyTorch rounds each pinned one up to a power of two."""
-        return sum(_pinned_alloc_bytes(p.numel()) if p.is_pinned() else p.numel() for slab in self._io.slabs for p in slab)
+        """Host memory for row planes and inverse indices, including pinned allocation rounding."""
+        return sum(_pinned_alloc_bytes(b.nbytes) if b.is_pinned() else b.nbytes
+                   for buffers in (*self._io.slabs, self._io.inverses) for b in buffers if b is not None)
 
     def close(self):
         self._finalizer.detach()
