@@ -871,16 +871,12 @@ def submit(pool, call, *args) -> Future:
 
 
 class _ReaderPool(ThreadPoolExecutor):
-    """A reader can collect its own owner. Only that pool's workers must defer cleanup."""
-
-    def __init__(self, workers, name):
-        self.worker = threading.local()
-        super().__init__(workers, name, initializer=setattr, initargs=(self.worker, "active", True))
+    """A reader can collect its owner after submit returns, even before the worker runs its first task."""
 
     def defer(self, jobs, release):
-        if not getattr(self.worker, "active", False):
+        if threading.get_ident() not in [thread.ident for thread in list(self._threads)]:
             return False
-        pending = [job for job in jobs if not job.done()]
+        pending = [job for job in jobs if job and not job.done()]
         if not pending:
             return False
         lock, left = threading.Lock(), len(pending)
@@ -903,7 +899,7 @@ def _defer_reader_gc(source, release):
     if isinstance(source, RdmaRowSource):
         source = source._inner
     if isinstance(source, FdPreadRowSource) and source._pool:
-        return source._pool.defer((job for job, _ in source._gathers.live.values()), release)
+        return source._pool.defer([job for job, _ in list(source._gathers.live.values())], release)
     return False
 
 

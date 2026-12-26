@@ -6,7 +6,7 @@ import os
 import socket
 import threading
 import weakref
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, thread
 
 import pytest
 import torch
@@ -167,6 +167,52 @@ def test_unknown_gather_handles_are_refused(tmp_path):
     remote.wait_gather(remote.start_gather(torch.tensor([1]), out))
     remote.close()
     remote.close()
+
+
+def test_new_reader_defers_collection_before_its_first_task(monkeypatch):
+    submitted, order, worker = threading.Event(), [], thread._worker
+
+    def finalize():
+        order.append(pool.defer([job], lambda: order.append("released")))
+
+    def collect_first(*args):
+        assert submitted.wait(30)
+        owner = threading.Event()
+        owner.cycle = owner
+        weakref.finalize(owner, finalize)
+        del owner
+        gc.collect()
+        worker(*args)
+
+    monkeypatch.setattr(thread, "_worker", collect_first)
+    with tiering._ReaderPool(1, "reader") as pool:
+        job = pool.submit(order.append, "read")
+        submitted.set()
+        job.result(timeout=30)
+    assert order == [True, "read", "released"]
+
+
+def test_reader_gc_takes_a_snapshot_before_unpacking_gathers():
+    unpacking, registered, released = threading.Event(), threading.Event(), threading.Event()
+    first = Future()
+
+    class Gather:
+        def __iter__(self):
+            unpacking.set()
+            assert registered.wait(30)
+            return iter((first, ()))
+
+    source = tiering.FdPreadRowSource(-1, 0, 2, 1, random_access=False)
+    source._gathers.live[object()] = Gather()
+    source._gathers.live[object()] = [None, ()]  # A launch has not returned its future yet.
+    with tiering._ReaderPool(1, "reader") as source._pool:
+        deferred = source._pool.submit(tiering._defer_reader_gc, source, released.set)
+        assert unpacking.wait(30)
+        source._gathers.start(Future)
+        registered.set()
+        assert deferred.result(timeout=30) and not released.is_set()
+        first.set_result(None)
+        assert released.is_set()
 
 
 class Held:
