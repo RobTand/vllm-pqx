@@ -20,7 +20,8 @@ def reconcile(ranks):
         stage = [p for p in cells if p[0] == users[0][0]]
         parts = [cells[p][1] for p in users]
         whole = len(users) == 1 or users == stage and len(set(how[p] for p in users)) == 1
+        marker = key.endswith(".urtq1") and size == 1 and set(parts) == {0}
         ok = (set(how[p] for p in users) == {"external"} and users == stage or how[users[0]] == "held" and whole
-              and (set(parts) in ({size}, {0}) or users == stage and sum(parts) == size))  # A marker keeps no element.
+              and (set(parts) == {size} or marker or users == stage and sum(parts) == size))
         require(ok, f"{key}: {parts} of {size} elements on {users} is not one complete tensor for stage {users[0][0]}")
     return {place: sum(held for _, held, _ in ledger.values()) for place, ledger in ranks}

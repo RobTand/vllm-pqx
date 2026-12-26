@@ -9,7 +9,6 @@ import os
 import struct
 import threading
 import weakref
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from os import O_CLOEXEC, O_RDONLY, close, open as open_fd
 
@@ -18,7 +17,8 @@ import torch
 from .release import VerifiedFile, hash_fd, identity, pread_exact
 from .ring import _decode, validate_ple_sidecar_header
 from .spec_ext import MAX_SAFETENSORS_HEADER_BYTES, WIRE_WIDTH, read_header, require
-from .tiering import NVME_ROOT_ENV, RDMA_ROOT_ENV, _pinned_alloc_bytes, fadvise, require_tier, run_all, settle, submit
+from .tiering import (NVME_ROOT_ENV, RDMA_ROOT_ENV, _ReaderPool, _pinned_alloc_bytes, fadvise, require_tier,
+                      run_all, settle, submit)
 
 PAGE = 4096
 E8M0_GROUP = 32
@@ -169,7 +169,7 @@ class _Io:
             if self.ext is not None:
                 handles.append(self.ext.ngram_gather_start_cpu(self.table.fd, offset, width, ids, 0, self.table.spec.rows, dst, **inline))
             else:
-                self.pool = self.pool or ThreadPoolExecutor(8, thread_name_prefix="row-table")
+                self.pool = self.pool or _ReaderPool(8, "row-table")
                 view, rows = memoryview(dst.numpy()).cast("B"), ids.tolist()
                 for k in range(min(8, len(rows))):
                     handles.append(submit(self.pool, self._read, view, rows, k, offset, width))
@@ -177,6 +177,8 @@ class _Io:
 
     def _read(self, view, rows, k, offset, width):
         for i in range(k, len(rows), 8):
+            if self.closed:
+                return
             view[i * width:(i + 1) * width] = pread_exact(self.table.fd, width, offset + rows[i] * width)
 
     def land(self, op):
@@ -222,22 +224,32 @@ class _Io:
             raise errors[0]
 
     def retire(self):
-        self.retired, self.closed = True, True
-        _RETIRED.append(self)
+        if not self.retired:
+            # Keep the row IDs with the slabs even after drain clears the active operation.
+            self.retired_op, self.retired, self.closed = self.op, True, True
+            _RETIRED.append(self)
 
     def close(self):
         with self.lock:
             if self.closed:
                 return
             self.closed = True
-            try:
-                run_all([self.drain, *(lambda s=slab: self.sync(s) for slab in range(len(self.slabs))),
-                         lambda: self.pool and self.pool.shutdown(wait=False)])  # Every read has ended. See FdPreadRowSource.close.
-            finally:
-                if any(self.events):
-                    self.retire()
-                elif not self.retired:
-                    self.table.close()
+            if self.pool and self.op:
+                jobs = (job for *_, handles in self.op.flights for job in handles)
+                if self.pool.defer(jobs, self._release):
+                    return
+            run_all([self.drain, self._release])
+
+    def _release(self):
+        self.op = None
+        try:
+            run_all([*(lambda s=slab: self.sync(s) for slab in range(len(self.slabs))),
+                     lambda: self.pool and self.pool.shutdown(wait=False)])
+        finally:
+            if any(self.events):
+                self.retire()
+            elif not self.retired:
+                self.table.close()
 
 
 class RowTable:
@@ -378,15 +390,3 @@ class RowTable:
     def close(self):
         self._finalizer.detach()
         self._io.close()
-
-
-def start_all(tables, ids):
-    """Launch every table's reads together, at the start of a step. If one launch fails, cancel the others."""
-    ops = {}
-    try:
-        for name, rows in ids.items():
-            ops[name] = tables[name].start(rows)
-    except BaseException:
-        run_all([lambda n=name: tables[n].cancel(ops[n]) for name in ops])
-        raise
-    return ops

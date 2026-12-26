@@ -1,5 +1,6 @@
 """File-backed row tables: identity, exact reads, stale handles, cancellation, chunking and decode."""
 
+import gc
 import hashlib
 import json
 import os
@@ -306,7 +307,8 @@ def test_a_read_that_a_failed_submit_left_in_the_queue_never_runs(tmp_path, monk
     table.close()
 
 
-def test_an_interrupted_wait_retires_the_table(tmp_path):
+@pytest.mark.parametrize("during", ("finish", "close"))
+def test_an_interrupted_wait_retires_the_table(tmp_path, during):
     """After an interrupt nobody knows if the last read has ended, so its memory is never used again."""
     path, sha, spec, *_ = raw_engram(tmp_path)
     native = Native()
@@ -314,12 +316,14 @@ def test_an_interrupted_wait_retires_the_table(tmp_path):
     op, fd = table.start(torch.arange(4)), table._io.table.fd
     native.ngram_gather_wait_cpu = lambda key: (_ for _ in ()).throw(KeyboardInterrupt)
     with pytest.raises(KeyboardInterrupt):
-        table.finish(op)
+        table.finish(op) if during == "finish" else table.close()
     with pytest.raises(ValueError, match="closed"):
         table.start(torch.arange(4))
-    assert table._io in rt._RETIRED
+    assert table._io in rt._RETIRED and table._io.retired_op is op
     table.close()
     os.fstat(fd)  # A late read still finds its own file behind the descriptor.
+    for job in native.jobs.values():
+        job.join()
     rt._RETIRED.remove(table._io)
 
 
@@ -432,9 +436,54 @@ def test_garbage_collection_waits_for_reads_in_flight(tmp_path):
     table.start(torch.arange(3))
     native.waited.set = native.gate.set  # The reads land only after the collector waits for them.
     del table
-    import gc
     gc.collect()
     assert sorted(native.landed) == [1, 2]
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+@pytest.mark.parametrize("count", (1, 32))
+def test_reader_collects_its_table_without_waiting_for_itself(tmp_path, monkeypatch, count):
+    path, sha, spec, data = bf16(tmp_path)
+    table = opened(path, spec, sha, ext=None, budget_bytes=32 * spec.row_bytes)
+    io = table._io
+    fd, close, read = io.table.fd, io.table.close, rt.pread_exact
+    collect, collected, closed = threading.Event(), threading.Event(), threading.Event()
+    first_done = threading.Event()
+    workers = min(count, 8)
+    ready = threading.Barrier(workers + 1, timeout=30)
+    joined, landed = [], {}
+
+    def pread(f, width, offset):
+        nonlocal table
+        assert threading.current_thread().name.startswith("row-table_")
+        row = (offset - io.table.offsets[0]) // width
+        ready.wait()
+        if row == 0:
+            assert collect.wait(30)
+            del table
+            gc.collect()
+            assert io.closed
+            collected.set()
+        else:
+            assert first_done.wait(30)
+        landed[row] = read(f, width, offset)
+        return landed[row]
+
+    monkeypatch.setattr(rt, "pread_exact", pread)
+    monkeypatch.setattr(threading.Thread, "join", lambda thread, *a, **kw: joined.append(thread))
+    io.table.close = lambda: (close(), closed.set())
+    table.cycle = table
+    op = table.start(torch.arange(count))
+    op.flights[0][3][0].add_done_callback(lambda _: first_done.set())
+    ready.wait()
+    collect.set()
+    assert collected.wait(30) and closed.wait(30)
+    assert io.op is None and not joined
+    for *_, handles in op.flights:
+        for job in handles:
+            assert job.done() and job.result() is None
+    assert landed == {i: data[i].view(torch.uint8).numpy().tobytes() for i in range(workers)}
     with pytest.raises(OSError):
         os.fstat(fd)
 
@@ -471,13 +520,30 @@ def test_capture_refuses_reads_and_allows_decode(tmp_path):
     table.close()
 
 
+def test_row_helpers_stay_in_tests():
+    assert not hasattr(rt, "start_all")
+    assert not hasattr(dsv41_tables, "BLOCKED") and not hasattr(dsv41_tables, "engram_rows")
+
+
+def start_all(tables, ids):
+    """Launch every table's reads together, at the start of a step. If one launch fails, cancel the others."""
+    ops = {}
+    try:
+        for name, rows in ids.items():
+            ops[name] = tables[name].start(rows)
+    except BaseException:
+        tiering.run_all([lambda n=name: tables[n].cancel(ops[n]) for name in ops])
+        raise
+    return ops
+
+
 def test_start_all_cancels_the_others_when_one_launch_fails(tmp_path):
     path, sha, spec, data = bf16(tmp_path)
     epath, esha, espec, values, _ = raw_engram(tmp_path)
     tables = {"embed": opened(path, spec, sha), "L1": opened(epath, espec, esha)}
     with pytest.raises(ValueError, match="out of range"):
-        rt.start_all(tables, {"embed": torch.arange(4), "L1": torch.tensor([10 ** 6])})
-    ops = rt.start_all(tables, {"embed": torch.arange(4), "L1": torch.arange(4)})
+        start_all(tables, {"embed": torch.arange(4), "L1": torch.tensor([10 ** 6])})
+    ops = start_all(tables, {"embed": torch.arange(4), "L1": torch.arange(4)})
     assert torch.equal(tables["L1"].finish(ops["L1"])[:, :64], values[:4])  # any consumption order
     assert torch.equal(tables["embed"].decode(tables["embed"].finish(ops["embed"])), data[:4])
     [t.close() for t in tables.values()]
@@ -516,6 +582,22 @@ def test_released_geometry_and_row_bytes():
     assert max(v[1][0]) < min(v[14][0]) and all(m % 2 for layer in v.values() for m in layer[2])
 
 
+BLOCKED = -1  # A position before the sequence, or a masked token. It also blocks every older position.
+
+
+def engram_rows(window, vectors, pad):
+    """Row ids [tokens, heads] of one table. window [tokens, orders] holds compressed ids, newest first; BLOCKED marks a
+    missing or masked position. Integer arithmetic wraps at 64 bits as in the reference."""
+    sizes, offsets, multipliers = (torch.tensor(v, dtype=torch.long, device=window.device) for v in vectors)
+    window = window.long()
+    products = window.masked_fill((window == BLOCKED).cumsum(1) > 0, pad) * multipliers
+    rolling, per, cols = products[:, 0], len(sizes) // (window.size(1) - 1), []
+    for order in range(1, window.size(1)):
+        rolling = rolling ^ products[:, order]
+        cols.append(rolling.unsqueeze(1) % sizes[(order - 1) * per:order * per])
+    return torch.cat(cols, 1) + offsets
+
+
 def oracle(history, vectors, pad):
     """The published definition in Python integers for one position: history is newest first, -1 blocks."""
     sizes, offsets, mult = vectors
@@ -536,15 +618,15 @@ def test_hash_matches_the_definition_and_keeps_tokens_older_than_a_pad():
     g = torch.Generator().manual_seed(3)
     window = torch.randint(0, 50, (200, 4), generator=g)
     window[::5, 1] = pad  # a real pad token inside the window does not block what is older
-    window[::7, 2] = dsv41_tables.BLOCKED
-    window[::11, 0] = dsv41_tables.BLOCKED  # a masked token itself
+    window[::7, 2] = BLOCKED
+    window[::11, 0] = BLOCKED  # a masked token itself
     for layer, vectors in dsv41_tables.engram_vectors(config).items():
-        got = dsv41_tables.engram_rows(window, vectors, pad)
+        got = engram_rows(window, vectors, pad)
         assert got.tolist() == [oracle(row, vectors, pad) for row in window.tolist()], layer
         assert int(got.min()) >= 0 and int(got.max()) < sum(vectors[0])
     vectors = dsv41_tables.engram_vectors(config)[1]
     a, b = torch.tensor([[5, pad, 9, 3]]), torch.tensor([[5, pad, 8, 3]])
-    assert not torch.equal(dsv41_tables.engram_rows(a, vectors, pad), dsv41_tables.engram_rows(b, vectors, pad))
+    assert not torch.equal(engram_rows(a, vectors, pad), engram_rows(b, vectors, pad))
 
 
 def ring_tensors(spec, shards=1, change=None):

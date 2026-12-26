@@ -4,6 +4,7 @@ import gc
 import hashlib
 import os
 import struct
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -169,6 +170,50 @@ def test_rdma_missing_mirror_auto_falls_back_explicit_fails_closed(tmp_path):
     explicit_tbl = ple.PqxPleRingEmbedding(layout, ext=fake_ngram_ext())
     with pytest.raises(RuntimeError, match="no fd_pread fallback"):
         explicit_tbl.bind_streaming_sidecar(sidecar, placement=explicit_dec)
+
+
+@pytest.mark.parametrize("mirror", (False, True))
+def test_ple_reader_collects_its_owner_after_launch(tmp_path, monkeypatch, mirror):
+    path = tmp_path / "sidecar"
+    write_ple_sidecar(path, SMALL_TEXT_CONFIG, k=4)
+    layout = ple.read_and_validate_ple_companions(path, SMALL_TEXT_CONFIG)
+    if mirror:
+        monkeypatch.setattr(tiering, "require_tier", lambda *args: None)
+        endpoint = tiering.RdmaEndpoint("r", "rdma://r", 0, mount_root=str(tmp_path))
+        owner = tiering.RdmaRowSource.from_mount(endpoint, path, layout)
+    else:
+        owner = ple.PqxPleRingEmbedding(layout, ext=SimpleNamespace())
+        owner.bind_streaming_sidecar(path, chunk_rows=2)
+    fd, read, close = owner._fd, os.preadv, os.close
+    collect, closed, sizes = threading.Event(), threading.Event(), []
+
+    def preadv(f, buffers, offset):
+        nonlocal owner
+        assert threading.current_thread().name.startswith("ple-pread_")
+        if not sizes:
+            assert collect.wait(30)
+            del owner
+            gc.collect()
+        sizes.append(read(f, buffers, offset))
+        return sizes[-1]
+
+    def release(f):
+        close(f)
+        if f == fd:
+            closed.set()
+
+    monkeypatch.setattr(os, "preadv", preadv)
+    monkeypatch.setattr(os, "close", release)
+    owner.cycle = [owner]
+    if mirror:
+        for i in range(2):
+            owner.start_gather(torch.tensor([i]), torch.empty((1, layout.row_bytes // 2), dtype=torch.int16))
+    else:
+        owner.start_prefetch(torch.tensor([[0, 19, 38, 57]]))
+    collect.set()
+    assert closed.wait(30) and sum(sizes) == 2 * layout.row_bytes
+    with pytest.raises(OSError):
+        os.fstat(fd)
 
 
 def test_streaming_slab_events_and_gc_cleanup(tmp_path):

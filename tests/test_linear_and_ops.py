@@ -666,6 +666,37 @@ def test_linear_enforces_params_dtype_and_device(runtime, urtq_ext):
             method.apply(layer, torch.empty(4, 128, dtype=configured_dtype, device="meta"))
 
 
+def test_rank_ledger_counts_split_bias_and_unpadded_embedding_rows(runtime, tmp_path):
+    from _checkpoint import configured, dense, write
+    from vllm_pqx.ledger import reconcile
+
+    data = {"embed_tokens.trellis": ("I16", [3, 33], bytes(198)), "embed_tokens.signs": ("F16", [1, 256], bytes(512))}
+    for name in ("gate_proj", "up_proj"):
+        data.update(dense(name) | {name + ".bias": ("F16", [128], bytes(256))})
+    cfg = configured(runtime, write(tmp_path, data))
+    layer = runtime.linear.MergedColumnParallelLinear()
+    layer.has_bias = True
+    layer.bias = torch.nn.Parameter(torch.zeros(256, dtype=torch.half), requires_grad=False)
+    layer.bias.weight_loader = lambda p, t, i: p.view(2, 128)[i].copy_(t)
+    method = cfg.get_quant_method(layer, "gate_up_proj")
+    method.create_weights(layer, 128, [128, 128], 128, 256, torch.half)
+    for i, spec in enumerate(method.leaf_specs):
+        load(layer, spec, i)
+        layer.bias.weight_loader(layer.bias, torch.full((128,), i + 1, dtype=torch.half), i)
+
+    embed = runtime.embedding()
+    embed.num_embeddings_per_partition = 4
+    cfg.get_quant_method(embed, "embed_tokens").create_weights(embed, 128, [4], 128, 3, torch.half)
+    embed.trellis.weight_loader(embed.trellis, torch.ones(3, 33, dtype=torch.int16))
+    embed.signs.weight_loader(embed.signs, torch.ones(1, 256, dtype=torch.half))
+    assert embed.trellis[:3].eq(1).all() and embed.trellis[3].eq(0).all()
+    ledger = cfg.rank_ledger()
+    assert ledger["gate_proj.bias"] == ledger["up_proj.bias"] == ("held", 128, 128)
+    assert ledger["embed_tokens.trellis"] == ("held", 99, 99)
+    assert ledger["embed_tokens.signs"] == ("held", 256, 256)
+    assert reconcile([((0, 0, 0), ledger)]) == {(0, 0, 0): 2 * (3072 + 256 + 128) + 99 + 256}
+
+
 def test_bias_and_empty_batch(runtime, urtq_ext):
     layer = runtime.linear.ReplicatedLinear()
     s = leaf(3, n=128)

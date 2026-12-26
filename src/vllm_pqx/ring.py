@@ -257,13 +257,13 @@ class PqxRingEmbeddingMethod:
                 full = (s.vocab_size, shape[1]) if name == "trellis" else shape
                 require(name not in self._loaded and tensor.shape == full and tensor.dtype == dtype
                         and not tensor.is_neg(), f"invalid or duplicate {name}")
+                held = param
                 if name == "trellis":
-                    param[:end - start].copy_(tensor[start:end])
+                    held, tensor = param[:end - start], tensor[start:end]
                     param[end - start:].zero_()
-                else:
-                    param.copy_(tensor)
+                held.copy_(tensor)
                 if self.on_load:
-                    self.on_load(name)
+                    self.on_load(name, held)
                 self._loaded.add(name)
 
             param = torch.nn.Parameter(torch.empty(shape, dtype=dtype), requires_grad=False)

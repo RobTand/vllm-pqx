@@ -10,8 +10,6 @@ from .row_tables import OpenTable, RowTable, TableSpec
 from .spec_ext import require
 from .tiering import run_all
 
-BLOCKED = -1  # A position before the sequence, or a masked token. It also blocks every older position.
-
 
 def _is_prime(n):
     """Miller-Rabin, exact below 3.3e24 with these bases."""
@@ -62,19 +60,6 @@ def table_specs(text_config, *, engram_k: int | None) -> dict:
         specs[f"L{layer}"] = TableSpec(owner, sum(sizes), c["engram_head_dim"],
                                        "e4m3_ue8m0" if engram_k is None else "mul1_ring", heads=len(sizes), **ring)
     return specs
-
-
-def engram_rows(window, vectors, pad):
-    """Row ids [tokens, heads] of one table. window [tokens, orders] holds compressed ids, newest first; BLOCKED marks a
-    missing or masked position. Integer arithmetic wraps at 64 bits as in the reference."""
-    sizes, offsets, multipliers = (torch.tensor(v, dtype=torch.long, device=window.device) for v in vectors)
-    window = window.long()
-    products = window.masked_fill((window == BLOCKED).cumsum(1) > 0, pad) * multipliers
-    rolling, per, cols = products[:, 0], len(sizes) // (window.size(1) - 1), []
-    for order in range(1, window.size(1)):
-        rolling = rolling ^ products[:, order]
-        cols.append(rolling.unsqueeze(1) % sizes[(order - 1) * per:order * per])
-    return torch.cat(cols, 1) + offsets
 
 
 def open_tables(specs, files, digests, *, tier, device="cpu", budget_bytes=16 << 20, ext=None) -> dict:
