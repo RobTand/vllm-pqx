@@ -369,15 +369,3 @@ class RowTable:
     def close(self):
         self._finalizer.detach()
         self._io.close()
-
-
-def start_all(tables, ids):
-    """Launch every table's reads together, at the start of a step. If one launch fails, cancel the others."""
-    ops = {}
-    try:
-        for name, rows in ids.items():
-            ops[name] = tables[name].start(rows)
-    except BaseException:
-        run_all([lambda n=name: tables[n].cancel(ops[n]) for name in ops])
-        raise
-    return ops
