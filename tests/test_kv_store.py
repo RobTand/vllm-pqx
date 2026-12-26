@@ -3,6 +3,7 @@ keep its call order; a container job runs the same checks on the real classes.""
 
 import errno
 import hashlib
+import importlib.metadata
 import json
 import mmap
 import os
@@ -11,6 +12,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from types import ModuleType, SimpleNamespace as NS
 
 import numpy as np
@@ -332,8 +334,11 @@ def engine(verified=("a.safetensors",), **extra):
 
 
 def test_the_connector_takes_model_and_config_from_the_verified_release(kv, monkeypatch):
+    monkeypatch.setattr(sys.modules["vllm"], "__version__", "0.21.0", raising=False)
+    monkeypatch.setitem(sys.modules, "pqx_ext", NS(__version__="0.4.1"))
     made = kv.PqxKVConnector(engine(), "worker", plan())
-    assert made.extra["descriptor"] == {"release": "p" * 64} | kv.describe(TEXT, plan())
+    runtime = {"vllm": "0.21.0", "pqx_ext": "0.4.1"}
+    assert made.extra["descriptor"] == {"release": "p" * 64, "runtime": runtime} | kv.describe(TEXT, plan())
     for change, match in ((lambda e: setattr(e, "quant_config", None), "serve a PQX release"),
                           (lambda e: setattr(e.quant_config, "release", None), "serve a PQX release"),
                           (lambda e: e.quant_config.release.verified.clear(), "serve a PQX release"),
@@ -396,12 +401,35 @@ def test_every_input_of_the_stored_bytes_names_the_store(kv, store):
     assert kv.PqxKVStoreSpec.get_extra_config_keys({}) >= {"require_tier", "root_dir", "descriptor"}
 
 
+def test_runtime_upgrades_select_new_kv_files(kv, store, monkeypatch):
+    def missing(name):
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(importlib.metadata, "version", missing)
+    base, roots = config(kv, store, plan()), set()
+    for engine_version, extension in (("0.21.0", None), ("0.21.0", "0.4.1"), ("0.21.0", "0.4.2"), ("0.22.0", "0.4.2")):
+        monkeypatch.setattr(sys.modules["vllm"], "__version__", engine_version, raising=False)
+        monkeypatch.setitem(sys.modules, "pqx_ext", NS(__version__=extension) if extension else None)
+        root = Path(kv.PqxKVStoreSpec(base).config.extra_config["root_dir"])
+        layout = (root / "layout.json").read_bytes()
+        assert json.loads(layout)[0]["runtime"] == {"vllm": engine_version, "pqx_ext": extension}
+        assert hashlib.sha256(layout).hexdigest() == root.name
+        roots.add(root)
+    assert len(roots) == 4
+
+
 @pytest.mark.parametrize("kind, hosts", (("nvme", 1), ("nvme", 2), ("rdma", 2)))
 def test_a_cold_scheduler_finds_what_two_pipeline_stages_stored(kv, store, monkeypatch, kind, hosts):
     """The scheduler plans 40 layers and each rank holds 20. After a restart, only the file names connect them."""
     storage = tiering.storage_of(str(store))
     monkeypatch.setattr(kv, "storage_of", lambda p: replace(storage, kind=kind))
-    ranks = [kv.PqxKVStoreSpec(config(kv, store, plan(stage=s), rank=s, pp=2, hosts=hosts)) for s in (0, 1)]
+    monkeypatch.setattr(sys.modules["vllm"], "__version__", "0.21.0", raising=False)
+    monkeypatch.setitem(sys.modules, "pqx_ext", NS(__version__="0.4.1"))
+    ranks = []
+    for s in (0, 1):
+        stage = plan(stage=s)
+        extra = kv.PqxKVConnector(engine(), "worker", stage).extra
+        ranks.append(kv.PqxKVStoreSpec(config(kv, store, stage, rank=s, pp=2, hosts=hosts, **extra)))
     assert ranks[0].config.groups != ranks[1].config.groups  # Each rank still works with its own layers.
     for spec in ranks:
         path = spec.file_mapper.get_file_name("block")
@@ -409,6 +437,9 @@ def test_a_cold_scheduler_finds_what_two_pipeline_stages_stored(kv, store, monke
         open(path, "w").close()
     scheduler = plan(stage=0)
     scheduler.kv_cache_groups = scheduler.global_kv_cache_groups
+    monkeypatch.delitem(sys.modules, "pqx_ext")
+    monkeypatch.delattr(sys.modules["vllm"], "__version__")
+    monkeypatch.setattr(importlib.metadata, "version", {"vllm": "0.21.0", "pqx-ext": "0.4.1"}.__getitem__)
     cold = kv.PqxKVStoreSpec(config(kv, store, scheduler, pp=2, hosts=hosts))
     wanted = cold.file_mapper.get_all_rank_file_names("block")
     apart = kind == "nvme" and hosts == 2  # The scheduler cannot see the other host's drive.

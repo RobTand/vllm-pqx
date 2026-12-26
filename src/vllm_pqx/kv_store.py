@@ -20,12 +20,14 @@ windows. If vLLM stores every window block that it computes, 256 tokens are 17 f
 import contextlib
 import ctypes
 import hashlib
+import importlib.metadata
 import json
 import logging
 import mmap
 import os
 import re
 import struct
+import sys
 import threading
 import uuid
 from concurrent.futures import wait as futures_wait
@@ -106,6 +108,19 @@ def describe(text, kv_cache_config, *, allow_window_replay=False) -> dict:
     return {"rows": rows, "stages": stages, "window": text.get("sliding_window") if text.get("kv_source_layer_ids") else None}
 
 
+def _runtime_versions():
+    """The scheduler can read package metadata before a worker imports the extension."""
+    def version(name):
+        if loaded := getattr(sys.modules.get(name), "__version__", None):
+            return loaded
+        try:
+            return importlib.metadata.version(name.replace("_", "-"))
+        except importlib.metadata.PackageNotFoundError:
+            return None
+
+    return {name: version(name) for name in ("vllm", "pqx_ext")}
+
+
 class PqxKVConnector(OffloadingConnector):
     """vLLM's connector, plus the descriptor. vLLM gives the KV specs to a connector but not to an offloading spec. The
     config and the pin come from the release that this engine verified and that its loader reads."""
@@ -121,7 +136,7 @@ class PqxKVConnector(OffloadingConnector):
         replay = extra.get("allow_window_replay", False)
         require(type(replay) is bool, f"KV store: allow_window_replay must be true or false, not {replay!r}")
         config = json.loads(release.read("config.json"))
-        extra["descriptor"] = {"release": release.pin} | describe(
+        extra["descriptor"] = {"release": release.pin, "runtime": _runtime_versions()} | describe(
             config.get("text_config", config), kv_cache_config, allow_window_replay=replay)
         super().__init__(vllm_config, role, kv_cache_config)
 
@@ -153,6 +168,7 @@ class PqxKVStoreSpec(FSOffloadingSpec):
         extra = self._backend(config.extra_config)
         descriptor, root, tier = extra.get("descriptor"), extra.get("root_dir"), extra.get("require_tier")
         require(isinstance(descriptor, dict), "KV store: select the kv_connector PqxKVConnector")
+        extra["descriptor"] = descriptor = descriptor | {"runtime": _runtime_versions()}
         require(isinstance(root, str) and os.path.isabs(root) and os.path.isdir(root),
                 f"KV store: root_dir {root!r} is not an absolute path of an existing directory")
         storage = storage_of(root)
@@ -167,7 +183,8 @@ class PqxKVStoreSpec(FSOffloadingSpec):
                 require(kept >= descriptor["window"], f"KV store: group {g.group_id} keeps {kept} of {descriptor['window']} window tokens")
         layout = json.dumps([descriptor, config.model.dtype, config.kv_cache_layout, config.worker_kv_bytes_per_block,
                              config.cache.tokens_per_hash,
-                             [[g.group_id, g.tokens_per_block, g.sliding_window_size_in_chunks, g.layer_names] for g in groups]])
+                             [[g.group_id, g.tokens_per_block, g.sliding_window_size_in_chunks, g.layer_names] for g in groups]],
+                            sort_keys=True)
         extra["root_dir"] = f"{root}/{hashlib.sha256(layout.encode()).hexdigest()}"
         os.makedirs(extra["root_dir"], exist_ok=True)
         temporary = Path(extra["root_dir"], f".layout-{uuid.uuid4().hex}")
