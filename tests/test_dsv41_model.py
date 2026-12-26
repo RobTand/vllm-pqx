@@ -175,8 +175,19 @@ def test_vllm_decides_the_stages(runtime, tmp_path, monkeypatch):
         dm.assign_stages(cfg, {"num_hidden_layers": 4})
 
 
+@pytest.mark.parametrize("places", [[(0, 0, 0)], [(0, 0, 0), (0, 1, 0)], [(0, 0, 0), (0, 1, 1)], [(0, 0, 0), (1, 0, 0)]])
+def test_only_a_scalar_urtq1_marker_can_keep_no_stored_elements(places):
+    def ranks(key, size):
+        return [(p, {key: ("remote" if p[0] else "held", 0, size)}) for p in places]
+
+    for key, size in (("w.weight", 1000), ("w.weight", 1), ("w.urtq1", 1000)):
+        with pytest.raises(ValueError, match="is not one complete tensor"):
+            reconcile(ranks(key, size))
+    assert reconcile(ranks("w.urtq1", 1)) == reconcile(ranks("empty.weight", 0)) == dict.fromkeys(places, 0)
+
+
 def test_the_ranks_together_hold_every_tensor_once():
-    marker = {"m": ("held", 0, 1)}
+    marker = {"m.urtq1": ("held", 0, 1)}
     tp = [((0, r, 0), {"slice": ("held", 8, 16), "whole": ("held", 4, 4), "g0": (("held", 6, 6), ("discarded", 0, 6))[r], "table": ("external", 0, 9),
                        "gone": ("excluded", 0, 5)} | marker) for r in range(2)]
     ep = [((0, r, r), {"w": (("held", 6, 6), ("remote", 0, 6))[r], "norm": ("held", 3, 3)} | marker) for r in range(2)]
