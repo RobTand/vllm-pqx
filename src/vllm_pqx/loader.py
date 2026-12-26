@@ -41,7 +41,7 @@ class PqxModelLoader(DefaultModelLoader):
     def _get_weights_iterator(self, source):
         require(Path(source.model_or_path) == self.release.root and not source.subfolder,
                 f"{source.model_or_path} is not the pinned release")
-        experts = self.local_expert_ids
+        experts = getattr(self, "local_expert_ids", None)
         if experts is not None:
             from vllm.model_executor.model_loader.ep_weight_filter import should_skip_weight
 
