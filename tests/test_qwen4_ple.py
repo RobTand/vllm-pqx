@@ -314,7 +314,8 @@ def test_uva_pinned_ple_discrete_bind_bounds_dedup_compile_and_teardown(runtime,
     host_cache_clears = []
     monkeypatch.setattr(torch._C, "_host_emptyCache", lambda: host_cache_clears.append(1), raising=False)
 
-    def _fake_bind(owner, weight, target_device, *, freeze=False, weight_attr=None):
+    def _fake_bind(owner, weight, target_device, *, freeze=False, weight_attr=None, topology=None):
+        assert topology is discrete
         assert freeze is True and weight_attr == "_uva_table" and weight.dtype == torch.int16
         key, storage = ops._uva_cache_key(weight, torch.device("cpu"))
         bid = f"uva:{next(ops._UVA_BINDING_COUNTER)}"
@@ -572,7 +573,8 @@ def test_uva_pinned_ple_resolves_cuda_device_and_closes_on_sync_error(monkeypatc
             return orig_empty(size, dtype=dtype, device="cpu", **kwargs)
         return orig_empty(size, dtype=dtype, device=device, **kwargs)
 
-    def _fake_bind_resolved(owner, weight, target_device, *, freeze=False, weight_attr=None):
+    def _fake_bind_resolved(owner, weight, target_device, *, freeze=False, weight_attr=None, topology=None):
+        assert topology is discrete
         key, storage = ops._uva_cache_key(weight, resolved_dev)
         bid_r = f"uva:{next(ops._UVA_BINDING_COUNTER)}"
         view_r = _FakeCudaView(weight.detach().clone(), resolved_dev)

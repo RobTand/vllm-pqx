@@ -34,7 +34,7 @@ class EngramRowSource(Protocol):
 
     def start(self, row_ids: torch.Tensor, first_head: int = 0) -> object:
         """Start the read of row_ids [T, heads] in order, duplicates included. Column 0 is hash head `first_head`.
-        Refuse to run inside a graph capture. Return a ticket for this request only."""
+        File reads refuse graph capture. Return a ticket for this request only."""
 
     def finish(self, ticket: object, out: torch.Tensor) -> None:
         """Publish the rows of the ticket as BF16 [T, heads, dim] into out, in stream order, or raise."""
@@ -82,6 +82,9 @@ def tiered_engram(base, sources, steps):
     In a breakable graph both file steps run between the segments. In a full graph the source refuses."""
     from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture, eager_break_during_capture
 
+    device_only = all(getattr(s, "supports_cuda_graph", False) for s in sources.values())
+    between_segments = (lambda fn: fn) if device_only else eager_break_during_capture
+
     class TieredEngram(base):
         def __init__(self, *args, prefix, **kwargs):
             # The owner is the artifact's name of the table: no model or wrapper prefix.
@@ -106,16 +109,16 @@ def tiered_engram(base, sources, steps):
                 except Exception as exc:                              # the reads have ended, and nobody waits for their rows
                     logger.warning("%s: an abandoned read had failed: %s", self._owner, exc)
 
-        @eager_break_during_capture
+        @between_segments
         def prepare_embeddings(self, hash_ids):
             self.abandon()
             table = self.embed_tokens
             part = hash_ids[:, table.head_start:table.head_start + table.part_n_hash_cols]
-            if BreakableCUDAGraphCapture.is_active():                # a capture records the hash kernel and does not run it: no ID exists yet
+            if not device_only and BreakableCUDAGraphCapture.is_active():                # a capture records the hash kernel and does not run it: no ID exists yet
                 part = torch.full_like(part, -1)                     # vLLM's own dummy ID. Each replay reads the real ones.
             self._ticket = steps.number, len(part), table.source.start(part, table.head_start)
 
-        @eager_break_during_capture
+        @between_segments
         def _publish(self, out):
             step, tokens, ticket = self._ticket or (None, 0, None)
             if (step, tokens) != (steps.number, len(out)):

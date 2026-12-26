@@ -1,5 +1,6 @@
 """The three file-backed tables of DeepSeek V4.1: embed and the two Engram tables, each with its own declared spec."""
 
+import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 
@@ -8,7 +9,9 @@ import torch
 from .release import VerifiedFile
 from .row_tables import OpenTable, RowTable, TableSpec
 from .spec_ext import require
-from .tiering import run_all
+from .tiering import _pinned_alloc_bytes, run_all
+from .uva_gather import (OOB_SENTINEL_MINUS1, EngramUvaPolicy, NativeUvaTable,
+                         require_discrete_uva_capability)
 
 
 def _is_prime(n):
@@ -120,3 +123,75 @@ class FileRowSource:
         read, dead, heads = ticket
         rows = self.table.decode(self.table.finish(read), out.dtype, heads).view(out.shape)
         out.copy_(rows if dead is None else rows.masked_fill(dead.to(rows.device).unsqueeze(-1), 0))
+
+    def close(self):
+        self.table.close()
+
+
+class UvaEngramRowSource:
+    """One raw Engram table. The device reads the pinned planes on its current stream."""
+
+    supports_cuda_graph = True
+
+    def __init__(self, spec, layer, weight, scale, *, device, topology, ext=None):
+        require(spec.codec == "e4m3_ue8m0" and spec.dim % 32 == 0 and spec.heads > 0,
+                "Engram UVA requires e4m3_ue8m0 and a width divisible by 32")
+        require(spec.owner == f"layers.{layer}.engram.embed" and weight.shape == (spec.rows, spec.dim),
+                "Engram UVA table owner or shape mismatch")
+        self.owner = f"layers.{layer}.engram.embed_tokens"
+        self.rows, self.dim, self.heads = spec.rows, spec.dim, spec.heads
+        self.plan = NativeUvaTable.from_fp8_e8m0(weight, scale, device, topology=topology, ext=ext)
+        self.device = self.plan.device
+
+    @classmethod
+    def from_open_table(cls, open_table, layer, *, device, topology, ext=None, policy=None):
+        """Take the verified descriptor. Read directly into one pinned allocation, then check identity again."""
+        table, s = open_table, open_table.spec
+        policy = policy or EngramUvaPolicy.from_env()
+        try:
+            require(s.codec == "e4m3_ue8m0", "Engram UVA requires e4m3_ue8m0")
+            size = s.rows * s.row_bytes
+            reason = policy.refusal(size, topology.host_free_bytes)
+            if reason:
+                raise RuntimeError(f"{s.owner}: {reason}")
+            require_discrete_uva_capability(device, topology=topology, ext=ext)
+            require(_pinned_alloc_bytes(size) + policy.min_host_free_bytes <= topology.host_free_bytes,
+                    f"{s.owner}: insufficient_host_memory for pinned allocation")
+            table.check()
+            storage = torch.empty(size, dtype=torch.uint8, device="cpu", pin_memory=True)
+            values, scales = storage.split((s.rows * s.dim, s.rows * (s.dim // 32)))
+
+            def read(plane, offset):
+                view = memoryview(plane.numpy())
+                pos = 0
+                while pos < len(view):
+                    n = os.preadv(table.fd, [view[pos:pos + (16 << 20)]], offset + pos)
+                    require(n > 0, f"{s.owner}: short Engram plane read")
+                    pos += n
+
+            with ThreadPoolExecutor(2) as pool:
+                list(pool.map(read, (values, scales), table.offsets))
+            table.check()
+        finally:
+            table.close()
+        return cls(s, layer, values.view(s.rows, s.dim), scales.view(s.rows, -1),
+                   device=device, topology=topology, ext=ext)
+
+    def start(self, row_ids, first_head=0):
+        require(not self.plan.closed, f"{self.owner}: table is closed")
+        require(row_ids.ndim == 2 and type(first_head) is int and 0 <= first_head
+                and first_head + row_ids.size(1) <= self.heads, f"{self.owner}: invalid hash head slice")
+        require(row_ids.device == self.device and row_ids.dtype in (torch.int32, torch.int64),
+                f"{self.owner}: expected integer row IDs on {self.device}")
+        return row_ids, first_head
+
+    def finish(self, ticket, out):
+        row_ids, _ = ticket
+        # TP slices can have a larger row stride. The native ABI requires contiguous IDs.
+        self.plan.gather_into(row_ids.contiguous(), out, oob_policy=OOB_SENTINEL_MINUS1)
+
+    def cancel(self, ticket):
+        pass  # start() queues no reads and owns no slabs.
+
+    def close(self, *, sync_device=True):
+        self.plan.close(sync_device=sync_device)
