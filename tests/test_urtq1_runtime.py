@@ -9,7 +9,8 @@ from torch.nn import functional as F
 from _urtq1 import checkpoint, decode, descriptor, payload, tensors, weight
 from _checkpoint import configured
 from test_linear_and_ops import vllm_ops
-from vllm_pqx import _runtime, ops
+import vllm_pqx
+from vllm_pqx import _runtime, ops, tiering
 from vllm_pqx.runtime_contract import (
     URTQ1_RUNTIME_CONTRACT,
     urtq1_leaf_bytes,
@@ -1193,5 +1194,24 @@ def test_pyproject_version_and_pqx_ext_urtq1_dependency():
         project = _parse_pyproject_project_fallback(text)
     fallback_project = _parse_pyproject_project_fallback(text)
     for parsed in (project, fallback_project):
-        assert parsed["version"] == "0.3.0"
-        assert any(dep.startswith("pqx-ext>=0.4.0,") for dep in parsed["dependencies"])
+        assert parsed["version"] == vllm_pqx.__version__ == "0.3.1"
+        assert any(dep.startswith(f"pqx-ext>={URTQ1_RUNTIME_CONTRACT['pqx_ext']['minimum_version']},") for dep in parsed["dependencies"])
+
+
+def test_runtime_contract_publishes_the_boundaries_that_the_reader_keeps():
+    from vllm_pqx import dsv41_model, grouped_linear, spec_ext
+
+    c = URTQ1_RUNTIME_CONTRACT
+    assert c["pqx_ext"] == {"minimum_version": "0.4.1", "check": "before_the_load",
+                            "plan_keywords": {"Urtq1LinearPlan": ("grouped",), "Urtq1MoePlan": ("reference", "round_expert_bf16")}}
+    boundaries = c["moe"]["boundaries"]
+    assert boundaries.keys() == spec_ext.MOE_BOUNDARY_TOKENS
+    exact, partial = boundaries["moe_reference_boundaries"], boundaries["moe_tp_fp32_partial"]
+    assert exact["native"] == {"reference": True, "round_expert_bf16": True} and exact["tensor_parallel_experts"] == "refused"
+    assert partial["native"] == {"reference": True, "round_expert_bf16": False} and partial["tensor_parallel_experts"] == "partial_sums"
+    assert all(b["all_reduce"]["dtype"] == b["routed_output"] == "fp32" and b["activation_limit"] == 10.0 for b in boundaries.values())
+    assert set(c["grouped_linear"]["layer_classes"]) == grouped_linear.GROUPED_LINEARS and grouped_linear.PLAN_LEAVES == 4
+    assert c["grouped_linear"]["activation_formats"] == ("bf16",)
+    model, = c["models"].values()
+    assert [*c["models"]] == [dsv41_model.ARCHITECTURE] and model["class"] == "vllm_pqx.dsv41_model:PqxDeepseekV41ForCausalLM"
+    assert "tp" not in model["topologies"]["moe_reference_boundaries"] and model["engram_rows"] == tiering.ENGRAM_MODES

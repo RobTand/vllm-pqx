@@ -61,10 +61,10 @@ The checkpoint declares `quant_method: "pqx"`, so no `--quantization` option is 
 - Rotated native layers apply the Hadamard transforms on the specified sides.
 - Token embeddings support ring quantization. The reader validates n-gram (PLE)
   sidecars (`pqx_ngram_trellis`, with wire-reader compatibility for existing
-  `exl3_ngram_trellis` sidecar files). Qwen4 (`Qwen4Exp` / `Qwen4Moe`) binds its PLE
-  sidecar automatically through `vllm_pqx:register`; other architectures require an
-  explicit binding. A `pqx-1.0` configuration can list several tables in
-  `ngram_sidecars`.
+  `exl3_ngram_trellis` sidecar files). `vllm_pqx:register` binds sidecars automatically for
+  Qwen4 (`Qwen4Exp` / `Qwen4Moe`) and DeepSeek V4.1 (`DeepseekV41ForCausalLM`).
+  Other architectures need an explicit binding. A `pqx-1.0` configuration can list
+  several tables in `ngram_sidecars`.
 - The plugin reports `get_min_capability() == 80`. MPS does not support `.double()`.
 - Unknown `must_understand` capability tokens fail closed. Call
   `config.verify_complete_consumption(model)` after loading to check model
@@ -120,10 +120,61 @@ and live post-body headroom:
 Optional environment overrides:
 - `PQX_PLE_MODE`: `auto` (default), `resident`, or `streaming`
 - `PQX_PLE_SOURCE`: `auto` (default), `device`, `pinned_ram`, `rdma`, or `file`
-- `PQX_EMBED_MODE`: `auto` (default), `resident`, or `host_ram`
+- `PQX_EMBED_MODE`: `auto` (default), `resident`, `host_ram`, `nvme`, or `rdma`. `nvme` and `rdma` read the rows of
+  a raw BF16 `embed_tokens` from its file in every step. They need a pinned release and run in eager mode or with
+  breakable CUDA graphs. On unified memory, `auto` selects `nvme` when all of that is true. Qwen4 keeps its own rules.
+- `PQX_NVME_ROOT`: optional directory of a local copy of the release for `nvme`
 - `PQX_ALLOW_CUDAGRAPH`: `1` (default; admits resident PLE and discrete `pinned_host` UVA PLE, with resident or pinned `host_ram` UVA `embed_tokens`; `file`/`rdma`/UMA streaming require `--enforce-eager`) or `0`
 - `PQX_RDMA_ROOT` / `PQX_RDMA_SHA256`: optional RDMA RAMdisk mirror directory and
-  expected 64-hex SHA-256 digest for remote-RAM PLE streaming
+  expected 64-hex SHA-256 digest for remote-RAM PLE streaming. The mount must carry NFS over RDMA. Without
+  measurements, local NVMe is preferred to it.
+
+### Pinned releases
+
+`PQX_RELEASE_SHA256` pins the SHA-256 digest of `SHA256SUMS` in the checkpoint directory.
+At load start, PQX checks each shard, each declared n-gram sidecar and all other listed files, including tokenizer files.
+Only raw DeepSeek V4.1 Engram tables for configured layers without a ring sidecar wait until their pipeline stage opens them.
+`OpenTable` then checks the full file on the selected storage tier against `SHA256SUMS`.
+A pinned release requires `--load-format pqx`, which reads weights from the verified shard descriptors.
+
+### KV cache files
+
+`vllm_pqx.kv_store` keeps KV blocks of a pinned release in files on local NVMe or an NFS-over-RDMA mount. It is off by
+default and is useful when many prompts share long prefixes. It needs an integrated GPU with `--kv-cache-host-pinned`.
+The module docstring has the full command. `vllm_pqx.nixl_fabric` selects the RDMA port that reaches a named peer for
+vLLM's `NixlConnector`.
+
+## DeepSeek V4.1 serving
+
+`vllm_pqx:register` replaces vLLM's `DeepseekV41ForCausalLM` for a pinned PQX release. vLLM itself is not patched, and any
+other checkpoint gets vLLM's own class. The class serves the text model on CUDA:
+
+```bash
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PQX_RELEASE_SHA256="$RELEASE_DIGEST" \
+  vllm serve RELEASE_DIRECTORY --load-format pqx \
+  --language-model-only --enforce-eager --gpu-memory-utilization 0.85
+```
+
+Set `RELEASE_DIGEST` to the trusted SHA-256 digest of `SHA256SUMS`.
+Expandable segments reduce CUDA allocator fragmentation on unified memory.
+At 128K, PyTorch held 3.14 GB with this setting and 18.00 GB by default, excluding the KV cache.
+
+- The artifact uses the names of the released checkpoint, with `lm_head` for the head, `wo_a.g0` to `wo_a.g7` for the grouped
+  projection and `ffn.gate.e_score_correction_bias` for the router bias. `lm_head` is a URTQ leaf, and its logits are FP32.
+- The two Engram tables stay in files of the release: a ring sidecar in `ngram_sidecars`, or `engram/L<layer>.safetensors`
+  with the planes of the source checkpoint. `SHA256SUMS` must list them. `PQX_ENGRAM_MODE` selects `nvme` (default) or
+  `rdma`, and `PQX_NVME_ROOT` or `PQX_RDMA_ROOT` can name another copy of the release. The tables are never resident.
+- ZFS datasets have no `/sys/class/block/<name>` entry. PQX classifies them as `disk` even on NVMe, so the default `nvme` tier refuses them.
+- The rows are read in each step, so full CUDA graphs are refused. Use eager mode, or breakable graphs with
+  `--compilation-config '{"cudagraph_mode": "PIECEWISE", "use_breakable_cudagraph": true}'`.
+- On unified memory, `--gpu-memory-utilization` below 1.0 is required, because vLLM's KV cache can grow to all of the memory.
+  `--kv-cache-memory-bytes` also sets a fixed size for the KV cache.
+- `must_understand` names the function of the routed experts. `moe_reference_boundaries` is the reference model. It runs on
+  one rank, with pipeline parallelism, and with `--enable-expert-parallel`. It is refused when tensor parallelism splits an
+  expert. `moe_tp_fp32_partial` is another function, without a cast of each expert output, and also runs with split experts.
+- ROCm has no adapter for this model, so the class refuses a PQX release there.
+
+`tests/check_stock_vllm.py` loads and runs the class on the real vLLM on a CPU, with one rank, PP2, EP2 and TP2.
 
 ## Stacked linear layers
 
@@ -163,8 +214,12 @@ Declare packed raw keys with `register_stacked_raw` and buffers with
 Call `record_write` for each physical key loaded outside the plugin. Then call
 `config.verify_complete_consumption(model, require_writes=True)` to check
 destinations and require one write per included key. `require_writes=True`
-enforces per-rank completeness for single-stage (`PP=1`), `EP=1` runs where
-every included key is written on that rank.
+checks one rank. The keys of other expert ranks are not expected, and a whole
+group of another tensor rank counts as checked and dropped, not as a write. A
+model with pipeline stages calls `config.assign_stage(names, owner)` for the
+leaves of the other stages before it builds its layers. `config.rank_ledger()`
+lists what a rank did with each key, and `vllm_pqx.ledger.reconcile` checks that
+the ranks together hold each tensor exactly once.
 
 ## License
 

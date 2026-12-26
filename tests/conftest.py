@@ -1,7 +1,9 @@
 """Only the vLLM interfaces used by the plugin."""
 
 import os
+import re
 import sys
+import threading
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -16,6 +18,21 @@ def isolate_runtime_settings(monkeypatch):
     for key in tuple(os.environ):
         if key.startswith(("PQX_", "VLLM_PQX_")) and key != "PQX_TEST_TRACKED_FILES":
             monkeypatch.delenv(key)
+
+
+@pytest.fixture
+def one_pool_thread(monkeypatch):
+    """The system gives each executor its first thread and refuses the next ones. CPython has queued the work by then."""
+    real = threading.Thread.start
+
+    def start(self):
+        if re.fullmatch(r"(ThreadPoolExecutor-\d+|row-table|ple-pread)_[1-9]\d*", self.name):
+            raise RuntimeError("can't start new thread")
+        real(self)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", start)
+        yield patch
 
 
 @pytest.fixture
@@ -139,6 +156,26 @@ def runtime(monkeypatch):
         def __init__(self):
             self.packed_modules_mapping = {}
 
+    class DefaultModelLoader:
+        """The call order of vLLM's loader. It would list and open the shards by path in _get_weights_iterator."""
+
+        def __init__(self, load_config=None):
+            self.local_expert_ids = None
+
+        def load_model(self, vllm_config, model_config, prefix=""):
+            model = vllm_config.model
+            self.load_weights(model, model_config)
+            return model
+
+        def load_weights(self, model, model_config):
+            model.load_weights(self._get_weights_iterator(SimpleNamespace(
+                model_or_path=model_config.model, subfolder=None, prefix="", is_unused_weight=None)))
+
+    loaders = {}
+    module("vllm.model_executor.model_loader", register_model_loader=lambda name: lambda cls: loaders.setdefault(name, cls))
+    module("vllm.model_executor.model_loader.default_loader", DefaultModelLoader=DefaultModelLoader)
+    module("vllm.model_executor.model_loader.ep_weight_filter",
+           should_skip_weight=lambda name, ids: ids is not None and any(f"experts.{e}." in name for e in range(64) if e not in ids))
     base = "vllm.model_executor.layers."
     module(base + "quantization", register_quantization_config=register)
     module(base + "quantization.base_config", QuantizationConfig=QuantBase, QuantizeMethodBase=object)
@@ -162,7 +199,7 @@ def runtime(monkeypatch):
     from vllm_pqx.linear import PqxLinearMethod
     yield SimpleNamespace(config=PqxConfig, method=PqxLinearMethod, linear=linear, head=Head,
                           embedding=Embedding, experts=Experts, aux=FakeQKVAuxLinear,
-                          registered=registered, custom=custom, mapper=Mapper, module=module)
-    for name in ("config", "linear", "moe", "moe_mixed"):
+                          registered=registered, custom=custom, mapper=Mapper, module=module, loaders=loaders)
+    for name in ("config", "linear", "loader", "moe", "moe_mixed"):
         sys.modules.pop("vllm_pqx." + name, None)
         vars(vllm_pqx).pop(name, None)

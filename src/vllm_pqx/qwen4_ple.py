@@ -13,7 +13,7 @@ import torch
 from torch import nn
 
 from . import ops, ring
-from .qwen4_tiering import (
+from .tiering import (
     PLE_SOURCE_ENV,
     FdPreadRowSource,
     PinnedRamRowSource,
@@ -21,9 +21,8 @@ from .qwen4_tiering import (
     _discrete,
     file_identity as _file_id,
 )
-from .spec_ext import read_header, require
+from .spec_ext import PLE_SIDECAR_OWNER, read_header, require
 
-PLE_SIDECAR_OWNER = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
 COMPANIONS = ("head_bias", "head_offsets", "head_vocab_sizes", "layer_multipliers")
 BUFFERS = ("ngram_heads_offsets", "ngram_heads_vocab_sizes", "layer_multipliers")
 BINDING = "qwen4_exp_ple"
@@ -483,7 +482,7 @@ class PqxPleRingEmbedding(nn.Module):
             self.head_bias.copy_(src_bias)
         self._decoder.head_bias = self.head_bias  # Bound once; _decode refuses a stale copy.
 
-    def _owned_source(self, sidecar_path, placement, fd, dontneed, target):
+    def _owned_source(self, sidecar_path, placement, fd, dontneed, target, release_sha256):
         """Rows from the placement's transport. A missing RDMA mount or mirror degrades to the local sidecar, unless
         PQX_PLE_SOURCE named rdma."""
         layout, kind = self.layout, "fd_pread" if placement is None else placement.active_transport
@@ -493,7 +492,8 @@ class PqxPleRingEmbedding(nn.Module):
         if kind == "rdma":
             try:
                 return RdmaRowSource.from_mount(placement.topology.rdma_store, sidecar_path, layout,
-                                                ext=self._gather_ext(), fadvise_dontneed=dontneed)
+                                                ext=self._gather_ext(), fadvise_dontneed=dontneed,
+                                                expected_file_sha256=release_sha256)
             except OSError as exc:
                 if placement.requested_source == "rdma":
                     raise RuntimeError(f"{PLE_SOURCE_ENV}=rdma: RDMA mirror unavailable ({exc}); "
@@ -503,8 +503,9 @@ class PqxPleRingEmbedding(nn.Module):
 
     def bind_streaming_sidecar(self, sidecar_path, *, text_config=None, device=None, chunk_rows=None, config=None,
                                mapped_owner=None, ple_embedding=None, fadvise_dontneed=False,
-                               use_pinned_staging=None, placement=None, row_source=None):
-        """Bind the sidecar without reading the table. Rows are gathered per step into two reused slabs."""
+                               use_pinned_staging=None, placement=None, row_source=None, release_sha256=None):
+        """Bind the sidecar without reading the table. Rows are gathered per step into two reused slabs. release_sha256 is
+        the digest of the sidecar in the pinned release: an RDMA mirror must be that file, byte for byte."""
         layout, s = self.layout, self.spec
         if placement is not None:
             if placement.active_transport == "pinned_host" or (
@@ -542,7 +543,7 @@ class PqxPleRingEmbedding(nn.Module):
         try:
             require(_file_id(fd) == layout.file_id, "wrong PLE file")
             if row_source is None:
-                owned_source = self._owned_source(sidecar_path, placement, fd, bool(fadvise_dontneed), target)
+                owned_source = self._owned_source(sidecar_path, placement, fd, bool(fadvise_dontneed), target, release_sha256)
                 source = owned_source
             else:
                 source = row_source

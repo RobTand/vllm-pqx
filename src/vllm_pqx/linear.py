@@ -39,6 +39,7 @@ class PqxLinearMethod(LinearMethodBase):
         self._has_native = any(s.quant_format in NATIVE_FORMATS for s in leaf_specs)
         self._urtq_pool = (config._urtq_pool if config else ops.Urtq1WorkspacePool()) if self._urtq1 else None
         self._virtual_out = 0
+        self.out_fp32 = False  # A model that adds or gathers this output in FP32 sets it before the plan is bound.
         self.partition_modes, self.shard_groups = partition_modes, shard_groups
         self.shard_id_map = {"q": 0, "k": 1, "v": 2, None: 0} | (shard_id_map or {})
         self._ready = False
@@ -258,7 +259,7 @@ class PqxLinearMethod(LinearMethodBase):
             else:
                 t = ops.load_shard(param, loaded_weight, spec, kind, norm, *self.slices[i], discard=self.ns[i] == 0)
             if self.config:
-                self.config._record_shard(self.leaf_specs[i], kind, f"{self.prefix}.{kind}", raw)
+                self.config._record_shard(self.leaf_specs[i], kind, f"{self.prefix}.{kind}", raw, held=t)
             if t is not None:
                 layer.register_buffer(f"_pqx_{norm}_{i}", t, persistent=False)
             layer._pqx_loaded_shards.add((norm, i))
@@ -304,6 +305,7 @@ class PqxLinearMethod(LinearMethodBase):
                     self._urtq_slots.append(("native", 0, n, runner))
             else:
                 raise ValueError(f"{s.name} unsupported linear quant_format {s.quant_format!r}")
+        require(not self.out_fp32 or self._urtq_width == sum(self.ns), f"{self.prefix} an FP32 output needs URTQ1 leaves only")
         if planes:
             _, rows = ops.urtq1_capture_bounds()
             sidecar_sha256 = getattr(getattr(self.config, "checkpoint", None), "sidecar_sha256", "")
@@ -319,10 +321,10 @@ class PqxLinearMethod(LinearMethodBase):
                                              dtype=self.params_dtype)
             with self._urtq_pool.suppress_dispatch():
                 for warm in (x[:1], x):
-                    ops.pqx_urtq1_linear_fwd(warm, self._urtq_handle.plan_id, self._urtq_width, False, None)
+                    ops.pqx_urtq1_linear_fwd(warm, self._urtq_handle.plan_id, self._urtq_width, self.out_fp32, None)
                 if self.is_lm_head:
                     ids = x.new_zeros((1,), dtype=torch.int32)
-                    ops.pqx_urtq1_columns_fwd(x[:1], ids, self._urtq_handle.plan_id, False, None)
+                    ops.pqx_urtq1_columns_fwd(x[:1], ids, self._urtq_handle.plan_id, self.out_fp32, None)
                     ops.pqx_urtq1_tiles_fwd(ids, self._urtq_handle.plan_id, self.d)
         if self._urtq1:
             layer._pqx_urtq1_plans = (self._urtq_handle,) if self._urtq_handle else ()
@@ -379,18 +381,18 @@ class PqxLinearMethod(LinearMethodBase):
     def _apply_urtq(self, x, bias):
         compiling = torch.compiler.is_compiling()
         kernel = torch.ops.vllm if compiling else ops
-        total_out = sum(self.ns)
+        total_out, dtype = sum(self.ns), torch.float32 if self.out_fp32 else x.dtype
         if total_out == 0:
-            return x.new_zeros((x.shape[0], self._virtual_out))
+            return x.new_zeros((x.shape[0], self._virtual_out), dtype=dtype)
         pure_urtq = self._urtq1 and self._urtq_width == total_out
         fused_bias, tail_bias = None, bias
         if pure_urtq and bias is not None:
             eff_bias = bias[:self._urtq_width] if self._virtual_out else bias
-            if (eff_bias.dtype == x.dtype and eff_bias.shape == (self._urtq_width,)
+            if (eff_bias.dtype == dtype and eff_bias.shape == (self._urtq_width,)
                     and eff_bias.device == self._device
                     and (compiling or (not eff_bias.is_neg() and not eff_bias.is_conj()))):
                 fused_bias, tail_bias = eff_bias, None
-        grouped = (kernel.pqx_urtq1_linear_fwd(x, self._urtq_handle.plan_id, self._urtq_width, False, fused_bias)
+        grouped = (kernel.pqx_urtq1_linear_fwd(x, self._urtq_handle.plan_id, self._urtq_width, self.out_fp32, fused_bias)
                    if self._urtq_handle is not None else None)
         if pure_urtq:
             out = grouped
@@ -442,11 +444,11 @@ class PqxLinearMethod(LinearMethodBase):
         require(x.ndim == 2 and x.shape[-1] == self.d and x.dtype == self.params_dtype and x.device == self._device
                 and (local_ids.ndim == 1 or local_ids.shape[0] == x.shape[0]), f"{self.prefix} invalid selection shape")
         if self._urtq_handle is None:
-            return x.new_full((x.shape[0], local_ids.shape[-1]), float("-inf"))
+            return x.new_full((x.shape[0], local_ids.shape[-1]), float("-inf"), dtype=torch.float32 if self.out_fp32 else x.dtype)
         if bias is not None and self._virtual_out:
             bias = bias[:self._urtq_width]
         kernel = torch.ops.vllm if torch.compiler.is_compiling() else ops
-        return kernel.pqx_urtq1_columns_fwd(x, local_ids, self._urtq_handle.plan_id, False, bias)
+        return kernel.pqx_urtq1_columns_fwd(x, local_ids, self._urtq_handle.plan_id, self.out_fp32, bias)
 
     def _activation_precision_contract_active(self) -> bool:
         """True when per-leaf activation precision is active for this checkpoint or layer."""

@@ -1,11 +1,14 @@
-"""Host topology, capability-ordered PLE tiers and narrow row sources. Top-level imports are stdlib only."""
+"""Host topology, capability-ordered storage tiers and narrow row sources. Top-level imports are stdlib only."""
 
 import errno
 import hashlib
 import math
 import os
+import struct
+import threading
 import weakref
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as futures_wait
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, Protocol
@@ -13,14 +16,19 @@ from typing import Literal, Protocol
 PLE_MODE_ENV = "PQX_PLE_MODE"
 MODES = ("auto", "resident", "streaming")
 EMBED_MODE_ENV = "PQX_EMBED_MODE"
-EMBED_MODES = ("auto", "resident", "host_ram")
+EMBED_MODES = ("auto", "resident", "host_ram", "nvme", "rdma")
+ENGRAM_MODE_ENV = "PQX_ENGRAM_MODE"
+ENGRAM_MODES = ("nvme", "rdma")  # A file tier in every case: 202.76 GB of tables fit in no Spark.
 PLE_SOURCE_ENV = "PQX_PLE_SOURCE"
 PLE_SOURCES = ("auto", "file", "pinned_ram", "rdma", "device")
 STREAMING_SOURCES = {"file": "fd_pread", "pinned_ram": "pinned_host", "rdma": "rdma"}  # Source -> transport.
 ALLOW_CUDAGRAPH_ENV = "PQX_ALLOW_CUDAGRAPH"
 RDMA_ROOT_ENV = "PQX_RDMA_ROOT"
+NVME_ROOT_ENV = "PQX_NVME_ROOT"  # Directory of a local copy of the release. Default: the checkpoint itself.
 RDMA_SHA256_ENV = "PQX_RDMA_SHA256"
-DEFAULT_LADDER = ("pinned_host", "rdma", "nvme", "nfs")
+# The order without measurements. Row gathers over NFS-RDMA are slower than local NVMe, so RDMA leads only when tier_metrics
+# say so.
+DEFAULT_LADDER = ("pinned_host", "nvme", "rdma", "nfs")
 _HEX = frozenset("0123456789abcdefABCDEF")
 
 
@@ -60,8 +68,12 @@ def check_ple_source(mode, source):
            f"{PLE_SOURCE_ENV}=device needs resident PLE, not streaming")
 
 
-def parse_embed_mode(raw) -> Literal["auto", "resident", "host_ram"]:
+def parse_embed_mode(raw) -> Literal["auto", "resident", "host_ram", "nvme", "rdma"]:
     return _choice(EMBED_MODE_ENV, EMBED_MODES, raw)
+
+
+def parse_engram_mode(raw) -> Literal["nvme", "rdma"]:
+    return _choice(ENGRAM_MODE_ENV, ENGRAM_MODES, raw)
 
 
 def parse_allow_cudagraph(raw) -> bool:
@@ -351,19 +363,36 @@ class EmbedPlacementDecision:
 
 def select_embed_placement(topology: HostTopology, *, embed_bytes: int, body_bytes: int = 0, kv_bytes: int | None = None,
                            safety_margin_bytes: int = 1 << 30, mode: str | None = None,
-                           is_ring_embedding: bool = False, already_resident: bool = False) -> EmbedPlacementDecision:
-    """Offload a raw embed_tokens table to host RAM only on discrete VRAM. A UMA host copy frees nothing."""
+                           is_ring_embedding: bool = False, already_resident: bool = False,
+                           file_tiers: bool = False) -> EmbedPlacementDecision:
+    """Offload a raw embed_tokens table to host RAM only on discrete VRAM: a UMA host copy frees nothing. nvme and rdma
+    keep the table in its file and read each step's rows, on any memory type. On unified memory, auto streams from local
+    NVMe when the caller can stream (file_tiers), and from RDMA only when the pool cannot hold the table."""
     mode = parse_embed_mode(os.environ.get(EMBED_MODE_ENV) if mode is None else mode)
     _check(all(map(_bytes, (embed_bytes, body_bytes, safety_margin_bytes))) and (kv_bytes is None or _bytes(kv_bytes))
            and type(already_resident) is bool, "invalid embed placement inputs")
 
+    ladder = rank_backing_tiers(topology, safety_margin_bytes=safety_margin_bytes)
+    files = [t for t in ladder if t.partition(":")[0] in ("nvme", "rdma")]
+
     def decide(chosen, reason):
         host = chosen == "host_ram"
-        return EmbedPlacementDecision(chosen, "pinned_host" if host else "device", host, embed_bytes, reason)
+        tier = next((t for t in files if t.partition(":")[0] == chosen), "pinned_host" if host else "device")
+        return EmbedPlacementDecision(chosen, tier, host, embed_bytes, reason)
 
+    if mode in ("nvme", "rdma"):
+        _check(not is_ring_embedding, f"ring token embeddings stay resident; {mode} refused")
+        _check(any(t.partition(":")[0] == mode for t in files), f"{EMBED_MODE_ENV}={mode}: no {mode} tier on this host")
+        return decide(mode, f"{EMBED_MODE_ENV}={mode}")
     if topology.is_uma is not False:
         _check(mode != "host_ram",
                "host_ram embed_tokens offload requires discrete VRAM; unified or unknown memory refused")
+        short = (topology.is_uma is True and kv_bytes is not None and not already_resident and not is_ring_embedding
+                 and topology.device_free_bytes - body_bytes - kv_bytes - safety_margin_bytes < embed_bytes)
+        streams = file_tiers and topology.is_uma is True and not already_resident and not is_ring_embedding
+        if mode == "auto" and streams and files and (short or files[0].startswith("nvme")):
+            return decide(files[0].partition(":")[0], "auto: unified pool cannot hold embed_tokens; rows stream" if short else
+                          "auto: rows stream from local NVMe on unified memory")
         return decide("resident", "unified or unknown memory: a host copy frees nothing")
     if is_ring_embedding:
         _check(mode != "host_ram", "ring token embeddings stay resident; host_ram refused")
@@ -379,12 +408,208 @@ def select_embed_placement(topology: HostTopology, *, embed_bytes: int, body_byt
     return decide("resident", "auto: host RAM cannot hold embed_tokens")
 
 
+@dataclass(frozen=True)
+class Storage:
+    """What serves a file: kind is nvme, disk, ram, nfs or rdma (an NFS mount whose every connection is RDMA). mount is
+    the mount point as the kernel writes it, with octal escapes."""
+
+    kind: str
+    mount: str
+    fstype: str
+    source: str
+    read_only: bool
+
+
+def statx(fd, mask) -> bytes:
+    """The kernel's struct statx of an open file. os.statx exists only from Python 3.15."""
+    import ctypes
+
+    out, empty_path = ctypes.create_string_buffer(256), 0x1000
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.statx(fd, b"", empty_path, mask, out):
+        raise OSError(ctypes.get_errno(), "statx failed")
+    return out.raw
+
+
+def mount_id(fd) -> int:
+    """The mount that serves an open file. A path can cross another mount by the time it is looked up again."""
+    raw, want = statx(fd, 0x1000), 0x1000  # STATX_MNT_ID
+    _check(struct.unpack_from("<I", raw)[0] & want, "the kernel does not report mount IDs")
+    return struct.unpack_from("<Q", raw, 144)[0]
+
+
+def _physical_devices(sysfs, source):
+    """The devices below a block device: every member of a btrfs file system, and every slave of a mapped device."""
+    if not source.startswith("/dev/"):
+        return []
+    blocks = Path(sysfs, "class/block")
+    name = os.path.basename(os.path.realpath(source))
+    pool = next((d for d in Path(sysfs, "fs/btrfs").glob("*/devices") if (d / name).exists()), None)
+    todo, leaves = [n.name for n in pool.iterdir()] if pool else [name], []
+    while todo:
+        block = blocks / todo.pop()
+        if not block.is_dir():
+            return []
+        slaves = [s.name for s in (block / "slaves").glob("*")]
+        if slaves:
+            todo.extend(slaves)
+        else:
+            leaves.append(os.path.realpath(block))
+    return leaves
+
+
+def storage_of(target, *, mountinfo="/proc/self/mountinfo", sysfs="/sys") -> Storage:
+    """Classify the mount that serves target, an open descriptor or a path. No host names and no path conventions."""
+    if not isinstance(target, int):
+        fd = os.open(target, os.O_PATH | os.O_CLOEXEC)
+        try:
+            return storage_of(fd, mountinfo=mountinfo, sysfs=sysfs)
+        finally:
+            os.close(fd)
+    wanted = str(mount_id(target))
+    line = next((x for x in Path(mountinfo).read_text().splitlines() if x.split(" ", 1)[0] == wanted), None)
+    _check(line is not None, f"mount {wanted} is not in the mount table")
+    left, _, right = line.partition(" - ")
+    f, (fstype, source, opts) = left.split(), right.split(" ", 2)
+    if fstype.startswith("nfs"):
+        kind = "rdma" if "proto=rdma" in opts.split(",") else "nfs"
+    elif fstype in ("tmpfs", "ramfs"):
+        kind = "ram"
+    else:
+        devices = _physical_devices(sysfs, source)
+        kind = "nvme" if devices and all("/nvme" in d for d in devices) else "disk"
+    return Storage(kind, f[4], fstype, source, "ro" in f[5].split(",") or "ro" in opts.split(","))
+
+
+def fabric_to(address, *, sysfs="/sys") -> dict:
+    """The interface that the kernel routes to address, its RDMA device and port, and the link rate. Several fabrics can
+    reach different peers at different rates, so select one by the peer, never by a name."""
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect((address, 9))  # Routes only; a datagram connect sends nothing.
+        local = probe.getsockname()[0]
+    link = next((x for x in sorted(Path(sysfs, "class/net").iterdir()) if _ipv4(x.name) == local), None)
+    devices = sorted((link / "device/infiniband").glob("*")) if link else []
+    if not devices:
+        return {"local": local, "netdev": None, "rdma_device": None, "port": None, "gbps": 0.0}
+    _check(len(devices) == 1, f"{link.name} has several RDMA devices")
+    port = int((link / "dev_port").read_text()) + 1  # The kernel counts the ports of one function from 0 here.
+    rate = (devices[0] / f"ports/{port}/rate").read_text().split()[0]
+    return {"local": local, "netdev": link.name, "rdma_device": devices[0].name, "port": port, "gbps": float(rate)}
+
+
+def _ipv4(netdev):
+    import fcntl
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            return socket.inet_ntoa(fcntl.ioctl(s, 0x8915, struct.pack("256s", netdev.encode()[:15]))[20:24])  # SIOCGIFADDR
+        except OSError:
+            return None
+
+
+def rdma_bytes_read(mount, *, mountstats="/proc/self/mountstats") -> int:
+    """Bytes the server sent for this NFS mount. Refused unless exactly one mount has this mount point and every one of
+    its transports is RDMA."""
+    blocks = [b.partition("\n") for b in f"\n{Path(mountstats).read_text()}".split("\ndevice ")]
+    blocks = [body for head, _, body in blocks if f" mounted on {mount} " in head and " nfs" in head]
+    _check(len(blocks) == 1, f"{len(blocks)} NFS mounts at {mount}; the byte counter needs exactly one")
+    lines = [x.split() for x in blocks[0].splitlines()]
+    xprt = [x[1] for x in lines if x and x[0] == "xprt:"]
+    _check(bool(xprt) and set(xprt) == {"rdma"}, f"{mount}: NFS transport is {sorted(set(xprt))}, not rdma")
+    return next(int(x[5]) for x in lines if x and x[0] == "bytes:")
+
+
+def prove_rdma(fd, nbytes=4 << 20) -> dict:
+    """Read the start of the open file fd past the page cache, and show that the mount's RDMA transport carried all of it.
+    A mount name, a mount option or a successful read alone proves nothing. It proves the transport of this descriptor's
+    mount, not the medium behind the server and not the speed. The byte counter covers the whole mount."""
+    import fcntl
+    import mmap
+
+    storage = storage_of(fd)
+    _check(storage.kind == "rdma", f"{storage.mount} is served by {storage.kind} ({storage.fstype}), not RDMA")
+    want = min(nbytes, os.fstat(fd).st_size)
+    _check(want > 0, "an empty file cannot prove its transport")
+    flags, before = fcntl.fcntl(fd, fcntl.F_GETFL), rdma_bytes_read(storage.mount)
+    fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_DIRECT)
+    try:
+        with mmap.mmap(-1, want) as buf:  # The mapping is whole pages, so a read at the end of the file stays aligned.
+            got = os.preadv(fd, [buf], 0)
+    finally:
+        fcntl.fcntl(fd, fcntl.F_SETFL, flags)
+    moved = rdma_bytes_read(storage.mount) - before
+    _check(got == want, f"{storage.mount}: short direct read, {got} B of {want} B")
+    _check(moved >= got, f"{storage.mount}: read {got} B but the RDMA transport moved {moved} B")
+    return {"source": storage.source, "mount": storage.mount, "read_bytes": got, "transport_bytes": moved}
+
+
+def require_tier(fd, tier, label) -> dict | None:
+    """The mount of the open file is the tier that the caller names, and for rdma this file has proved its transport."""
+    kind = storage_of(fd).kind
+    _check(kind == tier, f"{label}: tier {tier} is required, but the file is served by {kind}")
+    return prove_rdma(fd) if tier == "rdma" else None
+
+
 class RowSource(Protocol):
+    """wait_gather returns or raises only when nothing writes to dst_buf any more. close waits for every started gather."""
+
     def start_gather(self, row_ids, dst_buf) -> object: ...
 
     def wait_gather(self, handle) -> None: ...
 
     def close(self) -> None: ...
+
+
+def run_all(steps):
+    """Run every cleanup step, then raise the first error. An interrupt goes before an error, because it can hide how its
+    step ended."""
+    error = None
+    for step in steps:
+        try:
+            step()
+        except BaseException as exc:
+            if error is None or isinstance(error, Exception) and not isinstance(exc, Exception):
+                error = exc
+    if error is not None:
+        raise error
+
+
+class _Gathers:
+    """The started gathers of one source, with the buffers that they use. One lock orders start, wait and close, so a close
+    cannot miss a gather that another thread waits for. A gather leaves the table only after its wait has ended."""
+
+    def __init__(self, wait):
+        self.lock, self.live, self.closed, self._wait = threading.RLock(), {}, False, wait
+
+    def start(self, launch, *buffers):
+        with self.lock:
+            if self.closed:
+                raise RuntimeError("PLE row source is closed")
+            token = object()
+            self.live[token] = [None, buffers]
+            try:
+                self.live[token][0] = launch()
+            except BaseException:
+                del self.live[token]  # Nothing started: launch either starts the whole gather or raises.
+                raise
+            return token
+
+    def wait(self, token):
+        with self.lock:
+            _check(token in self.live, "unknown, stale or already completed gather handle")
+            try:
+                self._wait(self.live[token][0])
+            finally:
+                buffers = self.live.pop(token)[1]
+            return buffers
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            run_all([lambda t=token: self.wait(t) for token in list(self.live)])
 
 
 class ResidentRowSource:
@@ -503,82 +728,46 @@ def _sha256_fd(fd, size, step=1 << 20):
     return digest.hexdigest()
 
 
-class _RdmaState:
-    """Standalone RDMA cleanup state: drains pending gathers while dst_buf and fd stay alive."""
-
-    __slots__ = ("fd", "inner", "transport", "pending_transport")
-
-    def __init__(self, fd, inner, transport):
-        self.fd = fd
-        self.inner = inner
-        self.transport = transport
-        self.pending_transport = {}
-
-    def release(self):
-        err = None
-        inner, self.inner = self.inner, None
-        fd, self.fd = self.fd, None
-        transport, self.transport = self.transport, None
-        pending = list(self.pending_transport.values())
-        self.pending_transport.clear()
-        try:
-            if inner is not None:
-                try:
-                    inner.close()
-                except BaseException as exc:
-                    err = exc
-        finally:
-            try:
-                if fd is not None:
-                    try:
-                        os.close(fd)
-                    except OSError as exc:
-                        if err is None:
-                            err = exc
-            finally:
-                if transport is not None:
-                    try:
-                        for handle, _dst in pending:
-                            try:
-                                transport.wait(handle)
-                            except BaseException as exc:
-                                if err is None:
-                                    err = exc
-                    finally:
-                        try:
-                            transport.close()
-                        except BaseException as exc:
-                            if err is None:
-                                err = exc
-        if err is not None:
-            raise err
+def _release_rdma(fd, inner, gathers, transport):
+    """Every gather ends before its transport, reader or descriptor goes away."""
+    run_all([s for s in (gathers and gathers.close, inner and inner.close, transport and transport.close,
+                         fd is not None and (lambda: os.close(fd))) if s])
 
 
-def _release_rdma_gc(state: _RdmaState):
+def _release_rdma_gc(*resources):
     try:
-        state.release()
+        _release_rdma(*resources)
     except BaseException:
         pass
 
 
 class RdmaRowSource:
-    """Remote RAM tier: a sidecar mirror on an RDMA-mounted RAMdisk, or a transport with read_rows, wait, close."""
+    """Remote RAM tier: a sidecar mirror on an RDMA mount, or a transport with read_rows, wait and close, where wait
+    follows the rule of RowSource.wait_gather."""
 
     active_transport = "rdma"
 
     def __init__(self, endpoint: RdmaEndpoint | None, *, transport=None, attested_identity=None):
         self.endpoint, self.transport, self._attested = endpoint, transport, attested_identity
-        self._fd = self._inner = self._bound_id = self._state = self._finalizer = None
+        self._fd = self._inner = self._bound_id = self._gathers = None
+        self._resources = self._finalizer = None
         if transport is not None:
-            self._state = _RdmaState(None, None, transport)
-            self._finalizer = weakref.finalize(self, _release_rdma_gc, self._state)
+            self._gathers = _Gathers(transport.wait)
+            self._own(None, None, self._gathers, transport)
+
+    def _own(self, *resources):
+        self._resources, self._finalizer = resources, weakref.finalize(self, _release_rdma_gc, *resources)
 
     @classmethod
     def from_mount(cls, endpoint, sidecar_path, layout, *, ext=None, fadvise_dontneed=False,
                    expected_file_sha256=None, remote_path=None):
-        """Open the mirror inside mount_root, verify its digest and identity. OSError means: use local rows."""
+        """Open the mirror inside mount_root, verify its digest and identity. OSError means: use local rows.
+        expected_file_sha256 is the digest of the sidecar in a pinned release. Another PQX_RDMA_SHA256 is then refused."""
         if endpoint is None or not endpoint.reachable or endpoint.mount_root is None:
             raise OSError(errno.ENODEV, "RDMA mount unavailable")
+        pins = {parse_rdma_sha256(d) for d in (expected_file_sha256, endpoint.expected_file_sha256) if d is not None}
+        _check(len(pins) <= 1, f"{RDMA_SHA256_ENV} names another file than the pinned release")
+        digest = next(iter(pins), None)
         resolved_root = Path(endpoint.mount_root).resolve(strict=True)
         if not resolved_root.is_dir():
             raise OSError(errno.ENOTDIR, "RDMA mount_root is not a directory")
@@ -596,10 +785,8 @@ class RdmaRowSource:
         flags = os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(resolved_path, flags)
         try:
+            require_tier(fd, "rdma", RDMA_ROOT_ENV)
             fid = file_identity(fd)
-            digest = expected_file_sha256 if expected_file_sha256 is not None else endpoint.expected_file_sha256
-            if digest is not None:
-                digest = parse_rdma_sha256(digest)
             if fid != layout.file_id:
                 _check(digest is not None, "distinct RDMA mirror requires expected_file_sha256")
                 _check(fid[2] == layout.file_id[2], "RDMA mirror size differs from the PLE sidecar")
@@ -614,9 +801,8 @@ class RdmaRowSource:
             raise
         source = cls(endpoint, attested_identity=(layout.file_id, layout.data_base_offset, layout.row_bytes,
                                                   layout.spec.rows))
-        state = _RdmaState(fd, inner, None)
-        source._state, source._fd, source._inner, source._bound_id = state, fd, inner, fid
-        source._finalizer = weakref.finalize(source, _release_rdma_gc, state)
+        source._fd, source._inner, source._bound_id = fd, inner, fid
+        source._own(fd, inner, None, None)
         return source
 
     @property
@@ -630,32 +816,65 @@ class RdmaRowSource:
         return self._attested  # None unless the mount was verified or the transport attested it.
 
     def start_gather(self, row_ids, dst_buf):
-        if not self.available:
+        inner, gathers, transport = self._inner, self._gathers, self.transport
+        if not self.available or inner is None and gathers is None:
             raise RuntimeError("RDMA row source unavailable")
-        if self._inner is not None:
-            return self._inner.start_gather(row_ids, dst_buf)
-        handle = self.transport.read_rows(row_ids, dst_buf)
-        token = object()
-        self._state.pending_transport[token] = (handle, dst_buf)
-        return token
+        if inner is not None:
+            return inner.start_gather(row_ids, dst_buf)
+        return gathers.start(lambda: transport.read_rows(row_ids, dst_buf), row_ids, dst_buf)
 
     def wait_gather(self, handle):
-        if self._inner is not None:
-            self._inner.wait_gather(handle)
-            return
-        if self._state is None or self.transport is None:
-            return
-        entry = self._state.pending_transport.pop(handle, None)
-        if entry is not None:
-            self.transport.wait(entry[0])
+        inner, gathers = self._inner, self._gathers
+        _check(inner is not None or gathers is not None, "unknown, stale or already completed gather handle")
+        inner.wait_gather(handle) if inner is not None else gathers.wait(handle)
 
     def close(self):
-        state, finalizer = self._state, self._finalizer
-        self._state = self._finalizer = self.transport = self._inner = self._fd = self._attested = None
-        if finalizer is not None:
-            finalizer.detach()
-        if state is not None:
-            state.release()
+        """Safe to repeat, and safe while another thread waits: the resources go away only after its gather ended."""
+        if self._finalizer is not None and self._finalizer.detach():
+            _release_rdma(*self._resources)
+        self.transport = self._inner = self._fd = self._attested = self._gathers = self._resources = None
+
+
+def settle(futures):
+    """Wait until every future has ended, also through an interrupt, then raise the first error."""
+    interrupt = None
+    while True:
+        try:
+            futures_wait(futures)
+            break
+        except BaseException as exc:
+            interrupt = interrupt or exc
+    if interrupt is not None:
+        raise interrupt
+    for future in futures:
+        future.result()
+
+
+def submit(pool, call, *args) -> Future:
+    """pool.submit for a call that writes to memory its caller owns. An executor queues a call before it starts a thread, so
+    a submit that raises can leave the call behind for a thread that already runs. The future here is older than the
+    queue entry: when this raises, the call has ended or never starts."""
+    future = Future()
+
+    def run():
+        if future.set_running_or_notify_cancel():
+            try:
+                result = call(*args)
+            except BaseException as exc:
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
+
+    try:
+        pool.submit(run)
+    except BaseException:
+        if not future.cancel():
+            try:
+                settle([future])
+            except Exception:
+                pass  # The error of the submit is already on its way to the caller.
+        raise
+    return future
 
 
 def fadvise(fd, offset, length, advice):
@@ -678,7 +897,7 @@ class FdPreadRowSource:
                    "native gather requires both ngram_gather_start_cpu and ngram_gather_wait_cpu")
         self.fd, self.base, self.width, self.rows = fd, base_offset, row_bytes, num_rows
         self.ext, self.dontneed, self._pool = ext, fadvise_dontneed, None
-        self._pending, self._closed = {}, False
+        self._gathers = _Gathers(self._finish)
         if random_access:
             fadvise(fd, 0, 0, "POSIX_FADV_RANDOM")
 
@@ -688,52 +907,32 @@ class FdPreadRowSource:
         return fid, self.base, self.width, self.rows
 
     def start_gather(self, row_ids, dst_buf):
-        if self._closed:
-            raise RuntimeError("PLE row source is closed")
         _check_gather(row_ids, dst_buf, self.width // 2, self.rows)
+        return self._gathers.start(lambda: self._launch(row_ids, dst_buf), row_ids, dst_buf)
+
+    def _launch(self, row_ids, dst_buf):
         if self.ext is not None:
-            inner = self.ext.ngram_gather_start_cpu(self.fd, self.base, self.width, row_ids, 0, self.rows, dst_buf)
+            return self.ext.ngram_gather_start_cpu(self.fd, self.base, self.width, row_ids, 0, self.rows, dst_buf)
+        self._pool = self._pool or ThreadPoolExecutor(1, thread_name_prefix="ple-pread")
+        return submit(self._pool, self._read, row_ids.tolist(), memoryview(dst_buf.numpy()).cast("B"))
+
+    def _finish(self, job):
+        if self.ext is not None:
+            self.ext.ngram_gather_wait_cpu(job)
         else:
-            if self._pool is None:
-                self._pool = ThreadPoolExecutor(1, thread_name_prefix="ple-pread")
-            inner = self._pool.submit(self._read, row_ids.tolist(), memoryview(dst_buf.numpy()).cast("B"))
-        token = object()
-        self._pending[token] = (inner, row_ids, dst_buf)
-        return token
+            settle([job])
 
     def wait_gather(self, handle):
-        entry = self._pending.pop(handle, None)
-        if entry is None:
-            return
-        inner, rows, _dst_buf = entry
-        if self.ext is not None:
-            self.ext.ngram_gather_wait_cpu(inner)
-        else:
-            inner.result()
-        if self.dontneed and len(rows):
-            lo, hi = int(rows.min()), int(rows.max())
-            fadvise(self.fd, self.base + lo * self.width, (hi - lo + 1) * self.width, "POSIX_FADV_DONTNEED")
+        with self._gathers.lock:  # A close must not give the descriptor number to another file before the advice.
+            rows, _ = self._gathers.wait(handle)
+            if self.dontneed and len(rows):
+                lo, hi = int(rows.min()), int(rows.max())
+                fadvise(self.fd, self.base + lo * self.width, (hi - lo + 1) * self.width, "POSIX_FADV_DONTNEED")
 
     def close(self):
-        self._closed = True
-        err = None
-        try:
-            for token in list(self._pending):
-                try:
-                    self.wait_gather(token)
-                except BaseException as exc:
-                    if err is None:
-                        err = exc
-        finally:
-            pool, self._pool = self._pool, None
-            if pool is not None:
-                try:
-                    pool.shutdown(wait=True)
-                except BaseException as exc:
-                    if err is None:
-                        err = exc
-        if err is not None:
-            raise err
+        """Every gather has ended before the pool stops, so nothing waits for its threads. A join here could also deadlock: the
+        garbage collector may call this on a thread that holds the lock of Python's thread table, which join needs."""
+        run_all([self._gathers.close, lambda: self._pool and self._pool.shutdown(wait=False)])
 
     def _read(self, rows, view):
         w = self.width

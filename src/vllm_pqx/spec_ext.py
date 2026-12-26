@@ -1,5 +1,6 @@
 """Validate effective PQX v1.0 metadata against physical tensor descriptors."""
 
+import io
 import json
 import math
 import os
@@ -25,6 +26,7 @@ COMPAT_PQX = "pqx-1.0"
 PAD_TENSOR_PREFIX = "__pqx_pad__."
 PAD_TENSOR_PREFIXES = (PAD_TENSOR_PREFIX,)
 SIDECAR_NGRAM = "ngram_embedding.safetensors"
+PLE_SIDECAR_OWNER = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"  # Qwen4
 MIN_ALIGN_BYTES, RECOMMENDED_ALIGN_BYTES = 4096, 16384
 ALLOWED_HEADER_ALIGNS = (MIN_ALIGN_BYTES, RECOMMENDED_ALIGN_BYTES, 65536)
 ALLOWED_TENSOR_ALIGNS = (128, *ALLOWED_HEADER_ALIGNS)
@@ -35,10 +37,16 @@ STRICT_RATES = STRICT_INT_RATES + STRICT_HALF_RATES
 PAD_TO = 128
 TILE = 16
 URTQ1_ACTIVATION_PRECISION_TOKEN = "per_leaf_activation_precision_v2"
+# Where routed experts round. In both, down reads RN_BF16(w * act), w is not applied again, and the sums are FP32. The first
+# is the reference model: each complete expert output is cast to BF16. The second casts no expert output, so a TP rank can
+# hold a part of one. It is another function, so an artifact must ask for it by name.
+MOE_REFERENCE_TOKEN = "moe_reference_boundaries"
+MOE_FP32_PARTIAL_TOKEN = "moe_tp_fp32_partial"
+MOE_BOUNDARY_TOKENS = frozenset({MOE_REFERENCE_TOKEN, MOE_FP32_PARTIAL_TOKEN})
 RESERVED_MUST_UNDERSTAND_TOKENS = frozenset({
     "per_expert_mixed_k", "split_gate_up_k", "custom_rotation", "native_fp8_fp4",
     "bf16_scales", "pad_tensors", "urtq1",
-    "per_leaf_activation_precision", URTQ1_ACTIVATION_PRECISION_TOKEN,
+    "per_leaf_activation_precision", URTQ1_ACTIVATION_PRECISION_TOKEN, *MOE_BOUNDARY_TOKENS,
 })
 ACTIVATION_PRECISION_BITS = (4, 8, 16)
 DEFAULT_ACTIVATION_BITS = 16
@@ -244,12 +252,13 @@ def _json(data):
     return obj
 
 
-def read_metadata(path):
+def read_metadata(path, data=None):
+    """Parse a metadata file. data holds its bytes when the caller has hashed them, so nobody reads the path twice."""
     limit = MAX_METADATA_BYTES
     message = f"{path.name} exceeds metadata limit of {limit} bytes"
-    with path.open("rb") as raw:
+    with (path.open("rb") if data is None else io.BytesIO(data)) as raw:
+        require((os.fstat(raw.fileno()).st_size if data is None else len(data)) <= limit, message)
         if path.suffix == ".json":
-            require(os.fstat(raw.fileno()).st_size <= limit, message)
             data = raw.read(limit + 1)
             require(len(data) <= limit, message)
             return _json(data)
@@ -341,11 +350,12 @@ def _tensor_bounds(key, desc):
     return bounds
 
 
-def read_header(file):
+def read_header(file, size=None, widths=WIRE_WIDTH):
     """Return descriptors in physical order without reading any tensor data.
 
-    Check each descriptor in header order, then the contiguity of the spans in offset order."""
-    size = os.fstat(file.fileno()).st_size
+    Check each descriptor in header order, then the contiguity of the spans in offset order. size is the length of the
+    whole file when file holds only its header. widths names the accepted dtypes and their bytes."""
+    size = os.fstat(file.fileno()).st_size if size is None else size
     header, length = _read_header(file, size)
     metadata = header.pop("__metadata__", {})
     require(isinstance(metadata, dict) and all(isinstance(v, str) for v in metadata.values()), "invalid metadata")
@@ -358,7 +368,7 @@ def read_header(file):
                 and type(end := bounds[1]) is int and start >= 0 and end >= 0):
             raise ValueError(f"{key} offsets")
         dtype, shape = desc.get("dtype"), desc.get("shape")
-        if not (valid_shape(shape) and isinstance(dtype, str) and dtype in WIRE_WIDTH):
+        if not (valid_shape(shape) and isinstance(dtype, str) and dtype in widths):
             raise ValueError(f"{key} shape or dtype")
         rank = len(shape)
         if rank == 1:
@@ -371,7 +381,7 @@ def read_header(file):
             count = shape[0] * shape[1]
         else:
             count = math.prod(shape)
-        if end - start != count * WIRE_WIDTH[dtype]:
+        if end - start != count * widths[dtype]:
             raise ValueError(f"{key} non-contiguous offsets or byte width")
         spans.append((start, end, key, dtype, shape))
     spans.sort()  # Keys are unique, so the sort never compares dtype or shape.
@@ -398,6 +408,7 @@ def validate_extended_tokens(must_understand, required_tokens, supported_tokens,
     require(not unknown, f"unknown must_understand {sorted(unknown)}")
     require(not missing, f"undeclared must_understand {sorted(missing)}")
     require(not unsupported, f"unsupported must_understand {sorted(unsupported)}")
+    require(not MOE_BOUNDARY_TOKENS <= tokens, f"{sorted(MOE_BOUNDARY_TOKENS)} are two functions; an artifact declares one")
     return tokens
 
 

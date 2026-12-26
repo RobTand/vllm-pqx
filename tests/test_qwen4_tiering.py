@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from _qwen4 import SMALL_TEXT_CONFIG, write_ple_sidecar
-from vllm_pqx import qwen4_ple, qwen4_tiering as tiering
+from vllm_pqx import qwen4_ple, tiering
 
 GB = 1 << 30
 
@@ -120,11 +120,11 @@ def test_tier_ranking_default_and_measured():
     rdma = tiering.RdmaEndpoint("ram", "rdma://store", 64 * GB)
     nvme = (Path("/nvme0"), Path("/nvme1"))
     assert tiering.rank_backing_tiers(topo(False, GB, 32 * GB, rdma_store=rdma, nvme_roots=nvme)) == (
-        "pinned_host", "rdma", "nvme", "nfs")
+        "pinned_host", "nvme", "rdma", "nfs")
     assert tiering.rank_backing_tiers(topo(False, GB, 0, nvme_roots=nvme)) == ("nvme", "nfs")
     for uma in (True, None):
         assert tiering.rank_backing_tiers(topo(uma, GB, 32 * GB, rdma_store=rdma, nvme_roots=nvme)) == (
-            "rdma", "nvme", "nfs")
+            "nvme", "rdma", "nfs")
 
     metrics = (
         tiering.TierMetrics("nvme:0", 90.0, 120.0, 900.0),
@@ -278,6 +278,10 @@ def test_row_sources_and_rdma_mount_verification(tmp_path, monkeypatch):
     digest = hashlib.sha256(raw).hexdigest()
 
     ep_no_sha = tiering.RdmaEndpoint("ram", "rdma://store", GB, mount_root=mount)
+    with pytest.raises(ValueError, match="tier rdma is required, but the file is served by"):
+        tiering.RdmaRowSource.from_mount(ep_no_sha, sidecar, layout)
+    proved = []
+    monkeypatch.setattr(tiering, "require_tier", lambda fd, tier, label: proved.append((os.fstat(fd).st_ino, tier)))
     with pytest.raises(ValueError, match="expected_file_sha256"):
         tiering.RdmaRowSource.from_mount(ep_no_sha, sidecar, layout)
 
@@ -287,7 +291,7 @@ def test_row_sources_and_rdma_mount_verification(tmp_path, monkeypatch):
 
     ep_ok = tiering.RdmaEndpoint("ram", "rdma://store", GB, mount_root=mount, expected_file_sha256=digest)
     rdma_src = tiering.RdmaRowSource.from_mount(ep_ok, sidecar, layout)
-    assert rdma_src.available
+    assert rdma_src.available and proved[-1] == (mirror.stat().st_ino, "rdma") and rdma_src._fd is not None
     rdma_out = torch.empty_like(dst)
     rdma_src.wait_gather(rdma_src.start_gather(rows, rdma_out))
     assert torch.equal(rdma_out, packed[rows])

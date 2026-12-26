@@ -1,7 +1,7 @@
 """URTQ1 byte and dispatch accounting for checkpoint planners (pure stdlib, zero torch)."""
 
 from .spec_ext import (
-    ACTIVATION_FORMAT_BITS, NATIVE_FORMATS, QUANT_FORMAT_URTQ1, TILE,
+    ACTIVATION_FORMAT_BITS, MOE_FP32_PARTIAL_TOKEN, MOE_REFERENCE_TOKEN, NATIVE_FORMATS, QUANT_FORMAT_URTQ1, TILE,
     URTQ1_ACTIVATION_PRECISION_TOKEN, URTQ1_K2, require,
 )
 
@@ -132,6 +132,22 @@ SILICON_PROFILES = {
 
 SLAB_ALIGNMENT = 256
 MAX_URTQ1_PLAN_LEAVES = 4
+PQX_EXT_VERSION = "0.4.1"
+# What the plan constructors of pqx_ext must accept. The reader checks the names before it loads a weight that needs them.
+PLAN_KEYWORDS = {"Urtq1LinearPlan": ("grouped",), "Urtq1MoePlan": ("reference", "round_expert_bf16")}
+# Where routed experts round, by the must_understand token of the artifact. native holds the constructor arguments.
+_BOUNDARY = {"input_dtype": "bf16", "activation": "silu", "activation_limit": 10.0, "weight": "before_down", "routed_output": "fp32",
+             "term_order": "global_expert_id", "final_cast": "bf16", "codecs": ("urtq1",)}
+MOE_BOUNDARIES = {
+    MOE_REFERENCE_TOKEN: _BOUNDARY | {
+        "native": {"reference": True, "round_expert_bf16": True}, "expert_output": "bf16_when_complete",
+        "tensor_parallel_experts": "refused", "shared_output": "bf16_when_complete",
+        "all_reduce": {"dtype": "fp32", "per_layer": 1, "message": ("routed_sum", "shared_partial_sum")}},
+    MOE_FP32_PARTIAL_TOKEN: _BOUNDARY | {
+        "native": {"reference": True, "round_expert_bf16": False}, "expert_output": "fp32",
+        "tensor_parallel_experts": "partial_sums", "shared_output": "fp32",
+        "all_reduce": {"dtype": "fp32", "per_layer": 1, "message": ("routed_plus_shared_partial_sum",)}},
+}
 _PLAIN_CODEC_ALIASES = frozenset(("bf16",))
 
 URTQ1_RUNTIME_CONTRACT = {
@@ -190,6 +206,36 @@ URTQ1_RUNTIME_CONTRACT = {
         "empty_rank_bytes": 0,
         "native_experts_admitted": True,
         "mixed_codecs_admitted": True,
+        "undeclared_boundary": {"weight": "after_down", "routed_output": "input_dtype"},
+        "boundaries": MOE_BOUNDARIES,
+        "boundary_check": "refused_before_any_claim_when_a_method_topology_or_model_cannot_keep_it",
+    },
+    "pqx_ext": {"minimum_version": PQX_EXT_VERSION, "plan_keywords": PLAN_KEYWORDS, "check": "before_the_load"},
+    "grouped_linear": {
+        "layer_classes": ("DeepseekV4GroupedWoA",),
+        "leaves": "<projection>.g<group>",
+        "max_groups_per_plan": MAX_URTQ1_PLAN_LEAVES,
+        "activation_formats": ("bf16",),
+        "activation_check": "every_group_on_every_rank_before_any_claim",
+        "tensor_parallel": "whole_groups",
+        "flat_apply": "refused",
+    },
+    "rank_accounting": {
+        "api": "vllm_pqx.config.PqxConfig.rank_ledger",
+        "reconcile_api": "vllm_pqx.ledger.reconcile",
+        "states": ("held", "discarded", "remote", "external", "excluded", "missing"),
+    },
+    "models": {
+        "DeepseekV41ForCausalLM": {
+            "class": "vllm_pqx.dsv41_model:PqxDeepseekV41ForCausalLM",
+            "backends": ("cuda",),
+            "requires": ("pinned_release", "load_format_pqx", "moe_boundary_token", "language_model_only"),
+            "logits": "fp32",
+            "engram_rows": ("nvme", "rdma"),
+            "graphs": ("eager", "breakable_without_full"),
+            "topologies": {MOE_REFERENCE_TOKEN: ("tp1", "pp", "ep"), MOE_FP32_PARTIAL_TOKEN: ("tp1", "pp", "ep", "tp")},
+            "unified_memory_requires": "gpu_memory_utilization_below_1",
+        },
     },
     "stacked_linear": {
         "max_urtq_leaves_per_plan": MAX_URTQ1_PLAN_LEAVES,

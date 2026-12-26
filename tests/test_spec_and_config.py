@@ -262,6 +262,10 @@ def test_sidecar_schema():
     storage = {NAME: DEFAULTS}
     validator.validate(summary)
     validator.validate(plain_summary)
+    boundaries = ["moe_reference_boundaries", "moe_tp_fp32_partial"]
+    for token in boundaries:
+        validator.validate(dict(plain_summary, must_understand=[token]))
+    assert not validator.is_valid(dict(plain_summary, must_understand=boundaries))
     validator.validate(dict(summary, tensor_storage=storage))
     validator.validate(dict(summary, tensor_storage=descriptors(dense())))
     validator.validate(dict(summary, leaf_defaults=DEFAULTS))
@@ -1411,7 +1415,7 @@ def test_parallel_shards(tmp_path, monkeypatch):
     calls, read = [], spec._read_shard
     monkeypatch.setattr(spec, "_read_shard", lambda path, **kw: calls.append((path.name, kw)) or read(path, **kw))
     tensors, _, pads, locations = spec._physical(tmp_path, {"compat_profile": spec.COMPAT_PQX})
-    assert sorted(calls) == [(name, {"parallel_markers": False}) for name in data]
+    assert sorted(calls) == [(name, {"parallel_markers": False, "release": None}) for name in data]
     assert not pads and list(tensors) == [k for t in data.values() for k in t]
     for i, (name, t) in enumerate(data.items()):
         stored = descriptors(t)[f"layer{i}"]["stored_tensors"]
@@ -1423,7 +1427,7 @@ def test_parallel_shards(tmp_path, monkeypatch):
     one.mkdir()
     calls.clear()
     spec._physical(write(one), {"compat_profile": spec.COMPAT_PQX})
-    assert calls == [(MODEL, {"parallel_markers": True})]
+    assert calls == [(MODEL, {"parallel_markers": True, "release": None})]
 
 
 def test_parallel_shard_errors_keep_serial_order(tmp_path, monkeypatch):
@@ -2011,7 +2015,7 @@ def test_stripped_excluded_component_mapped_skipped_and_unknown_still_fails(runt
 def test_generic_host_ram_embedding_discrete_vs_uma(runtime, tmp_path, monkeypatch):
     import torch
     import vllm_pqx.config as cfg_mod
-    from vllm_pqx.qwen4_tiering import HostTopology
+    from vllm_pqx.tiering import HostTopology
 
     emb_key = "model.embed_tokens.weight"
     root = write(tmp_path, dense() | {emb_key: ("BF16", [8, 16], bytes(8 * 16 * 2))})
@@ -2826,7 +2830,7 @@ def test_config_embed_mode_auto_placement_discrete_vs_uma_and_tied(runtime, tmp_
     """Non-Qwen4 PQX_EMBED_MODE=auto offloads embed_tokens to UVA host_ram on tight discrete GPUs
     while staying resident on UMA, roomy discrete GPUs, TP-sharded roomy ranks, tied heads, and explicit resident."""
     import vllm_pqx.config as cfg_mod
-    from vllm_pqx.qwen4_tiering import HostTopology
+    from vllm_pqx.tiering import HostTopology
 
     GB = 1 << 30
     emb_key = "model.embed_tokens.weight"

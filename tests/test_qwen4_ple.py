@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from _qwen4 import SMALL_TEXT_CONFIG, fake_ngram_ext, write_ple_sidecar
-from vllm_pqx import qwen4_ple as ple, qwen4_tiering as tiering, ring
+from vllm_pqx import qwen4_ple as ple, tiering, ring
 
 GB = 1 << 30
 
@@ -82,7 +82,7 @@ def test_read_and_validate_ple_companions_and_refusals(tmp_path):
         ple.read_and_validate_ple_companions(bad_k, SMALL_TEXT_CONFIG)
 
 
-def test_resident_and_streaming_ple_parity_and_capture(tmp_path):
+def test_resident_and_streaming_ple_parity_and_capture(tmp_path, monkeypatch):
     sidecar = tmp_path / "ngram_embedding.safetensors"
     write_ple_sidecar(sidecar, SMALL_TEXT_CONFIG, k=4)
     layout = ple.read_and_validate_ple_companions(sidecar, SMALL_TEXT_CONFIG)
@@ -112,6 +112,7 @@ def test_resident_and_streaming_ple_parity_and_capture(tmp_path):
     rdma_ep = tiering.RdmaEndpoint("ram", "rdma://store", GB, mount_root=mount,
                                    expected_file_sha256=hashlib.sha256(raw).hexdigest())
 
+    monkeypatch.setattr(tiering, "require_tier", lambda fd, tier, label: None)  # The mirror is on the test's file system.
     discrete = tiering.HostTopology(False, 2 * GB, 32 * GB, rdma_store=rdma_ep)
     for source, expected_transport in (("file", "fd_pread"), ("pinned_ram", "pinned_host"), ("rdma", "rdma")):
         decision = tiering.select_ple_placement(discrete, ple_bytes=layout.spec.rows * layout.row_bytes,

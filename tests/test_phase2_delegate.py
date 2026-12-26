@@ -20,8 +20,12 @@ from vllm_pqx import delegate, ring, spec_ext as spec
     ([], [], [], "other", "compat_profile"),
 ])
 def test_tokens(declared, required, supported, profile, error):
-    all_tokens = spec.RESERVED_MUST_UNDERSTAND_TOKENS
-    assert spec.validate_extended_tokens(list(all_tokens), all_tokens, all_tokens, "pqx-1.0") == all_tokens
+    known = spec.RESERVED_MUST_UNDERSTAND_TOKENS
+    for boundary in spec.MOE_BOUNDARY_TOKENS:
+        all_tokens = known - {boundary}
+        assert spec.validate_extended_tokens(list(all_tokens), all_tokens, known, "pqx-1.0") == all_tokens
+    with pytest.raises(ValueError, match="two functions"):
+        spec.validate_extended_tokens(list(known), [], known, "pqx-1.0")
     with pytest.raises(ValueError, match=error):
         spec.validate_extended_tokens(declared, required, supported, profile)
 

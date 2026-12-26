@@ -323,6 +323,9 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         self.shards = normalized
 
         self._expert_map = self._read_expert_map(layer)
+        if self.config:
+            self.config.assign_remote((k for (_, e), (s, _) in self.shards.items() if self._expert_map[e] == -1 for k in s.stored_tensors),
+                                      "another expert rank")
         layer._pqx_ready = False
         self.loaded = set()
         self._plane_views = {}
@@ -495,7 +498,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                 layer.register_buffer(f"_pqx_moe_{shard_id}_weight_{local}", t, persistent=False)
 
             if self.config:
-                self.config._record_shard(s, kind, f"{self.prefix}.{group}_{kind}", shard_id)
+                self.config._record_shard(s, kind, f"{self.prefix}.{group}_{kind}", shard_id, held=t)
             self.loaded.add(key)
             return True if return_success else None
 

@@ -26,7 +26,7 @@ from .qwen4_ple import (
     read_and_validate_ple_companions,
     resolve_ple_sidecar_binding,
 )
-from .qwen4_tiering import (
+from .tiering import (
     ALLOW_CUDAGRAPH_ENV,
     EMBED_MODE_ENV,
     PLE_MODE_ENV,
@@ -1084,6 +1084,7 @@ class _PqxQwen4Model:
         allow = parse_allow_cudagraph(os.environ.get(ALLOW_CUDAGRAPH_ENV))
         ple_mode = parse_ple_mode(os.environ.get(PLE_MODE_ENV))
         embed_mode = parse_embed_mode(os.environ.get(EMBED_MODE_ENV))
+        require(embed_mode not in ("nvme", "rdma"), f"{EMBED_MODE_ENV}={embed_mode} is not available for Qwen4")
         ple_source = parse_ple_source(os.environ.get(PLE_SOURCE_ENV))
         check_ple_source(ple_mode, ple_source)
         parse_rdma_sha256(os.environ.get(RDMA_SHA256_ENV))  # Validated here; topology detection reads it again.
@@ -1102,6 +1103,8 @@ class _PqxQwen4Model:
         mtp_bytes = _prepare_native_qwen4_config(cfg, root, mc, speculative_config=spec_cfg)
         path = root / SIDECAR_NGRAM
         layout = read_and_validate_ple_companions(path, mc.hf_text_config)
+        if cfg.release is not None:
+            cfg.release.require_same(SIDECAR_NGRAM, layout.file_id)
         token_leaf = cfg._raw_leaves[EMBED]
         pre_embed_decision = None
         if embed_mode == "host_ram":
@@ -1220,7 +1223,7 @@ class _PqxQwen4Model:
             if moved_from_gpu and torch.cuda.is_available():
                 torch.cuda.empty_cache()
         bind = table.bind_streaming_sidecar if decision.mode == "streaming" else table.load_from_sidecar
-        extra = dict(placement=decision) if decision.mode == "streaming" else {}
+        extra = dict(placement=decision, release_sha256=cfg.release and cfg.release.digest(SIDECAR_NGRAM)) if decision.mode == "streaming" else {}
         bind(path, config=cfg, mapped_owner=owner, ple_embedding=parent, **extra)
         if decision.active_transport != table.active_transport:
             decision = replace(decision, active_transport=table.active_transport)
