@@ -1,6 +1,7 @@
 """The three file-backed tables of DeepSeek V4.1: embed and the two Engram tables, each with its own declared spec."""
 
 import os
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 
@@ -9,9 +10,9 @@ import torch
 from .release import VerifiedFile
 from .row_tables import OpenTable, RowTable, TableSpec
 from .spec_ext import require
-from .tiering import _pinned_alloc_bytes, run_all
+from .tiering import _pinned_alloc_bytes, _release_pinned_host_cache, run_all
 from .uva_gather import (OOB_SENTINEL_MINUS1, EngramUvaPolicy, NativeUvaTable,
-                         require_discrete_uva_capability)
+                         _capturing_device, require_discrete_uva_capability)
 
 
 def _is_prime(n):
@@ -140,13 +141,18 @@ class UvaEngramRowSource:
                 "Engram UVA table owner or shape mismatch")
         self.owner = f"layers.{layer}.engram.embed_tokens"
         self.rows, self.dim, self.heads = spec.rows, spec.dim, spec.heads
+        # Bound the temporary mask for both file loads and direct bindings.
+        for chunk in scale.view(-1).split(16 << 20):
+            require(not bool((chunk == 255).any()), f"{self.owner}: a row has a scale that is not finite")
         self.plan = NativeUvaTable.from_fp8_e8m0(weight, scale, device, topology=topology, ext=ext)
         self.device = self.plan.device
+        self._oob_count = torch.zeros(1, dtype=torch.int32, device=self.device)
 
     @classmethod
     def from_open_table(cls, open_table, layer, *, device, topology, ext=None, policy=None):
         """Take the verified descriptor. Read directly into one pinned allocation, then check identity again."""
         table, s = open_table, open_table.spec
+        storage = values = scales = None
         try:
             policy = policy or EngramUvaPolicy.from_env()
             require(s.codec == "e4m3_ue8m0", "Engram UVA requires e4m3_ue8m0")
@@ -172,10 +178,15 @@ class UvaEngramRowSource:
             with ThreadPoolExecutor(2) as pool:
                 list(pool.map(read, (values, scales), table.offsets))
             table.check()
+            return cls(s, layer, values.view(s.rows, s.dim), scales.view(s.rows, -1),
+                       device=device, topology=topology, ext=ext)
+        except BaseException as exc:
+            del storage, values, scales
+            traceback.clear_frames(exc.__traceback__)  # A failed read or bind can retain a plane.
+            _release_pinned_host_cache()
+            raise
         finally:
             table.close()
-        return cls(s, layer, values.view(s.rows, s.dim), scales.view(s.rows, -1),
-                   device=device, topology=topology, ext=ext)
 
     def start(self, row_ids, first_head=0):
         require(not self.plan.closed, f"{self.owner}: table is closed")
@@ -188,10 +199,21 @@ class UvaEngramRowSource:
     def finish(self, ticket, out):
         row_ids, _ = ticket
         # TP slices can have a larger row stride. The native ABI requires contiguous IDs.
-        self.plan.gather_into(row_ids.contiguous(), out, oob_policy=OOB_SENTINEL_MINUS1)
+        self.plan.gather_into(row_ids.contiguous(), out, oob_policy=OOB_SENTINEL_MINUS1, oob_count=self._oob_count)
+
+    def read_oob_count(self, reset=False) -> int:
+        """Read the count after all reader streams finish. This synchronizes outside decode."""
+        if _capturing_device(self.device):
+            raise RuntimeError("Read the Engram OOB count outside graph capture")
+        count = self._oob_count.item()
+        if reset:
+            self._oob_count.zero_()
+        return count
 
     def cancel(self, ticket):
         pass  # start() queues no reads and owns no slabs.
 
     def close(self, *, sync_device=True):
-        self.plan.close(sync_device=sync_device)
+        if not self.plan.closed:
+            self.plan.close(sync_device=sync_device)
+            _release_pinned_host_cache()

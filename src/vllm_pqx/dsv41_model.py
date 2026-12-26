@@ -153,6 +153,13 @@ def open_engram(cfg, text, layers):
     inventory = {k: table_specs(text, engram_k=k) for k in set(rates.values())}
     specs = {n: inventory[k][f"L{n}"] for n, k in rates.items()}
     if use_uva:
+        try:
+            import vllm.distributed as dist
+        except ModuleNotFoundError:
+            dist = None
+        ready = dist is not None and getattr(dist, "model_parallel_is_initialized", lambda: True)()
+        tp_size = dist.get_tensor_model_parallel_world_size() if ready else 1
+        require(tp_size == 1, "Engram UVA currently requires TP=1 until ranks share one host allocation")
         topology = detect_host_topology(device=device)
         require_discrete_uva_capability(device, topology=topology)
         sizes = [s.rows * s.row_bytes for s in specs.values()]
@@ -160,6 +167,9 @@ def open_engram(cfg, text, layers):
             reason = policy.refusal(size, topology.host_free_bytes)
             if reason:
                 raise RuntimeError(f"Engram UVA: {reason}")
+        if parse_embed_mode(os.environ.get(EMBED_MODE_ENV)) == "host_ram":
+            embed = inventory[None]["embed"]
+            sizes.append(embed.rows * embed.row_bytes)
         require(sum(map(_pinned_alloc_bytes, sizes)) + policy.min_host_free_bytes <= topology.host_free_bytes,
                 "Engram UVA: insufficient_host_memory for all pinned allocations")
     elif device.type == "cuda":
@@ -315,7 +325,13 @@ class _PqxDeepseekV41:
     def close(self):
         if self.engram_steps is not None:
             self.engram_steps.abandon()
-        run_all(source.close for source in self.__dict__.get("_pqx_tables", {}).values())
+        steps = [source.close for source in self.__dict__.get("_pqx_tables", {}).values()]
+        model = getattr(getattr(self, "language_model", None), "model", None)
+        embed = getattr(model, "embed_tokens", None)
+        close = getattr(getattr(embed, "quant_method", None), "close", None)
+        if callable(close):
+            steps.append(lambda: close(embed))
+        run_all(steps)
 
     def _fp32_logits(self):
         """The reference computes logits in FP32. vLLM rounds them to the model dtype, and cannot widen a quantized head."""

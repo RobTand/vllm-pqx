@@ -4,6 +4,7 @@ import contextlib
 import dataclasses
 import hashlib
 import itertools
+import logging
 import math
 import os
 import struct
@@ -499,6 +500,11 @@ def _uva_cache_matches(entry: _UvaCacheEntry, key: tuple, storage) -> bool:
 def _close_uva_cache_entry(entry, *, sync_device=True):
     if entry.native_plan is not None:
         entry.native_plan.close(sync_device=sync_device)
+    elif sync_device and entry.view.is_cuda:
+        if _capturing_device(entry.view.device):
+            raise RuntimeError("Close a UVA binding outside graph capture")
+        if torch.cuda.is_available():
+            torch.cuda.synchronize(entry.view.device)
     _unregister_uva_binding(entry.binding_id)
 
 
@@ -527,6 +533,21 @@ def _is_fake_tensor(t) -> bool:
 
 def _make_uva_descriptor_view(cols, dtype, dev):
     return torch.empty((0, cols), dtype=dtype, device=dev)
+
+
+def _require_discrete_triton_device(dev, requested):
+    try:
+        prop = torch.cuda.get_device_properties(dev)
+    except (RuntimeError, AssertionError):
+        if torch.cuda.is_available():
+            raise
+        return
+    # Some SoC drivers report an integrated GPU as discrete.
+    flag = getattr(prop, "is_integrated", None)
+    if ((flag is not False and flag != 0)
+            or (getattr(prop, "major", None), getattr(prop, "minor", None)) == (12, 1)
+            or str(getattr(prop, "gcnArchName", "")).split(":")[0].lower() in ("gfx1150", "gfx1151")):
+        raise RuntimeError(f"PQX_UVA_BACKEND={requested} unavailable: uma_prohibited")
 
 
 def _triton_uva_view(weight, dev):
@@ -612,11 +633,14 @@ def ensure_host_ram_uva_view(
     if _capturing_device(dev):
         raise RuntimeError("host_ram embed_tokens UVA view must be bound and canary-verified outside graph capture")
     native_plan = None
-    if requested != "triton":
+    cap = probe_uva_capability(dev, ext=ext, topology=topology, backend=requested)
+    if requested == "triton":
+        if cap.available and cap.reason not in ("eligible", "backend_disabled"):
+            raise RuntimeError(f"PQX_UVA_BACKEND=triton unavailable: {cap.reason}")
+    else:
         raw16 = weight.dtype in (torch.bfloat16, torch.float16, torch.int16)
         if not raw16 and (requested == "native" or weight.dtype != torch.float32):
             raise RuntimeError("native UVA raw16 requires bfloat16, float16 or int16")
-        cap = probe_uva_capability(dev, ext=ext, topology=topology, backend=requested)
         if not cap.eligible and (requested == "native" or cap.reason not in TRITON_FALLBACK):
             raise RuntimeError(f"PQX_UVA_BACKEND={requested} unavailable: {cap.reason}")
         if raw16 and cap.eligible:
@@ -626,7 +650,10 @@ def ensure_host_ram_uva_view(
                                                    topology=topology, capturing_fn=_capturing_device)
     if native_plan is None:
         require(row_offset == 0, "a UVA row_offset requires the native backend")
+        _require_discrete_triton_device(dev, requested)
         view = _triton_uva_view(weight, dev)
+        level = logging.WARNING if requested == "auto" else logging.INFO
+        logging.getLogger(__name__).log(level, "UVA backend=triton reason=%s device=%s", cap.reason, dev)
     if owner is None:
         return view
     try:

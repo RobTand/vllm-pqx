@@ -632,13 +632,17 @@ class PqxPleRingEmbedding(nn.Module):
         if state is None and self._uva_view is None and self._uva_table is None:
             return
         sync_err = None
-        if self.uva_backend == "triton" and state is not None and torch.cuda.is_available():
-            try:
-                torch.cuda.synchronize(state.uva_device)
-            except BaseException as exc:
-                sync_err = exc
+        triton = self.uva_backend == "triton"
+        if triton and state is not None:
+            if ops._capturing_device(state.uva_device):
+                raise RuntimeError("Close a UVA binding outside graph capture")
+            if torch.cuda.is_available():
+                try:
+                    torch.cuda.synchronize(state.uva_device)
+                except BaseException as exc:
+                    sync_err = exc
         # A failed native fence leaves the binding, source and finalizer intact for retry.
-        ops.invalidate_host_ram_uva_view(self, allow_frozen=True)
+        ops.invalidate_host_ram_uva_view(self, allow_frozen=True, sync_device=not triton)
         if self._finalizer is not None:
             self._finalizer.detach()
         self._uva_holder.clear()

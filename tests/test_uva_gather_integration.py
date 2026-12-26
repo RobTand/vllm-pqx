@@ -1,6 +1,8 @@
 """CPU exercise of the v1 facade, the serving adapters and their reader lifetimes."""
 
 import gc
+import hashlib
+import os
 import sys
 import weakref
 from contextlib import nullcontext
@@ -202,6 +204,7 @@ def gpu(monkeypatch):
     monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: ext.capturing)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: pytest.fail("unexpected sync"))
+    monkeypatch.setattr(torch._C, "_host_emptyCache", lambda: None, raising=False)
     empty = torch.empty
 
     def allocate(*args, device=None, pin_memory=False, **kwargs):
@@ -211,6 +214,14 @@ def gpu(monkeypatch):
         return Pinned(out) if pin_memory else out
 
     monkeypatch.setattr(torch, "empty", allocate)
+    zeros = torch.zeros
+
+    def zeroed(*args, device=None, **kwargs):
+        if device == DEV:
+            return allocate(*args, device=device, **kwargs).zero_()
+        return zeros(*args, device=device, **kwargs)
+
+    monkeypatch.setattr(torch, "zeros", zeroed)
     return ext
 
 
@@ -229,6 +240,9 @@ def test_probe(hip, change, reason):
         reason = "eligible"
     cap = uva.probe_uva_capability(DEV, ext=ext)
     assert cap.available and cap.reason == reason and cap.eligible == (reason == "eligible")
+    triton = uva.probe_uva_capability(DEV, ext=ext, backend="triton")
+    assert triton.available and not triton.eligible
+    assert triton.reason == ("backend_disabled" if cap.eligible else reason)
     if not cap.eligible:
         with pytest.raises(RuntimeError, match=reason):
             uva.require_discrete_uva_capability(DEV, ext=ext)
@@ -271,6 +285,7 @@ def test_strict_policy(monkeypatch):
             with pytest.raises(ValueError):
                 parse(value)
     monkeypatch.setenv(uva.ENGRAM_UVA_POLICY_ENV, "pinned_host_uva")
+    assert uva.EngramUvaPolicy.from_env().min_host_free_bytes == 1 << 30
     for value in ("-1", "0.5", " ", "0_0"):
         monkeypatch.setenv(uva.ENGRAM_UVA_MAX_BYTES_ENV, value)
         with pytest.raises(ValueError, match="MAX_BYTES"):
@@ -364,6 +379,10 @@ def test_embedding_binding_and_close(gpu):
     assert desc.is_cuda and desc.shape == (0, 8) and desc.untyped_storage().nbytes() == 0
     entry = owner._pqx_uva_weight_cache
     assert entry.backend == "native" and gpu.events == [("bind", 0, True)]
+    other = torch.empty((0, 8), dtype=BF16, device=DEV)
+    assert other.data_ptr() == desc.data_ptr() == 0
+    with pytest.raises(ValueError, match="view pointer mismatch"):
+        ops.pqx_uva_embedding(ids, other, entry.binding_id, owner.weight)
     for changes in (dict(row_offset=0), dict(row_offset=4, backend="triton")):
         with pytest.raises(RuntimeError, match="frozen"):
             ops.ensure_host_ram_uva_view(owner, owner.weight, DEV, oob_policy=1, **changes)
@@ -386,6 +405,27 @@ def test_embedding_binding_and_close(gpu):
     assert gpu.events[-1] == ("close", True, (owner.weight.data_ptr(),))
     assert owner._pqx_uva_weight_cache is None and entry.binding_id not in ops._UVA_BINDING_REGISTRY
     assert entry.native_plan.closed and not entry.native_plan._binding.planes
+    entry.native_plan._binding.close(True)
+
+
+def test_second_bind_wins_before_first_publishes(gpu, monkeypatch):
+    owner = NS(weight=Pinned(torch.ones(4, 8, dtype=BF16)))
+    bind, plans = uva.NativeUvaTable.from_raw16, []
+
+    def interleave(*args, **kwargs):
+        plan = bind(*args, **kwargs)
+        plans.append(plan)
+        if len(plans) == 1:
+            ops.ensure_host_ram_uva_view(owner, owner.weight, DEV)
+        return plan
+
+    monkeypatch.setattr(uva.NativeUvaTable, "from_raw16", interleave)
+    view = ops.ensure_host_ram_uva_view(owner, owner.weight, DEV)
+    loser, winner = plans
+    assert loser.closed and not loser._binding.planes and not winner.closed
+    assert owner._pqx_uva_weight_cache.native_plan is winner and view is owner._pqx_uva_weight_cache.view
+    ops.invalidate_host_ram_uva_view(owner)
+    assert winner.closed
 
 
 def test_binding_replacement(gpu):
@@ -432,7 +472,7 @@ def test_native_fullgraph_dispatch(gpu):
         lib._destroy()
 
 
-def test_strict_and_auto_fallback(gpu, monkeypatch, runtime):
+def test_strict_and_auto_fallback(gpu, monkeypatch, runtime, caplog):
     w, owner = Pinned(torch.arange(8).view(4, 2).half()), NS()
     with pytest.raises(ValueError, match="owner"):
         ops.ensure_host_ram_uva_view(None, w, DEV)
@@ -453,9 +493,87 @@ def test_strict_and_auto_fallback(gpu, monkeypatch, runtime):
     runtime.module("vllm.utils.torch_utils", get_accelerator_view_from_cpu_tensor=lambda t: Accelerator(host(t)))
     monkeypatch.setattr(ops, "_make_canary_ids", lambda rows, dev: torch.tensor(rows))
     monkeypatch.setattr(ops, "pqx_uva_embedding", lambda ids, view: host(view)[ids])
-    desc = ops.ensure_host_ram_uva_view(owner, w, DEV)
+    with caplog.at_level("INFO"):
+        desc = ops.ensure_host_ram_uva_view(owner, w, DEV)
+    assert "backend=triton reason=ext_unavailable" in caplog.text
     assert owner._pqx_uva_weight_cache.backend == "triton" and torch.equal(host(desc), host(w))
     ops.invalidate_host_ram_uva_view(owner)
+
+
+@pytest.mark.parametrize("backend", ["auto", "triton"])
+@pytest.mark.parametrize("prop", [
+    NS(is_integrated=1, major=12, minor=1), NS(is_integrated=0, major=12, minor=1),
+    NS(is_integrated=0, gcnArchName="gfx1151"), NS(is_integrated=False, gcnArchName="GFX1150:xnack-"),
+    NS(is_integrated=True), NS(),
+])
+def test_uma_without_extension(gpu, monkeypatch, runtime, backend, prop):
+    from vllm_pqx.config import _HostRamEmbeddingMethod
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda dev: prop)
+    monkeypatch.setitem(sys.modules, "pqx_ext.uva_gather", None)
+    monkeypatch.setenv(uva.UVA_BACKEND_ENV, backend)
+    monkeypatch.setattr(ops, "_triton_uva_view", lambda *_: pytest.fail("mapped UMA"))
+    layer = NS(weight=Pinned(torch.ones(4, 8, dtype=BF16)), _pqx_host_ram_exec_device=DEV)
+    reason = f"PQX_UVA_BACKEND={backend} unavailable: uma_prohibited"
+    for topology in (None, HOST):
+        with pytest.raises(RuntimeError, match=reason):
+            ops.ensure_host_ram_uva_view(layer, layer.weight, DEV, topology=topology)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    with pytest.raises(RuntimeError, match=reason):
+        _HostRamEmbeddingMethod().process_weights_after_loading(layer)
+    assert not hasattr(layer, "_pqx_uva_weight_cache")
+
+
+@pytest.mark.parametrize("backend", ["auto", "native", "triton"])
+def test_hardware_veto_before_mapping(gpu, monkeypatch, backend):
+    w = Pinned(torch.ones(4, 8, dtype=BF16))
+    for prop in (NS(is_integrated=1, major=12, minor=1), NS(is_integrated=0, gcnArchName="gfx1151"),
+                 NS(is_integrated=False)):
+        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda dev: prop)
+        gpu.caps["is_uma"] = True
+        with pytest.raises(RuntimeError, match="uma_prohibited"):
+            ops.ensure_host_ram_uva_view(NS(), w, DEV, backend=backend)
+    gpu.caps["is_uma"] = False
+    monkeypatch.setattr(gpu, "validate_discrete_uva_topology", lambda caps: False)
+    with pytest.raises(RuntimeError, match="topology_validation_failed"):
+        ops.ensure_host_ram_uva_view(NS(), w, DEV, backend=backend)
+    assert not gpu.events
+
+
+def test_triton_close_fences_live_binding(gpu, monkeypatch):
+    owner = NS(weight=Pinned(torch.ones(4, 8, dtype=BF16)))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(ops, "_triton_uva_view", lambda w, dev: Accelerator(host(w)))
+
+    def failed_probe(dev):
+        raise RuntimeError("properties unavailable")
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", failed_probe)
+    with pytest.raises(RuntimeError, match="properties unavailable"):
+        ops.ensure_host_ram_uva_view(owner, owner.weight, DEV, backend="triton")
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda dev: NS(is_integrated=0))
+    ops.ensure_host_ram_uva_view(owner, owner.weight, DEV, backend="triton")
+    entry = owner._pqx_uva_weight_cache
+    gpu.capturing = True
+    with pytest.raises(RuntimeError, match="capture"):
+        ops.invalidate_host_ram_uva_view(owner)
+    gpu.capturing = False
+
+    def fence(dev):
+        assert dev == DEV and ops._verify_uva_binding(entry.binding_id) is entry
+        if gpu.fail_sync:
+            raise RuntimeError("reader fence")
+        gpu.events.append(("fenced", entry.binding_id))
+
+    monkeypatch.setattr(torch.cuda, "synchronize", fence)
+    gpu.fail_sync = True
+    with pytest.raises(RuntimeError, match="reader fence"):
+        ops.invalidate_host_ram_uva_view(owner)
+    assert ops._verify_uva_binding(entry.binding_id) is owner._pqx_uva_weight_cache is entry
+    gpu.fail_sync = False
+    ops.invalidate_host_ram_uva_view(owner)
+    assert gpu.events == [("fenced", entry.binding_id)]
+    assert entry.binding_id not in ops._UVA_BINDING_REGISTRY and owner._pqx_uva_weight_cache is None
 
 
 @pytest.mark.parametrize("explicit", [True, False])
@@ -526,7 +644,9 @@ def test_rowscale_and_gc(gpu, as_fp8):
     assert ref() is None and gpu.events[-1] == ("close", True, (w.data_ptr(), scale.data_ptr()))
 
 
-def test_engram_verified_planes_and_tp(gpu, tmp_path, monkeypatch):
+def test_engram_verified_planes_and_tp(gpu, tmp_path, monkeypatch, runtime):
+    from vllm_pqx.config import _HostRamEmbeddingMethod
+
     cfg, text = engram_release(tmp_path, monkeypatch)
     source, = dm.open_engram(cfg, text, [1]).values()
     assert isinstance(source, FileRowSource) and tiering.parse_engram_mode(None) == "nvme"
@@ -563,9 +683,15 @@ def test_engram_verified_planes_and_tp(gpu, tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="capture"):
         model.close()
     gpu.capturing = False
+    embed = NS(weight=Pinned(torch.ones(3, 4, dtype=BF16)), quant_method=_HostRamEmbeddingMethod())
+    model.language_model = NS(model=NS(embed_tokens=embed))
+    ops.ensure_host_ram_uva_view(embed, embed.weight, DEV, freeze=True)
+    entry = embed._pqx_uva_weight_cache
     model.close()
     model.close()
     assert src.plan.closed and gpu.events[-1][:2] == ("close", True)
+    assert entry.native_plan.closed and entry.binding_id not in ops._UVA_BINDING_REGISTRY
+    assert embed._pqx_uva_weight_cache is None
 
 
 def engram_release(tmp_path, monkeypatch):
@@ -600,6 +726,113 @@ def test_engram_refuses_unsafe_opt_in(gpu, tmp_path, monkeypatch):
     assert not gpu.events
 
 
+def test_engram_pinned_budgets_and_partial_cleanup(gpu, tmp_path, monkeypatch, runtime):
+    cfg, text = engram_release(tmp_path, monkeypatch)
+    monkeypatch.setenv(uva.ENGRAM_UVA_POLICY_ENV, "pinned_host_uva")
+    monkeypatch.setattr(torch, "get_default_device", lambda: DEV)
+    dist = runtime.module("vllm.distributed", model_parallel_is_initialized=lambda: True,
+                          get_tensor_model_parallel_world_size=lambda: 2)
+    with pytest.raises(ValueError, match="requires TP=1"):
+        dm.open_engram(cfg, text, [1])
+    dist.model_parallel_is_initialized = lambda: False
+    # Each table fits in one 32 KiB allocation. Together they need 64 KiB.
+    topo = replace(HOST, host_free_bytes=(1 << 30) + 32768)
+    monkeypatch.setattr(dm, "detect_host_topology", lambda **kw: topo)
+    with pytest.raises(ValueError, match="all pinned allocations"):
+        dm.open_engram(cfg, text, [1, 14])
+    with monkeypatch.context() as pin:
+        pin.setenv(tiering.EMBED_MODE_ENV, "host_ram")
+        with pytest.raises(ValueError, match="all pinned allocations"):
+            dm.open_engram(cfg, text, [1])
+    assert not gpu.events
+    topo = replace(topo, host_free_bytes=(1 << 30) + 65536)
+    second, *_ = raw_engram(tmp_path / "engram", "layers.14.engram.embed",
+                            rows=text["engram_num_embeddings"][1], dim=32, name="L14")
+    cfg.release.digest = {"engram/L1.safetensors": cfg.release.digest("engram/L1.safetensors"),
+                          f"engram/{second.name}": "0" * 64}.__getitem__
+    first = []
+    load = UvaEngramRowSource.from_open_table
+
+    def keep(*args, **kwargs):
+        first.append(load(*args, **kwargs))
+        return first[-1]
+
+    monkeypatch.setattr(UvaEngramRowSource, "from_open_table", keep)
+    with pytest.raises(ValueError, match="sha256 differs"):
+        dm.open_engram(cfg, text, [1, 14])
+    assert first[0].plan.closed and not first[0].plan._binding.planes
+
+
+@pytest.mark.parametrize("case", ["partial", "changed", "nonfinite", "budget", "short"])
+def test_verified_engram_load_and_release(gpu, tmp_path, monkeypatch, case):
+    path, sha, spec, weight, scales = raw_engram(tmp_path, rows=8, dim=64)
+    if case == "nonfinite":
+        path.write_bytes(path.read_bytes()[:-1] + bytes([255]))
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    table = row_tables.OpenTable(path, spec, sha, tiering.storage_of(path).kind)
+    policy = uva.EngramUvaPolicy("pinned_host_uva")
+    topology = replace(HOST, host_free_bytes=4095 if case == "budget" else 4096)
+    preadv = os.preadv
+    flushed = []
+    monkeypatch.setattr(torch._C, "_host_emptyCache", lambda: flushed.append(tuple(gpu.events)), raising=False)
+
+    def read(fd, buffers, offset):
+        if fd != table.fd:
+            return preadv(fd, buffers, offset)
+        if case == "short":
+            return 0
+        n = preadv(fd, [buffers[0][:7]], offset)
+        if case == "changed" and offset == table.offsets[0]:
+            with path.open("ab") as f:
+                f.write(b"x")
+        return n
+
+    monkeypatch.setattr(os, "preadv", read)
+
+    def load():
+        return UvaEngramRowSource.from_open_table(table, 1, device=DEV, topology=topology, policy=policy)
+
+    if case == "partial":
+        source = load()
+        values, scale = source.plan._binding.planes
+        assert torch.equal(host(values[0]), weight) and torch.equal(host(scale[0]), scales)
+        del values, scale
+        gpu.fail_sync = True
+        with pytest.raises(RuntimeError, match="reader fence"):
+            source.close()
+        assert not flushed and source.plan._binding.planes
+        gpu.fail_sync = False
+        source.close()
+        assert flushed == [tuple(gpu.events)] and flushed[0][-1][:2] == ("close", True)
+        assert not source.plan._binding.planes
+    else:
+        reason = {"changed": "file changed", "nonfinite": "scale that is not finite",
+                  "budget": "insufficient_host_memory for pinned allocation", "short": "short Engram plane"}
+        with pytest.raises(ValueError, match=reason[case]):
+            load()
+        assert not gpu.events and flushed == [()]
+    assert not table.close.alive
+
+
+def test_engram_counts_only_invalid_ids_outside_capture(gpu, monkeypatch):
+    spec = row_tables.TableSpec("layers.1.engram.embed", 4, 32, "e4m3_ue8m0")
+    source = UvaEngramRowSource(spec, 1, Pinned(torch.full((4, 32), 56, dtype=torch.uint8)),
+                                Pinned(torch.full((4, 1), 127, dtype=torch.uint8)), device=DEV, topology=HOST)
+    out = Accelerator(torch.empty(6, 1, 32, dtype=BF16))
+    gpu.capturing = True
+    ids = Accelerator(torch.tensor([[-1], [3], [4], [-2], [-1], [0]]))
+    for _ in range(2):
+        source.finish(source.start(ids), out)
+    assert torch.equal(host(out), torch.tensor([0, 1, 0, 0, 0, 1], dtype=BF16)[:, None, None].expand_as(host(out)))
+    with pytest.raises(RuntimeError, match="capture"):
+        source.read_oob_count(reset=True)
+    gpu.capturing = False
+    monkeypatch.setattr(Accelerator, "item", lambda t: host(t).item())
+    assert source.read_oob_count() == source.read_oob_count(reset=True) == 4
+    assert source.read_oob_count() == 0
+    source.close()
+
+
 @pytest.mark.parametrize("as_fp8", [False, True])
 def test_e8m0_special_values_and_sentinels(gpu, tmp_path, as_fp8):
     path, sha, spec, *_ = raw_engram(tmp_path, rows=4, dim=64)
@@ -609,10 +842,13 @@ def test_e8m0_special_values_and_sentinels(gpu, tmp_path, as_fp8):
     ref = table.decode(torch.cat((w, scales), dim=1))
     table.close()
     ref.view(torch.int16)[ref.isnan()] = 0x7fc0  # The ABI specifies one NaN payload, even for vector casts.
-    source = UvaEngramRowSource(spec, 1, Pinned(w.view(torch.float8_e4m3fn) if as_fp8 else w), Pinned(scales),
-                                device=DEV, topology=HOST)
+    weight = Pinned(w.view(torch.float8_e4m3fn) if as_fp8 else w)
+    with pytest.raises(ValueError, match="scale that is not finite"):
+        UvaEngramRowSource(spec, 1, weight, Pinned(scales), device=DEV, topology=HOST)
+    assert not gpu.events
+    source = uva.NativeUvaTable.from_fp8_e8m0(weight, Pinned(scales), DEV, topology=HOST)
     out = Accelerator(torch.empty((5, 1, 64), dtype=BF16))
-    source.finish(source.start(Accelerator(torch.tensor([[0], [1], [2], [3], [-1]]))), out)
+    source.gather_into(Accelerator(torch.tensor([[0], [1], [2], [3], [-1]])), out, oob_policy=1)
     got = host(out).view(torch.int16).squeeze(1)
     assert torch.equal(got[:4], ref.view(torch.int16))
     assert (got[0, :32] == 0).all() and (got[1, :32] == 0x7fc0).all() and (got[-1] == 0).all()
@@ -661,7 +897,36 @@ def test_activation_matrix(gpu, monkeypatch):
     assert routes(triton_uva_available=False)["embed_tokens"].reason == "ext_unavailable"
     with pytest.raises(RuntimeError, match="ext_unavailable"):
         routes(backend="native")
-    assert not uva.detect_uva_hardware_topology(device=DEV, host_probe=lambda **kw: HOST).uva_supported
+    assert not uva.detect_uva_hardware_topology(device=DEV, host_probe=lambda **kw: HOST,
+                                                triton_uva_available=False).uva_supported
+
+
+@pytest.mark.parametrize("backend, installed", [("auto", False), ("triton", True), ("triton", False)])
+def test_detect_plan_activate_triton(gpu, monkeypatch, backend, installed):
+    from vllm_pqx import qwen4_model as qm
+
+    if not installed:
+        monkeypatch.setitem(sys.modules, "pqx_ext.uva_gather", None)
+    options = dict(device=DEV, backend=backend, triton_uva_available=True)
+    topo = uva.detect_uva_hardware_topology(host_probe=lambda **kw: HOST, **options)
+    assert topo.uva_supported and topo.is_uma is False
+    plan = placement(topo)
+    routes = uva.resolve_tier_plan_activations(plan, topo, **options)
+    assert [a.runtime_backend for a in routes.values()] == ["triton_uva", "triton_uva", "staged"]
+    assert qm._planned_modes(plan, None, None, None) == ("host_ram", "streaming", "pinned_ram")
+    with pytest.raises(ValueError, match="requires device or pinned_host UVA"):
+        qm._planned_modes(placement(replace(topo, uva_supported=False)), None, None, None)
+    for flag in (True, None):
+        gpu.caps["is_uma"] = flag
+        denied = uva.detect_uva_hardware_topology(host_probe=lambda **kw: HOST, ext=gpu, **options)
+        assert denied.is_uma is flag and not denied.uva_supported
+        with pytest.raises(tp.PlacementError, match="UMA_PINNED_HOST_PROHIBITED"):
+            placement(denied)
+        if backend == "triton":
+            with pytest.raises(RuntimeError, match="uma_prohibited"):
+                uva.resolve_tier_plan_activations(plan, topo, ext=gpu, **options)
+    gpu.caps.update(is_uma=False, can_map_host_memory=0)
+    assert not uva.detect_uva_hardware_topology(host_probe=lambda **kw: HOST, ext=gpu, **options).uva_supported
 
 
 def test_qwen4_model_honors_plan_and_closes_both_bindings(gpu, monkeypatch, tmp_path):
@@ -702,6 +967,14 @@ def test_qwen4_model_honors_plan_and_closes_both_bindings(gpu, monkeypatch, tmp_
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch._C, "_host_emptyCache", lambda: None, raising=False)
     monkeypatch.setattr(m.ple.ngram_embedding, "_bind_companions", lambda parent, dev: None)
+    bind = ops.ensure_host_ram_uva_view
+
+    def check_topology(owner, *args, **kwargs):
+        if owner is m.embed_tokens and kwargs.get("freeze"):
+            assert kwargs.get("topology") is HOST
+        return bind(owner, *args, **kwargs)
+
+    monkeypatch.setattr(ops, "ensure_host_ram_uva_view", check_topology)
     m.load_weights([])
     assert m._pqx_embed_decision.mode == "host_ram" and m.ple.ngram_embedding.uva_backend == "native"
     assert all(a.runtime_backend == "native_uva" for a in m._pqx_activations.values())
@@ -740,14 +1013,15 @@ def test_full_graph_requires_device_reads(runtime, monkeypatch):
             dm.check_engine(cfg, HOST)
 
 
-def test_native_engram_capture_keeps_live_tp_hashes(gpu, runtime):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_native_engram_capture_keeps_live_tp_hashes(gpu, runtime, mixed):
     from vllm_pqx import dsv41
 
     runtime.module("vllm.distributed", get_tensor_model_parallel_rank=lambda: 1,
                    get_tensor_model_parallel_world_size=lambda: 2)
     runtime.module("vllm.compilation.breakable_cudagraph",
                    BreakableCUDAGraphCapture=NS(is_active=lambda: True),
-                   eager_break_during_capture=lambda fn: pytest.fail("native read requested a graph break"))
+                   eager_break_during_capture=lambda fn: fn if mixed else pytest.fail("native read requested a graph break"))
 
     class Base(torch.nn.Module):
         def __init__(self, prefix):
@@ -761,12 +1035,16 @@ def test_native_engram_capture_keeps_live_tp_hashes(gpu, runtime):
     scale = Pinned(torch.full((4, 1), 127, dtype=torch.uint8))
     source = UvaEngramRowSource(spec, 1, w, scale, device=DEV, topology=HOST)
     steps = dsv41.Steps()
-    layer = dsv41.tiered_engram(Base, {source.owner: source}, steps)(prefix="layers.1.engram")
+    sources = {source.owner: source}
+    if mixed:
+        sources["layers.2.engram.embed_tokens"] = NS(supports_cuda_graph=False)
+    layer = dsv41.tiered_engram(Base, sources, steps)(prefix="layers.1.engram")
     gpu.capturing = True
     steps.begin()
     layer.prepare_embeddings(Accelerator(torch.tensor([[1, 2, 0, 3], [0, 0, 2, -1]])))
     out = layer._ready_rows(2)
-    assert torch.equal(host(out), torch.tensor([[1, 4], [3, 0]], dtype=BF16)[..., None].expand_as(host(out)))
+    expected = [[0, 0], [0, 0]] if mixed else [[1, 4], [3, 0]]
+    assert torch.equal(host(out), torch.tensor(expected, dtype=BF16)[..., None].expand_as(host(out)))
     gpu.capturing = False
     source.close()
 

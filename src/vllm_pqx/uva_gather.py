@@ -1,5 +1,6 @@
 """Bind immutable pinned tables at load time. Stop graph replay before close()."""
 
+import logging
 import os
 import weakref
 from dataclasses import dataclass, replace
@@ -17,6 +18,8 @@ UVA_BACKEND_ENV = "PQX_UVA_BACKEND"
 ENGRAM_UVA_POLICY_ENV = "PQX_ENGRAM_UVA_POLICY"
 ENGRAM_UVA_MAX_BYTES_ENV = "PQX_ENGRAM_UVA_MAX_BYTES"
 TRITON_FALLBACK = ("ext_unavailable", "abi_mismatch")
+_TRITON_REASONS = (*TRITON_FALLBACK, "backend_disabled")
+logger = logging.getLogger(__name__)
 _FACTORIES = ("from_raw16", "from_fp8_e8m0", "from_fp8_rowscale")
 _FORWARDS = ("uva_embed_gather_fwd", "uva_fp8_e8m0_gather_dequant_fwd", "uva_fp8_rowscale_gather_dequant_fwd")
 
@@ -103,7 +106,8 @@ def _capturing_device(dev):
 def probe_uva_capability(device=None, *, ext=None, topology=None, backend=None) -> UvaCapability:
     if topology is not None and getattr(topology, "is_uma", None) is not False:
         return UvaCapability(False, False, "uma_prohibited", is_uma=getattr(topology, "is_uma", None))
-    if resolve_backend(backend) in ("staged", "triton"):
+    resolved = resolve_backend(backend)
+    if resolved == "staged":
         return UvaCapability(False, False, "backend_disabled")
     try:
         dev = _device(device)
@@ -114,11 +118,12 @@ def probe_uva_capability(device=None, *, ext=None, topology=None, backend=None) 
     try:
         ext = get_uva_gather_ext(required=True) if ext is None else _check_abi(ext)
         if ext is None:
-            return UvaCapability(False, False, "ext_unavailable", device_index=dev.index)
-    except _Incompatible:
-        return UvaCapability(False, False, "abi_mismatch", device_index=dev.index)
-    except Exception:
-        return UvaCapability(False, False, "ext_unavailable", device_index=dev.index)
+            raise ImportError("pqx_ext.uva_gather unavailable")
+    except Exception as exc:
+        reason = "abi_mismatch" if isinstance(exc, _Incompatible) else "ext_unavailable"
+        logger.warning("UVA %s on %s: %s", reason, dev, exc)
+        return UvaCapability(False, False, "backend_disabled" if resolved == "triton" else reason,
+                             device_index=dev.index)
     failed = UvaCapability(True, False, "capability_probe_failed", device_index=dev.index,
                            abi_version=UVA_GATHER_ABI_VERSION)
     try:
@@ -142,10 +147,13 @@ def probe_uva_capability(device=None, *, ext=None, topology=None, backend=None) 
         verdict = ext.validate_discrete_uva_topology(caps)
         if verdict is not None and verdict is not True:
             return replace(cap, reason="topology_validation_failed")
+        if resolved == "triton":
+            return replace(cap, reason="backend_disabled")
         return replace(cap, eligible=True, reason="eligible")
     except (KeyError, TypeError):
         return replace(failed, reason="invalid_capabilities")
-    except Exception:
+    except Exception as exc:
+        logger.warning("UVA capability probe failed on %s: %s", dev, exc)
         return failed
 
 
@@ -176,7 +184,10 @@ class _Binding:
         self.planes = tuple((t.detach(), t.untyped_storage()) for t in planes)
 
     def close(self, sync_device):
-        self.plan.close(sync_device=sync_device)
+        plan = self.plan
+        if plan is None:
+            return
+        plan.close(sync_device=sync_device)
         self.plan, self.planes = None, ()
 
     def finalize(self):
@@ -228,6 +239,7 @@ class NativeUvaTable:
         plan = bind(*planes, self.device.index, row_offset=row_offset, run_canary=run_canary)
         self._binding = _Binding(plan, planes)
         self._finalizer = weakref.finalize(self, self._binding.finalize)
+        logger.info("UVA backend=native reason=eligible device=%s codec=%s", self.device, codec)
 
     def _require_eager(self):
         if self._capturing(self.device):
@@ -284,7 +296,7 @@ class EngramUvaPolicy:
         raw = os.environ.get(ENGRAM_UVA_MAX_BYTES_ENV) if mode != "disabled" else None
         if raw is not None:
             require(raw.isascii() and raw.isdecimal(), f"{ENGRAM_UVA_MAX_BYTES_ENV} must be a non-negative integer")
-        return cls(mode, None if raw is None else int(raw))
+        return cls(mode, None if raw is None else int(raw), min_host_free_bytes=1 << 30)
 
     def refusal(self, table_bytes, host_free_bytes):
         if self.mode == "disabled":
@@ -302,7 +314,7 @@ class UvaTableActivation:
     table_kind: str
     tier_id: str
     planned_gather_mode: str
-    runtime_backend: Literal["resident_device", "native_uva", "triton_uva", "staged", "refused"]
+    runtime_backend: Literal["resident_device", "native_uva", "triton_uva", "staged"]
     reason: str
     capability: UvaCapability | None = None
 
@@ -350,25 +362,28 @@ def resolve_tier_plan_activations(plan: PlacementPlan, topology: HardwareTopolog
             cap = probe_uva_capability(device, topology=topology, ext=ext, backend=backend)
         if cap.eligible:
             return result("native_uva", cap.reason, cap)
-        if not engram and (backend == "triton" or backend == "auto" and cap.reason in TRITON_FALLBACK):
+        if not engram and backend in ("auto", "triton") and cap.reason in _TRITON_REASONS:
             if triton_uva_available is None:
                 triton_uva_available = _has_triton_mapper()
             if triton_uva_available:
                 return result("triton_uva", cap.reason, cap)
         if backend in ("native", "triton"):
-            reason = "triton_unavailable" if backend == "triton" else cap.reason
+            reason = "triton_unavailable" if cap.reason == "backend_disabled" else cap.reason
             raise RuntimeError(f"{a.name}: {UVA_BACKEND_ENV}={backend} unavailable: {reason}")
         return result("staged", cap.reason, cap)
 
     return {a.name: activate(a) for a in plan.assignments}
 
 
-def detect_uva_hardware_topology(*, device=None, ext=None, backend=None, **kwargs) -> HardwareTopology:
+def detect_uva_hardware_topology(*, device=None, ext=None, backend=None, triton_uva_available=None, **kwargs) -> HardwareTopology:
     h = detect_hardware_topology(device=device, **kwargs)
-    cap = probe_uva_capability(device, topology=h, ext=ext, backend=backend)
+    resolved = resolve_backend(backend)
+    cap = probe_uva_capability(device, topology=h, ext=ext, backend=resolved)
     uma = h.is_uma
     if cap.integrated == 1 or cap.is_uma is True:
         uma = True
     elif cap.reason == "uma_prohibited":
-        uma = None
-    return replace(h, uva_supported=h.uva_supported and cap.eligible, is_uma=uma)
+        uma = True if h.is_uma is True else None
+    triton_ok = (uma is False and resolved in ("auto", "triton") and cap.reason in _TRITON_REASONS
+                 and (triton_uva_available if triton_uva_available is not None else _has_triton_mapper()))
+    return replace(h, uva_supported=h.uva_supported and uma is False and (cap.eligible or triton_ok), is_uma=uma)

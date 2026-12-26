@@ -181,14 +181,17 @@ An absent or incompatible extension permits the Triton mapper. A failed hardware
 `native` and `triton` require their selected backend. `staged` disables zero-copy binding.
 The existing embedding operation reads raw 16-bit rows. PLE still decodes the packed rows on the device.
 Use `UvaFp8RowScaleTable` for FP8 rows with FP32 row scales.
-Bind before capture. Stop replay before close. A failed native fence retains the pinned storage for retry.
+Bind before capture. The model owner must stop replay and call `model.close()`.
+A failed native fence retains the pinned storage for retry.
 
 Keep `PQX_ENGRAM_UVA_POLICY=disabled` until P2-1 closes.
 The default uses the file reader with pinned staging slabs on NVMe or RDMA.
 Only `pinned_host_uva` opts into native E4M3 and UE8M0 reads.
 Set `PQX_ENGRAM_UVA_MAX_BYTES` to limit each table in bytes.
-The loader checks the combined rounded allocations against free host RAM and refuses ring tables, UMA and unknown memory.
-A dummy hash of `-1` returns a zero row.
+Use TP=1. The loader reserves 1 GiB after rounding each pinned allocation, including an explicit `host_ram` token table.
+It refuses ring tables, UMA, unknown memory and scale byte 255.
+A dummy hash of `-1` returns a zero row. Other invalid IDs also return zeros and increment a device counter.
+After all readers finish, call `source.read_oob_count(reset=True)` outside capture to read and clear the count.
 
 ## Phase 2 one-sided InfiniBand and RoCE reads
 
