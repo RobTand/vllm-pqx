@@ -440,14 +440,21 @@ def mount_id(fd) -> int:
 
 def _physical_devices(sysfs, source):
     """The devices below a block device: every member of a btrfs file system, and every slave of a mapped device."""
+    if not source.startswith("/dev/"):
+        return []
+    blocks = Path(sysfs, "class/block")
     name = os.path.basename(os.path.realpath(source))
-    pool = next((d.parent for d in Path(sysfs, "fs/btrfs").glob(f"*/devices/{name}")), None)
-    todo, leaves = [Path(sysfs, "class/block", n.name) for n in pool.iterdir()] if pool else [Path(sysfs, "class/block", name)], []
+    pool = next((d for d in Path(sysfs, "fs/btrfs").glob("*/devices") if (d / name).exists()), None)
+    todo, leaves = [n.name for n in pool.iterdir()] if pool else [name], []
     while todo:
-        block = todo.pop()
-        slaves = [Path(sysfs, "class/block", s.name) for s in (block / "slaves").glob("*")]
-        todo += slaves
-        leaves += [] if slaves else [os.path.realpath(block)]
+        block = blocks / todo.pop()
+        if not block.is_dir():
+            return []
+        slaves = [s.name for s in (block / "slaves").glob("*")]
+        if slaves:
+            todo.extend(slaves)
+        else:
+            leaves.append(os.path.realpath(block))
     return leaves
 
 
@@ -469,7 +476,8 @@ def storage_of(target, *, mountinfo="/proc/self/mountinfo", sysfs="/sys") -> Sto
     elif fstype in ("tmpfs", "ramfs"):
         kind = "ram"
     else:
-        kind = "nvme" if all("/nvme" in d for d in _physical_devices(sysfs, source)) else "disk"
+        devices = _physical_devices(sysfs, source)
+        kind = "nvme" if devices and all("/nvme" in d for d in devices) else "disk"
     return Storage(kind, f[4], fstype, source, "ro" in f[5].split(",") or "ro" in opts.split(","))
 
 
@@ -742,6 +750,7 @@ class RdmaRowSource:
     def __init__(self, endpoint: RdmaEndpoint | None, *, transport=None, attested_identity=None):
         self.endpoint, self.transport, self._attested = endpoint, transport, attested_identity
         self._fd = self._inner = self._bound_id = self._gathers = None
+        self._resources = self._finalizer = None
         if transport is not None:
             self._gathers = _Gathers(transport.wait)
             self._own(None, None, self._gathers, transport)

@@ -62,10 +62,31 @@ def test_storage_kind_comes_from_the_mount_table(tmp_path, monkeypatch):
     assert {kind("ext4", "rw", source=f"/dev/{d}").kind for d in ("dm-4", "dm-6")} == {"disk"}  # One slow member decides.
     assert kind("btrfs", "rw", source="/dev/nvme0n1p2").kind == "nvme"  # Every member of the pool is NVMe.
     assert kind("btrfs", "rw", source="/dev/nvme1n1").kind == "disk"
+    for folder in ("fs/btrfs/a/devices", "class/block/dm-3/slaves"):
+        missing = sysfs / folder / "nvme9n1"
+        missing.symlink_to(sysfs / "class/block/nvme9n1")
+        assert kind("btrfs", "rw", source="/dev/nvme0n1p2").kind == "disk"
+        missing.unlink()
     assert kind("nfs4", "ro,proto=rdma").read_only and kind("ext4", "rw", ro="ro").read_only
     table.write_text("")
     with pytest.raises(ValueError, match="mount 36 is not in the mount table"):
         tiering.storage_of(tmp_path, mountinfo=table)
+
+
+@pytest.mark.parametrize("fstype,source", [
+    ("zfs", "nvmepool"), ("zfs", "tank/nvme"), ("virtiofs", "nvme-models"),
+    ("fuse.sshfs", "host:/srv/nvme"), ("ext4", "/dev/mapper/nvme_vg-models"),
+])
+def test_nvme_requires_a_block_device(tmp_path, monkeypatch, fstype, source):
+    table = tmp_path / "mountinfo"
+    table.write_text(f"36 35 0:77 / /m rw - {fstype} {source} rw\n")
+    monkeypatch.setattr(tiering, "mount_id", lambda fd: 36)
+    classify = tiering.storage_of
+    monkeypatch.setattr(tiering, "storage_of", lambda fd: classify(fd, mountinfo=table, sysfs=tmp_path))
+    with table.open() as file:
+        assert tiering.storage_of(file.fileno()).kind == "disk"
+        with pytest.raises(ValueError, match="tier nvme is required, but the file is served by disk"):
+            tiering.require_tier(file.fileno(), "nvme", "table")
 
 
 def test_the_mount_of_an_open_file_is_read_from_the_kernel():
@@ -134,6 +155,12 @@ def test_rdma_is_proved_on_the_serving_descriptor(tmp_path, monkeypatch):
         monkeypatch.setattr(fcntl, "fcntl", set_flags)
         with pytest.raises(ValueError, match="empty file"):
             tiering.prove_rdma(file.fileno())
+
+
+def test_rdma_source_without_transport_can_close_twice():
+    source = tiering.RdmaRowSource(tiering.RdmaEndpoint("r", "rdma://r", 0))
+    source.close()
+    source.close()
 
 
 def test_unknown_gather_handles_are_refused(tmp_path):
