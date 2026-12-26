@@ -10,7 +10,7 @@ import torch
 
 from vllm_pqx import tiering
 from _checkpoint import configured, dense, write
-from test_release import seal
+from test_release import record_hashes, seal
 from test_row_tables import bf16, opened
 
 GB = 1 << 30
@@ -179,6 +179,23 @@ def pinned(tmp_path, runtime, monkeypatch):
 
     s.choose = choose
     return s
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+def test_streamed_embed_hashes_each_copy_once(pinned, tmp_path, monkeypatch, mirror):
+    shard = next(pinned.root.glob("*.safetensors"))
+    expected = [shard.stat().st_ino]
+    if mirror:
+        copy = tmp_path / shard.name
+        copy.write_bytes(shard.read_bytes())
+        monkeypatch.setenv(tiering.NVME_ROOT_ENV, str(tmp_path))
+        expected.append(copy.stat().st_ino)
+    hashed = record_hashes(monkeypatch)
+    cfg, method = pinned.choose("nvme")
+    cfg.release.close()
+    assert hashed == expected
+    assert torch.equal(method.embedding(None, torch.arange(len(pinned.data))), pinned.data)
+    method.table.close()
 
 
 def test_explicit_embed_tiers(pinned, tmp_path, monkeypatch):

@@ -5,6 +5,7 @@ order, and decode() turns packed rows into values. No call here may run inside a
 """
 
 import io
+import os
 import struct
 import threading
 import weakref
@@ -14,10 +15,10 @@ from os import O_CLOEXEC, O_RDONLY, close, fstat, open as open_fd
 
 import torch
 
-from .release import hash_fd, identity, pread_exact
+from .release import VerifiedFile, hash_fd, identity, pread_exact
 from .ring import _decode, validate_ple_sidecar_header
 from .spec_ext import MAX_SAFETENSORS_HEADER_BYTES, WIRE_WIDTH, read_header, require
-from .tiering import _pinned_alloc_bytes, fadvise, require_tier, run_all, settle, submit
+from .tiering import NVME_ROOT_ENV, RDMA_ROOT_ENV, _pinned_alloc_bytes, fadvise, require_tier, run_all, settle, submit
 
 PAGE = 4096
 E8M0_GROUP = 32
@@ -70,31 +71,46 @@ class TableSpec:
         require(not bool(bad.any()), f"{self.owner}: a row has a scale that is not finite")
 
 
-class OpenTable:
-    """One descriptor from header to last row. The digest covers the same buffer that the header parser reads. tier names
-    the storage that must serve this descriptor; rdma also proves its transport."""
+def table_source(release, name, tier):
+    """A mirror or a raw table needs its own digest check. Otherwise keep the verified file open."""
+    mirror = os.environ.get(RDMA_ROOT_ENV if tier == "rdma" else NVME_ROOT_ENV)
+    if not mirror and name in release.verified:
+        return release.open_verified(name)
+    return os.path.join(mirror or release.root, name)
 
-    def __init__(self, path, spec: TableSpec, sha256: str, tier: str):
-        require(isinstance(sha256, str) and len(sha256) == 64, f"{spec.owner}: a trusted sha256 is required")
-        self.spec, self.sha256, self.fd = spec, sha256.lower(), open_fd(path, O_RDONLY | O_CLOEXEC)
-        self.close = weakref.finalize(self, close, self.fd)
+
+class OpenTable:
+    """One descriptor from verification to last row. Check the storage tier even if the release verified the bytes."""
+
+    def __init__(self, source: str | os.PathLike | VerifiedFile, spec: TableSpec, sha256: str, tier: str):
+        verified = type(source) is VerifiedFile
+        self.fd = source.take_fd() if verified else open_fd(source, O_RDONLY | O_CLOEXEC)
         try:
+            require(isinstance(sha256, str) and len(sha256) == 64, f"{spec.owner}: a trusted sha256 is required")
+            self.spec, self.sha256 = spec, sha256.lower()
+            mismatch = f"{spec.owner}: file sha256 differs from the trusted digest"
+            if verified:
+                require(source.sha256 == self.sha256, mismatch)
             self.transport = require_tier(self.fd, tier, spec.owner)
             self.identity = identity(self.fd)
+            if verified:
+                require(self.identity == source.identity, f"{spec.owner}: file changed after its digest was verified")
             size, prefix = self.identity[2], pread_exact(self.fd, 8)
             n, = struct.unpack("<Q", prefix)
             require(0 < n <= min(MAX_SAFETENSORS_HEADER_BYTES, size - 8), f"{spec.owner}: invalid header length")
             head = prefix + pread_exact(self.fd, n, 8)
             self.offsets, companions = self._layout(*read_header(io.BytesIO(head), size, WIRE_WIDTH | {"F8_E8M0": 1}))
-            require(hash_fd(self.fd, size, head) == self.sha256, f"{spec.owner}: file sha256 differs from the trusted digest")
+            if not verified:
+                require(hash_fd(self.fd, size, head) == self.sha256, mismatch)
             self.companions = {name: pread_exact(self.fd, length, at) for name, (at, length) in companions.items()}
             fadvise(self.fd, 0, 0, "POSIX_FADV_RANDOM")
             for name, want in spec.companions.items():
                 got = struct.unpack(f"<{len(self.companions[name]) // 8}q", self.companions[name])
                 require(got == tuple(want), f"{spec.owner}: {name} differs from the config-derived values")
             self.check()
+            self.close = weakref.finalize(self, close, self.fd)
         except BaseException:
-            self.close()
+            close(self.fd)
             raise
 
     def _layout(self, metadata, tensors, base):
