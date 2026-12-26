@@ -5,19 +5,20 @@ order, and decode() turns packed rows into values. No call here may run inside a
 """
 
 import io
+import os
 import struct
 import threading
 import weakref
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from os import O_CLOEXEC, O_RDONLY, close, fstat, open as open_fd
+from os import O_CLOEXEC, O_RDONLY, close, open as open_fd
 
 import torch
 
-from .release import hash_fd, identity, pread_exact
+from .release import VerifiedFile, hash_fd, identity, pread_exact
 from .ring import _decode, validate_ple_sidecar_header
 from .spec_ext import MAX_SAFETENSORS_HEADER_BYTES, WIRE_WIDTH, read_header, require
-from .tiering import _pinned_alloc_bytes, fadvise, require_tier, run_all, settle, submit
+from .tiering import (NVME_ROOT_ENV, RDMA_ROOT_ENV, _ReaderPool, _inverse_capacity, _pinned_alloc_bytes,
+                      fadvise, require_tier, run_all, settle, submit)
 
 PAGE = 4096
 E8M0_GROUP = 32
@@ -70,31 +71,50 @@ class TableSpec:
         require(not bool(bad.any()), f"{self.owner}: a row has a scale that is not finite")
 
 
-class OpenTable:
-    """One descriptor from header to last row. The digest covers the same buffer that the header parser reads. tier names
-    the storage that must serve this descriptor; rdma also proves its transport."""
+def table_source(release, name, tier):
+    """A mirror or a raw table needs its own digest check. Otherwise keep the verified file open."""
+    mirror = os.environ.get(RDMA_ROOT_ENV if tier == "rdma" else NVME_ROOT_ENV)
+    if not mirror and name in release.verified:
+        return release.open_verified(name)
+    return os.path.join(mirror or release.root, name)
 
-    def __init__(self, path, spec: TableSpec, sha256: str, tier: str):
-        require(isinstance(sha256, str) and len(sha256) == 64, f"{spec.owner}: a trusted sha256 is required")
-        self.spec, self.sha256, self.fd = spec, sha256.lower(), open_fd(path, O_RDONLY | O_CLOEXEC)
-        self.close = weakref.finalize(self, close, self.fd)
+
+class OpenTable:
+    """One descriptor from verification to last row. Check the storage tier even if the release verified the bytes."""
+
+    def __init__(self, source: str | os.PathLike | VerifiedFile = None, spec: TableSpec = None,
+                 sha256: str = None, tier: str = None, *, path=None):
+        if source is None:  # Older callers pass the path by keyword.
+            source, path = path, None
+        verified = type(source) is VerifiedFile
+        self.fd = source.take_fd() if verified else open_fd(source, O_RDONLY | O_CLOEXEC)
         try:
+            require(path is None, "specify only one table source")
+            require(isinstance(sha256, str) and len(sha256) == 64, f"{spec.owner}: a trusted sha256 is required")
+            self.spec, self.sha256 = spec, sha256.lower()
+            mismatch = f"{spec.owner}: file sha256 differs from the trusted digest"
+            if verified:
+                require(source.sha256 == self.sha256, mismatch)
             self.transport = require_tier(self.fd, tier, spec.owner)
             self.identity = identity(self.fd)
+            if verified:
+                require(self.identity == source.identity, f"{spec.owner}: file changed after its digest was verified")
             size, prefix = self.identity[2], pread_exact(self.fd, 8)
             n, = struct.unpack("<Q", prefix)
             require(0 < n <= min(MAX_SAFETENSORS_HEADER_BYTES, size - 8), f"{spec.owner}: invalid header length")
             head = prefix + pread_exact(self.fd, n, 8)
             self.offsets, companions = self._layout(*read_header(io.BytesIO(head), size, WIRE_WIDTH | {"F8_E8M0": 1}))
-            require(hash_fd(self.fd, size, head) == self.sha256, f"{spec.owner}: file sha256 differs from the trusted digest")
+            if not verified:
+                require(hash_fd(self.fd, size, head) == self.sha256, mismatch)
             self.companions = {name: pread_exact(self.fd, length, at) for name, (at, length) in companions.items()}
             fadvise(self.fd, 0, 0, "POSIX_FADV_RANDOM")
             for name, want in spec.companions.items():
                 got = struct.unpack(f"<{len(self.companions[name]) // 8}q", self.companions[name])
                 require(got == tuple(want), f"{spec.owner}: {name} differs from the config-derived values")
             self.check()
+            self.close = weakref.finalize(self, close, self.fd)
         except BaseException:
-            self.close()
+            close(self.fd)
             raise
 
     def _layout(self, metadata, tensors, base):
@@ -138,6 +158,7 @@ class _Io:
     def __init__(self, table, slabs, ext, inline_rows):
         self.table, self.slabs, self.ext, self.inline, self.pool = table, slabs, ext, inline_rows, None
         self.lock, self.op, self.events, self.closed, self.retired = threading.RLock(), None, [None] * len(slabs), False, False
+        self.inverses = [None] * len(slabs)
 
     def launch(self, op, chunk, slab, ids):
         self.sync(slab)
@@ -149,7 +170,7 @@ class _Io:
             if self.ext is not None:
                 handles.append(self.ext.ngram_gather_start_cpu(self.table.fd, offset, width, ids, 0, self.table.spec.rows, dst, **inline))
             else:
-                self.pool = self.pool or ThreadPoolExecutor(8, thread_name_prefix="row-table")
+                self.pool = self.pool or _ReaderPool(8, "row-table")
                 view, rows = memoryview(dst.numpy()).cast("B"), ids.tolist()
                 for k in range(min(8, len(rows))):
                     handles.append(submit(self.pool, self._read, view, rows, k, offset, width))
@@ -157,6 +178,8 @@ class _Io:
 
     def _read(self, view, rows, k, offset, width):
         for i in range(k, len(rows), 8):
+            if self.closed:
+                return
             view[i * width:(i + 1) * width] = pread_exact(self.table.fd, width, offset + rows[i] * width)
 
     def land(self, op):
@@ -184,9 +207,24 @@ class _Io:
                 raise
 
     def sync(self, slab):
-        if self.events[slab] is not None:
-            self.events[slab].synchronize()
+        event = self.events[slab]
+        if event is not None:
+            query = getattr(event, "query", None)
+            if query is None or not query():
+                event.synchronize()
             self.events[slab] = None
+
+    def stage_inverse(self, slab, inverse):
+        """The last slab owns the pinned row indices until its copy event completes."""
+        self.sync(slab)
+        n, buf = len(inverse), self.inverses[slab]
+        if buf is None or buf.numel() < n:
+            with torch.inference_mode(False):
+                buf = torch.empty(_inverse_capacity(n), dtype=torch.int64, device="cpu", pin_memory=True)
+            self.inverses[slab] = buf
+        dst = buf[:n]
+        dst.copy_(inverse)
+        return dst
 
     def drain(self):
         """End the read in flight. The table stays busy until all of it has ended."""
@@ -202,26 +240,37 @@ class _Io:
             raise errors[0]
 
     def retire(self):
-        self.retired, self.closed = True, True
-        _RETIRED.append(self)
+        if not self.retired:
+            # Keep the row IDs with the slabs even after drain clears the active operation.
+            self.retired_op, self.retired, self.closed = self.op, True, True
+            _RETIRED.append(self)
 
     def close(self):
         with self.lock:
             if self.closed:
                 return
             self.closed = True
-            try:
-                run_all([self.drain, *(lambda s=slab: self.sync(s) for slab in range(len(self.slabs))),
-                         lambda: self.pool and self.pool.shutdown(wait=False)])  # Every read has ended. See FdPreadRowSource.close.
-            finally:
-                if any(self.events):
-                    self.retire()
-                elif not self.retired:
-                    self.table.close()
+            if self.pool and self.op:
+                jobs = (job for *_, handles in self.op.flights for job in handles)
+                if self.pool.defer(jobs, self._release):
+                    return
+            run_all([self.drain, self._release])
+
+    def _release(self):
+        self.op = None
+        try:
+            run_all([*(lambda s=slab: self.sync(s) for slab in range(len(self.slabs))),
+                     lambda: self.pool and self.pool.shutdown(wait=False)])
+        finally:
+            if any(self.events):
+                self.retire()
+            elif not self.retired:
+                self.table.close()
 
 
 class RowTable:
-    """Double-buffered reads of one table. budget_bytes bounds both slabs together. page_cache_bytes bounds the file
+    """Double-buffered reads of one table. budget_bytes bounds the row planes in both slabs. CUDA also stages the
+    inverse indices for each slab on demand. page_cache_bytes bounds the file
     pages that reads leave behind, because on UMA they are device memory. A drop after each gather would cost more than
     the small gather of a decode step. A read of at most inline_rows rows runs on the calling thread: use it for a table
     whose read no other work hides, because waking the reader pool costs more than such a read."""
@@ -229,6 +278,7 @@ class RowTable:
     def __init__(self, table: OpenTable, *, device="cpu", budget_bytes=8 << 20, page_cache_bytes=64 << 20, ext=None,
                  inline_rows=0, capturing=None):
         self.spec, self.device = table.spec, torch.device(device)
+        require(inline_rows >= 0, f"{self.spec.owner}: inline_rows must be nonnegative")
         self.chunk = budget_bytes // (2 * self.spec.row_bytes)
         require(self.chunk >= 1, f"{self.spec.owner}: budget {budget_bytes} B is below two rows")
         pin = self.device.type == "cuda"
@@ -301,9 +351,11 @@ class RowTable:
             try:
                 direct = op.inverse is None and out is not None
                 rows = out if direct else torch.empty((len(op.ids), s.row_bytes), dtype=torch.uint8, device=self.device)
+                inverse = None
                 while op.flights:
                     chunk, slab = io.land(op)
-                    if op.launched == op.nbytes and len(op.flights) == 1:
+                    last = op.launched == op.nbytes and len(op.flights) == 1
+                    if last:
                         io.table.check()
                     part, at = len(self._ids(op, chunk)), 0
                     s.check_scales(io.slabs[slab], part)
@@ -312,6 +364,8 @@ class RowTable:
                             width = plane.size(1)
                             rows[chunk * self.chunk:chunk * self.chunk + part, at:at + width].copy_(plane[:part], non_blocking=True)
                             at += width
+                        if last and op.inverse is not None and self.device.type == "cuda":
+                            inverse = io.stage_inverse(slab, op.inverse).to(self.device, non_blocking=True)
                     finally:
                         io.fence(slab, self.device)  # Also after a failed copy: an earlier one may still run.
                     op.flights.pop(0)
@@ -328,7 +382,8 @@ class RowTable:
                 self._pages = 0
             if op.inverse is None:
                 return rows
-            inverse = op.inverse.to(self.device)
+            if inverse is None:
+                inverse = op.inverse.to(self.device)
             return rows.index_select(0, inverse) if out is None else torch.index_select(rows, 0, inverse, out=out)
 
     def cancel(self, op: ReadOp):
@@ -352,21 +407,10 @@ class RowTable:
 
     @property
     def staging_bytes(self):
-        """Host memory of the slabs. PyTorch rounds each pinned one up to a power of two."""
-        return sum(_pinned_alloc_bytes(p.numel()) if p.is_pinned() else p.numel() for slab in self._io.slabs for p in slab)
+        """Host memory for row planes and inverse indices, including pinned allocation rounding."""
+        return sum(_pinned_alloc_bytes(b.nbytes) if b.is_pinned() else b.nbytes
+                   for buffers in (*self._io.slabs, self._io.inverses) for b in buffers if b is not None)
 
     def close(self):
         self._finalizer.detach()
         self._io.close()
-
-
-def start_all(tables, ids):
-    """Launch every table's reads together, at the start of a step. If one launch fails, cancel the others."""
-    ops = {}
-    try:
-        for name, rows in ids.items():
-            ops[name] = tables[name].start(rows)
-    except BaseException:
-        run_all([lambda n=name: tables[n].cancel(ops[n]) for name in ops])
-        raise
-    return ops

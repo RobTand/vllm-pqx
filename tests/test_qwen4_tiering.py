@@ -187,7 +187,6 @@ def test_uma_and_discrete_ple_placement(tmp_path):
     with pytest.raises(ValueError, match="power-of-2 slab"):
         tiering.select_ple_placement(host_26g, ple_bytes=k8_bytes, kv_bytes=2 * GB, ple_source="pinned_ram")
 
-    # A 64 GiB discrete host (e.g. celestia with 60 GiB free) cleanly admits BOTH K4 (16 GiB) and K8 (32 GiB).
     host_64g = topo(False, 3 * GB, 60 * GB, device_total_bytes=16 * GB, nvme_roots=(Path("/nvme0"),))
     assert tiering.select_ple_placement(host_64g, ple_bytes=k4_bytes, kv_bytes=2 * GB).active_transport == "pinned_host"
     assert tiering.select_ple_placement(host_64g, ple_bytes=k8_bytes, kv_bytes=2 * GB).active_transport == "pinned_host"

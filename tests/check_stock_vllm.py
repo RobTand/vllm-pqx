@@ -410,7 +410,8 @@ def parent(config_path, out):
         from vllm_pqx.kv_store import PinnedKVWorker
 
         assert list(inspect.signature(PinnedKVWorker.submit_io).parameters) == list(inspect.signature(ThreadPoolFSWorker.submit_io).parameters)
-        pages, store = torch.randint(0, 256, (4, 8192), dtype=torch.uint8), base / "kv"
+        pages = torch.randint(0, 256, (4, 8192), dtype=torch.uint8, generator=torch.Generator().manual_seed(1))
+        store = base / "kv"
         want = pages.clone()
         worker = PinnedKVWorker(SimpleNamespace(), 1, None, SimpleNamespace(tensors=[SimpleNamespace(tensor=pages)]), str(store), {"min_free_bytes": 0})
         ready, block = SimpleNamespace(synchronize=lambda: None), lambda name, row: (str(store / name), [FileOp(pages[row].data_ptr(), 8192, 0)])
@@ -419,24 +420,34 @@ def parent(config_path, out):
                 transfer.result(30)
         assert torch.equal(pages[2:], want[:2])
         worker._pool.shutdown()
-        worker._pool, real = type(worker._pool)(4), threading.Thread.start
-        started = []
+        worker._pool, real = type(worker._pool)(4, thread_name_prefix="kv-check"), threading.Thread.start
+        entered, drain = threading.Event(), threading.Event()
+
+        def hold_first():
+            entered.set()
+            assert drain.wait(30)
 
         def start(thread):
-            started.append(thread)
-            if len(started) > 1:
+            if thread.name == "kv-check_1":
+                assert entered.wait(30)
                 raise RuntimeError("can't start new thread")
             real(thread)
 
+        # Keep the first thread busy until submit has cancelled the queued transfer.
+        ready.synchronize = hold_first
+        worker._end = lambda pending: drain.set() or PinnedKVWorker._end(pending)
         threading.Thread.start = start
         try:
             worker.submit_io([block("0.bin", 3), block("1.bin", 2)], False, ready)
             raise AssertionError("the second submit found a thread")
         except RuntimeError as error:
             assert "can't start new thread" in str(error)
+            assert torch.equal(pages[3], want[0])
         finally:
             threading.Thread.start = real
-        worker.shutdown()
+            drain.set()
+            worker.shutdown()
+        assert torch.equal(pages[2], want[0])
         return {"direct_io": bool(worker.direct), "row_of_the_first_file": torch.equal(pages[3], want[0])}
 
     @check

@@ -1,10 +1,12 @@
 """File-backed row tables: identity, exact reads, stale handles, cancellation, chunking and decode."""
 
+import gc
 import hashlib
 import json
 import os
 import struct
 import threading
+import weakref
 from types import SimpleNamespace as NS
 
 import numpy as np
@@ -12,8 +14,10 @@ import pytest
 import torch
 
 import _oracle
+import _checkpoint
 from _dsv41 import ring_dequant
-from vllm_pqx import dsv41_tables, row_tables as rt, tiering
+from test_release import load, record_hashes, seal
+from vllm_pqx import dsv41_model, dsv41_tables, release, row_tables as rt, tiering
 
 DTYPE = {"BF16": 2, "F8_E4M3": 1, "F8_E8M0": 1, "I16": 2, "F16": 2, "I64": 8}
 
@@ -110,7 +114,9 @@ def test_two_plane_rows_are_exact_in_caller_order(tmp_path, ext, budget):
     address = fixed.data_ptr()
     table.finish(table.start(ids.flip(0)), out=fixed)
     assert fixed.data_ptr() == address and torch.equal(fixed, packed.view(40, 3, -1).flip(0).reshape(120, -1))
-    assert table.finish(table.start(ids[:0])).shape == (0, spec.row_bytes)
+    empty = table.start(ids[:0])
+    assert empty.inverse is None and not empty.flights
+    assert torch.equal(table.finish(empty), packed[:0])
     table.close()
 
 
@@ -304,7 +310,8 @@ def test_a_read_that_a_failed_submit_left_in_the_queue_never_runs(tmp_path, monk
     table.close()
 
 
-def test_an_interrupted_wait_retires_the_table(tmp_path):
+@pytest.mark.parametrize("during", ("finish", "close"))
+def test_an_interrupted_wait_retires_the_table(tmp_path, during):
     """After an interrupt nobody knows if the last read has ended, so its memory is never used again."""
     path, sha, spec, *_ = raw_engram(tmp_path)
     native = Native()
@@ -312,12 +319,14 @@ def test_an_interrupted_wait_retires_the_table(tmp_path):
     op, fd = table.start(torch.arange(4)), table._io.table.fd
     native.ngram_gather_wait_cpu = lambda key: (_ for _ in ()).throw(KeyboardInterrupt)
     with pytest.raises(KeyboardInterrupt):
-        table.finish(op)
+        table.finish(op) if during == "finish" else table.close()
     with pytest.raises(ValueError, match="closed"):
         table.start(torch.arange(4))
-    assert table._io in rt._RETIRED
+    assert table._io in rt._RETIRED and table._io.retired_op is op
     table.close()
     os.fstat(fd)  # A late read still finds its own file behind the descriptor.
+    for job in native.jobs.values():
+        job.join()
     rt._RETIRED.remove(table._io)
 
 
@@ -337,7 +346,7 @@ def test_pageable_inverse_transfer_blocks(tmp_path, monkeypatch):
     table.close()
 
 
-def test_sync_before_slab_reuse(tmp_path, monkeypatch):
+def test_sync_before_slab_reuse_cpu(tmp_path, monkeypatch):
     path, sha, spec, data = bf16(tmp_path)
     native, trace = Native(), []
     table = opened(path, spec, sha, ext=native, budget_bytes=2 * spec.row_bytes)
@@ -369,6 +378,284 @@ def test_a_failed_copy_is_fenced_before_the_slab_is_free(tmp_path, monkeypatch):
     with pytest.raises(TypeError):
         table.finish(op)
     assert fenced == [(0, True)] and table._io.op is None
+
+
+def test_cpu_inverse_needs_no_pinned_memory(tmp_path, monkeypatch):
+    path, sha, spec, data = bf16(tmp_path)
+    empty, copies = torch.empty, []
+
+    def allocate(*args, **kwargs):
+        assert not kwargs.get("pin_memory")
+        return empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", allocate)
+    with pytest.raises(ValueError, match="inline_rows"):
+        opened(path, spec, sha, inline_rows=-1)
+    table = opened(path, spec, sha, device="cpu", ext=Native(), budget_bytes=8 * spec.row_bytes)
+    ids = torch.tensor([5, 2, 5])
+    op = table.start(ids)
+    transfer = op.inverse.to
+
+    def copy(device, non_blocking=False):
+        copies.append((device, non_blocking))
+        return transfer(device, non_blocking=non_blocking)
+
+    monkeypatch.setattr(op.inverse, "to", copy)
+    assert torch.equal(table.decode(table.finish(op)), data[ids])
+    assert copies == [(torch.device("cpu"), False)]
+    assert table._io.inverses == [None, None] and table.staging_bytes == 8 * spec.row_bytes
+    table.close()
+
+
+@pytest.fixture
+def cuda(tmp_path, monkeypatch):
+    """Use CPU storage for CUDA copies. The trace and the pin registry keep no buffer alive."""
+    path, sha, spec, data = bf16(tmp_path)
+    target = torch.device("cuda:1")
+    empty, tensor, to = torch.empty, torch.tensor, torch.Tensor.to
+    trace, planes, pinned = [], [], weakref.WeakValueDictionary()
+    stream = NS(trace=trace, data=data, count=0, fail=None)
+
+    def allocate(size, *, device=None, pin_memory=False, **kwargs):
+        if pin_memory:
+            assert device == "cpu"
+            if kwargs["dtype"] == torch.int64:
+                trace.append(("allocate", size))
+                if stream.fail == "allocate":
+                    raise MemoryError
+        buf = empty(size, device="cpu" if device == target else device, **kwargs)
+        if pin_memory:
+            pinned[buf.data_ptr()] = buf
+            if buf.dtype == torch.uint8:
+                planes.append(buf.data_ptr())
+        return buf
+
+    def transfer(src, *args, **kwargs):
+        if not args or args[0] != target:
+            return to(src, *args, **kwargs)
+        assert src.is_pinned() and src.dtype == torch.int64 and kwargs["non_blocking"] is True
+        trace.append(("copy", src.data_ptr(), len(src)))
+        if stream.fail == "copy":
+            raise RuntimeError("inverse copy")
+        return src.clone()
+
+    class Reads(Native):
+        def ngram_gather_start_cpu(self, fd, base, width, ids, first, rows, out, **kwargs):
+            if len(ids):
+                trace.append(("read", planes.index(out.data_ptr())))
+            return super().ngram_gather_start_cpu(fd, base, width, ids, first, rows, out, **kwargs)
+
+    class Event:
+        done = False
+
+        def __init__(self):
+            self.number = stream.count
+            stream.count += 1
+            trace.append(("record", self.number))
+            if stream.fail == "record":
+                raise KeyboardInterrupt
+
+        def query(self):
+            trace.append(("query", self.number))
+            return self.done
+
+        def synchronize(self):
+            trace.append(("sync", self.number))
+
+    def current_stream(device):
+        assert device == target
+        return stream
+
+    def open_table(inline_rows=0):
+        with monkeypatch.context() as patch:
+            patch.setattr(torch, "tensor", lambda *a, device=None, **kw: tensor(*a, device="cpu" if device == target else device, **kw))
+            return opened(path, spec, sha, device=target, ext=Reads(), capturing=lambda: False,
+                          budget_bytes=8 * spec.row_bytes, inline_rows=inline_rows)
+
+    monkeypatch.setattr(torch, "empty", allocate)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda t: t.data_ptr() in pinned)
+    monkeypatch.setattr(torch.Tensor, "to", transfer)
+    monkeypatch.setattr(torch.cuda, "current_stream", current_stream)
+    stream.record_event, stream.open = Event, open_table
+    return stream
+
+
+def test_sync_before_slab_reuse_cuda(cuda, monkeypatch):
+    table = cuda.open()
+
+    def fence(io, slab, device):
+        io.events[slab] = NS(synchronize=lambda: cuda.trace.append(("sync", slab)))
+
+    monkeypatch.setattr(rt._Io, "fence", fence)
+    ids = torch.arange(16).flip(0)
+    assert torch.equal(table.decode(table.finish(table.start(ids))), cuda.data[ids])
+    assert cuda.trace[:6] == [("read", 0), ("read", 1), ("sync", 0), ("read", 0), ("sync", 1), ("read", 1)]
+    table.close()
+
+
+def test_inverse_reuses_the_last_slabs_buffer_and_event(cuda):
+    table = cuda.open(inline_rows=1)
+    io, initial = table._io, table.staging_bytes
+    single = torch.tensor([2])
+    for ids in (single[:0], single):
+        assert torch.equal(table.decode(table.finish(table.start(ids))), cuda.data[ids])
+    assert io.inverses == [None, None] and table.staging_bytes == initial
+    io.events[0].done = True
+    cuda.trace.clear()
+    for step, ids in enumerate((torch.tensor([3, 1, 3]), torch.arange(512) % 4, torch.tensor([1, 0]))):
+        op = table.start(ids)
+        assert io.events[0] is None and not op.inverse.is_pinned()
+        out = torch.empty((len(ids), table.spec.row_bytes), dtype=torch.uint8)
+        assert table.finish(op, out=out) is out and torch.equal(table.decode(out), cuda.data[ids])
+        if not step:
+            buf = io.inverses[0]
+            assert buf.is_pinned() and buf.numel() == 512
+        assert io.inverses[0] is buf and io.inverses[1] is None
+        assert table.staging_bytes == initial + tiering._pinned_alloc_bytes(512 * 8)
+        assert cuda.trace == [("query", step), ("read", 0)] + ([("allocate", 512)] if not step else []) + [
+            ("copy", buf.data_ptr(), len(ids)), ("record", step + 1)]
+        io.events[0].done = True
+        cuda.trace.clear()
+    table.close()
+
+
+def test_inverse_survives_inference_mode_changes(cuda):
+    table = cuda.open()
+    initial = table.staging_bytes
+
+    def step(n, capacity):
+        ids = torch.arange(n).flip(0) % 4
+        assert torch.equal(table.decode(table.finish(table.start(ids))), cuda.data[ids])
+        buf, other = table._io.inverses
+        assert buf.is_pinned() and not buf.is_inference() and other is None
+        assert buf.numel() == capacity and table.staging_bytes == initial + capacity * 8
+        return buf
+
+    with torch.inference_mode():
+        first = step(40, 512)
+    assert step(3, 512) is first
+    with torch.inference_mode():
+        grown = step(513, 1024)
+        assert grown is not first
+    assert step(240, 1024) is grown
+    with torch.inference_mode():
+        assert step(512, 1024) is grown
+    table.close()
+
+
+def test_inverse_growth_waits_for_the_previous_copy(cuda):
+    table = cuda.open()
+    initial = table.staging_bytes
+    table.finish(table.start(torch.arange(10) % 3))
+    old = weakref.ref(table._io.inverses[0])
+    event = table._io.events[0]
+    sync = event.synchronize
+
+    def wait():
+        assert old() is not None and old().numel() == 512
+        sync()
+
+    event.synchronize = wait
+    cuda.trace.clear()
+    ids = torch.arange(600) % 4
+    assert torch.equal(table.decode(table.finish(table.start(ids))), cuda.data[ids])
+    gc.collect()
+    buf = table._io.inverses[0]
+    assert old() is None and buf.numel() == 1024 and table.staging_bytes == initial + 8192
+    assert cuda.trace == [("query", 0), ("sync", 0), ("read", 0), ("allocate", 1024),
+                          ("copy", buf.data_ptr(), 600), ("record", 1)]
+    table.close()
+
+
+@pytest.mark.parametrize("fault, error", (("allocate", MemoryError), ("copy", RuntimeError)))
+def test_failed_inverse_still_fences_the_slab(cuda, fault, error):
+    table = cuda.open()
+    ids = torch.tensor([3, 1, 3])
+    table.finish(table.start(ids))
+    buf = table._io.inverses[0]
+    cuda.fail = fault
+    with pytest.raises(error):
+        table.finish(table.start(ids.repeat(200) if fault == "allocate" else ids))
+    assert table._io.op is None and table._io.inverses[0] is buf
+    assert cuda.trace[-2][0] == fault and cuda.trace[-1] == ("record", 1)
+    cuda.fail = None
+    cuda.trace.clear()
+    assert torch.equal(table.decode(table.finish(table.start(ids))), cuda.data[ids])
+    assert cuda.trace[:3] == [("query", 1), ("sync", 1), ("read", 0)]
+    table.close()
+
+
+@pytest.mark.parametrize("cancel", (True, False))
+def test_cancel_or_abandon_leaves_the_other_slab_fenced(cuda, cancel):
+    table = cuda.open()
+    ids = torch.tensor([7, 4, 3, 4, 2, 1])
+    assert torch.equal(table.decode(table.finish(table.start(ids))), cuda.data[ids])
+    event = table._io.events[1]
+    assert table._io.inverses[0] is None and table._io.inverses[1] is not None
+    cuda.trace.clear()
+    op = table.start(ids[:2])
+    if cancel:
+        table.cancel(op)
+    assert cuda.trace == [("query", 0), ("sync", 0), ("read", 0)]
+    assert table._io.events[1] is event
+    cuda.trace.clear()
+    assert torch.equal(table.decode(table.finish(table.start(ids))), cuda.data[ids])
+    assert cuda.trace == [("read", 0), ("query", 1), ("sync", 1), ("read", 1), ("record", 2),
+                          ("copy", table._io.inverses[1].data_ptr(), len(ids)), ("record", 3)]
+    table.close()
+
+
+@pytest.mark.parametrize("explicit", (True, False))
+def test_close_or_collection_waits_for_both_slabs(cuda, explicit):
+    table = cuda.open()
+    initial = table.staging_bytes
+    table.finish(table.start(torch.arange(3)))
+    table.finish(table.start(torch.arange(6)))
+    first, second = (weakref.ref(b, lambda _: cuda.trace.append("free")) for b in table._io.inverses)
+    assert first().data_ptr() != second().data_ptr() and table.staging_bytes == initial + 8192
+    cuda.trace.clear()
+    if explicit:
+        table.close()
+        assert table._io.events == [None, None]
+    del table
+    gc.collect()
+    assert cuda.trace == [("query", 1), ("sync", 1), ("query", 2), ("sync", 2), "free", "free"]
+    assert first() is None and second() is None
+
+
+@pytest.mark.parametrize("fault, error", (("record", KeyboardInterrupt), ("query", RuntimeError), ("synchronize", KeyboardInterrupt)))
+def test_uncertain_inverse_copy_retires_its_owner(cuda, fault, error):
+    table = cuda.open()
+    owner = weakref.ref(table._io)
+    ids = torch.tensor([3, 1, 3])
+
+    def fail():
+        raise error
+
+    try:
+        if fault == "record":
+            cuda.fail = fault
+            with pytest.raises(error):
+                table.finish(table.start(ids))
+            assert cuda.trace[-2][0] == "copy" and table._io.op is None
+        else:
+            table.finish(table.start(ids))
+            event = table._io.events[0]
+            setattr(event, fault, fail)
+            with pytest.raises(error):
+                table._io.stage_inverse(0, torch.zeros(3, dtype=torch.int64))
+            assert table._io.inverses[0][:3].tolist() == [1, 0, 1]
+            with pytest.raises(error):
+                table.close()
+            assert table._io.events[0] is event
+        buf = weakref.ref(table._io.inverses[0])
+        del table
+        gc.collect()
+        assert owner() in rt._RETIRED and owner().closed
+        assert buf() is not None and owner().inverses[0] is buf()
+    finally:
+        if owner() in rt._RETIRED:
+            rt._RETIRED.remove(owner())
 
 
 def test_small_reads_of_an_unhidden_table_run_inline(tmp_path):
@@ -430,9 +717,54 @@ def test_garbage_collection_waits_for_reads_in_flight(tmp_path):
     table.start(torch.arange(3))
     native.waited.set = native.gate.set  # The reads land only after the collector waits for them.
     del table
-    import gc
     gc.collect()
     assert sorted(native.landed) == [1, 2]
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+@pytest.mark.parametrize("count", (1, 32))
+def test_reader_collects_its_table_without_waiting_for_itself(tmp_path, monkeypatch, count):
+    path, sha, spec, data = bf16(tmp_path)
+    table = opened(path, spec, sha, ext=None, budget_bytes=32 * spec.row_bytes)
+    io = table._io
+    fd, close, read = io.table.fd, io.table.close, rt.pread_exact
+    collect, collected, closed = threading.Event(), threading.Event(), threading.Event()
+    first_done = threading.Event()
+    workers = min(count, 8)
+    ready = threading.Barrier(workers + 1, timeout=30)
+    joined, landed = [], {}
+
+    def pread(f, width, offset):
+        nonlocal table
+        assert threading.current_thread().name.startswith("row-table_")
+        row = (offset - io.table.offsets[0]) // width
+        ready.wait()
+        if row == 0:
+            assert collect.wait(30)
+            del table
+            gc.collect()
+            assert io.closed
+            collected.set()
+        else:
+            assert first_done.wait(30)
+        landed[row] = read(f, width, offset)
+        return landed[row]
+
+    monkeypatch.setattr(rt, "pread_exact", pread)
+    monkeypatch.setattr(threading.Thread, "join", lambda thread, *a, **kw: joined.append(thread))
+    io.table.close = lambda: (close(), closed.set())
+    table.cycle = table
+    op = table.start(torch.arange(count))
+    op.flights[0][3][0].add_done_callback(lambda _: first_done.set())
+    ready.wait()
+    collect.set()
+    assert collected.wait(30) and closed.wait(30)
+    assert io.op is None and not joined
+    for *_, handles in op.flights:
+        for job in handles:
+            assert job.done() and job.result() is None
+    assert landed == {i: data[i].view(torch.uint8).numpy().tobytes() for i in range(workers)}
     with pytest.raises(OSError):
         os.fstat(fd)
 
@@ -469,13 +801,30 @@ def test_capture_refuses_reads_and_allows_decode(tmp_path):
     table.close()
 
 
+def test_row_helpers_stay_in_tests():
+    assert not hasattr(rt, "start_all")
+    assert not hasattr(dsv41_tables, "BLOCKED") and not hasattr(dsv41_tables, "engram_rows")
+
+
+def start_all(tables, ids):
+    """Launch every table's reads together, at the start of a step. If one launch fails, cancel the others."""
+    ops = {}
+    try:
+        for name, rows in ids.items():
+            ops[name] = tables[name].start(rows)
+    except BaseException:
+        tiering.run_all([lambda n=name: tables[n].cancel(ops[n]) for name in ops])
+        raise
+    return ops
+
+
 def test_start_all_cancels_the_others_when_one_launch_fails(tmp_path):
     path, sha, spec, data = bf16(tmp_path)
     epath, esha, espec, values, _ = raw_engram(tmp_path)
     tables = {"embed": opened(path, spec, sha), "L1": opened(epath, espec, esha)}
     with pytest.raises(ValueError, match="out of range"):
-        rt.start_all(tables, {"embed": torch.arange(4), "L1": torch.tensor([10 ** 6])})
-    ops = rt.start_all(tables, {"embed": torch.arange(4), "L1": torch.arange(4)})
+        start_all(tables, {"embed": torch.arange(4), "L1": torch.tensor([10 ** 6])})
+    ops = start_all(tables, {"embed": torch.arange(4), "L1": torch.arange(4)})
     assert torch.equal(tables["L1"].finish(ops["L1"])[:, :64], values[:4])  # any consumption order
     assert torch.equal(tables["embed"].decode(tables["embed"].finish(ops["embed"])), data[:4])
     [t.close() for t in tables.values()]
@@ -514,6 +863,22 @@ def test_released_geometry_and_row_bytes():
     assert max(v[1][0]) < min(v[14][0]) and all(m % 2 for layer in v.values() for m in layer[2])
 
 
+BLOCKED = -1  # A position before the sequence, or a masked token. It also blocks every older position.
+
+
+def engram_rows(window, vectors, pad):
+    """Row ids [tokens, heads] of one table. window [tokens, orders] holds compressed ids, newest first; BLOCKED marks a
+    missing or masked position. Integer arithmetic wraps at 64 bits as in the reference."""
+    sizes, offsets, multipliers = (torch.tensor(v, dtype=torch.long, device=window.device) for v in vectors)
+    window = window.long()
+    products = window.masked_fill((window == BLOCKED).cumsum(1) > 0, pad) * multipliers
+    rolling, per, cols = products[:, 0], len(sizes) // (window.size(1) - 1), []
+    for order in range(1, window.size(1)):
+        rolling = rolling ^ products[:, order]
+        cols.append(rolling.unsqueeze(1) % sizes[(order - 1) * per:order * per])
+    return torch.cat(cols, 1) + offsets
+
+
 def oracle(history, vectors, pad):
     """The published definition in Python integers for one position: history is newest first, -1 blocks."""
     sizes, offsets, mult = vectors
@@ -534,18 +899,18 @@ def test_hash_matches_the_definition_and_keeps_tokens_older_than_a_pad():
     g = torch.Generator().manual_seed(3)
     window = torch.randint(0, 50, (200, 4), generator=g)
     window[::5, 1] = pad  # a real pad token inside the window does not block what is older
-    window[::7, 2] = dsv41_tables.BLOCKED
-    window[::11, 0] = dsv41_tables.BLOCKED  # a masked token itself
+    window[::7, 2] = BLOCKED
+    window[::11, 0] = BLOCKED  # a masked token itself
     for layer, vectors in dsv41_tables.engram_vectors(config).items():
-        got = dsv41_tables.engram_rows(window, vectors, pad)
+        got = engram_rows(window, vectors, pad)
         assert got.tolist() == [oracle(row, vectors, pad) for row in window.tolist()], layer
         assert int(got.min()) >= 0 and int(got.max()) < sum(vectors[0])
     vectors = dsv41_tables.engram_vectors(config)[1]
     a, b = torch.tensor([[5, pad, 9, 3]]), torch.tensor([[5, pad, 8, 3]])
-    assert not torch.equal(dsv41_tables.engram_rows(a, vectors, pad), dsv41_tables.engram_rows(b, vectors, pad))
+    assert not torch.equal(engram_rows(a, vectors, pad), engram_rows(b, vectors, pad))
 
 
-def ring_file(tmp_path, spec, shards=1, metadata=None, edit=None, drop=(), change=None):
+def ring_tensors(spec, shards=1, change=None):
     """A sidecar with finite scales and random trellis bits: every bit pattern of a trellis is a valid code."""
     g, width, owner = torch.Generator().manual_seed(11), spec.row_bytes // 2, spec.owner
     rows = torch.randint(-32768, 32768, (spec.rows, width), dtype=torch.int16, generator=g)
@@ -560,14 +925,148 @@ def ring_file(tmp_path, spec, shards=1, metadata=None, edit=None, drop=(), chang
     for name, values in spec.companions.items():
         tensors[f"{owner}.{name}"] = ("I64", (len(values),), struct.pack(f"<{len(values)}q", *values))
     meta = {"format": "pqx_ngram_trellis", "version": "1", "codebook": "mul1", "source": "", "K": str(spec.k), "row_dim": str(spec.dim),
-            "rows": str(spec.rows), "shard_rows": str(per)} | (metadata or {})
+            "rows": str(spec.rows), "shard_rows": str(per)}
+    return tensors, meta, rows, bias
+
+
+def ring_file(tmp_path, spec, shards=1, metadata=None, edit=None, drop=(), change=None):
+    tensors, meta, rows, bias = ring_tensors(spec, shards, change)
     path = tmp_path / "ring.safetensors"
-    return path, write(path, {k: v for k, v in tensors.items() if k not in drop}, metadata=meta, edit=edit), rows, bias
+    sha = write(path, {k: v for k, v in tensors.items() if k not in drop}, metadata=meta | (metadata or {}), edit=edit)
+    return path, sha, rows, bias
 
 
 def ring_spec(layer="L14", **changes):
     spec = dsv41_tables.table_specs(small_config(), engram_k=4)[layer]
     return rt.TableSpec(**{f: getattr(spec, f) for f in ("owner", "rows", "dim", "codec", "heads", "k", "companions")} | changes)
+
+
+@pytest.fixture
+def rings(tmp_path, monkeypatch):
+    root, live = tmp_path / "release", tmp_path / "live"
+    (root / "engram").mkdir(parents=True)
+    live.symlink_to(root)
+    rows, storage, names = {}, {}, []
+    for layer in ("L1", "L14"):
+        spec = ring_spec(layer)
+        tensors, meta, rows[spec.owner], _ = ring_tensors(spec)
+        names.append(f"engram/{layer}.safetensors")
+        write(root / names[-1], tensors, metadata=meta)
+        storage.update(_checkpoint.descriptors(tensors))
+        storage[spec.owner]["quant_format"] = "mul1_ring"
+    _checkpoint.write(root, index=True, changes={"ngram_sidecars": names}, edit=lambda s: s.update(storage))
+    hashed = record_hashes(monkeypatch)
+    ck, r = load(live, seal(root))
+    monkeypatch.setattr(tiering, "storage_of", lambda fd: NS(kind="nvme"))
+    yield NS(checkpoint=ck, release=r, root=root, live=live, rows=rows, hashed=hashed, names=names)
+    r.close()
+
+
+def test_engram_keeps_both_verified_files_across_a_path_swap(rings, tmp_path, monkeypatch):
+    other = tmp_path / "other"
+    (other / "engram").mkdir(parents=True)
+    for name, rows in zip(rings.names, rings.rows.values()):
+        raw = (rings.root / name).read_bytes()
+        payload = rows.numpy().tobytes()
+        (other / name).write_bytes(raw.replace(payload, bytes(len(payload))))
+        assert (other / name).read_bytes() != raw
+    (tmp_path / "next").symlink_to(other)
+    os.replace(tmp_path / "next", rings.live)
+    monkeypatch.setattr(rt, "open_fd", lambda *a: pytest.fail("reopened a sidecar"))
+    sources = dsv41_model.open_engram(rings, small_config(), [1, 14])
+    rings.release.close()
+    assert sources.keys() == rings.rows.keys()
+    for name, owner in zip(rings.names, rings.rows):
+        assert rings.hashed.count((rings.root / name).stat().st_ino) == 1
+        table, rows = sources[owner].table, rings.rows[owner]
+        fd = table._io.table.fd
+        assert torch.equal(table.finish(table.start(torch.arange(len(rows)))).view(torch.int16), rows)
+        table.close()
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+
+def test_engram_verifies_a_separate_mirror(rings, tmp_path, monkeypatch):
+    mirror = tmp_path / "mirror"
+    (mirror / "engram").mkdir(parents=True)
+    name = rings.names[0]
+    path = mirror / name
+    path.write_bytes((rings.root / name).read_bytes())
+    monkeypatch.setenv(tiering.NVME_ROOT_ENV, str(mirror))
+    source, = dsv41_model.open_engram(rings, small_config(), [1]).values()
+    assert rings.hashed.count(path.stat().st_ino) == 1
+    assert os.path.samestat(os.fstat(source.table._io.table.fd), path.stat())
+    source.table.close()
+
+
+def test_path_keyword_keeps_the_digest_check(tmp_path):
+    path, sha, spec, _ = bf16(tmp_path)
+    with pytest.raises(ValueError, match="sha256 differs"):
+        rt.OpenTable(path=path, spec=spec, sha256="0" * 64, tier=here(path))
+    rt.OpenTable(path=path, spec=spec, sha256=sha, tier=here(path)).close()
+
+
+def test_raw_engram_still_hashes_the_file(tmp_path, monkeypatch):
+    (tmp_path / "engram").mkdir()
+    path, _, _, values, scales = raw_engram(tmp_path / "engram", rows=ring_spec("L1").rows, dim=32)
+    hashed = record_hashes(monkeypatch)
+    ck, r = load(tmp_path, seal(_checkpoint.write(tmp_path)))
+    monkeypatch.setattr(tiering, "storage_of", lambda fd: NS(kind="nvme"))
+    source, = dsv41_model.open_engram(NS(checkpoint=ck, release=r), small_config(), [1]).values()
+    assert hashed.count(path.stat().st_ino) == 1
+    table = source.table
+    assert torch.equal(table.finish(table.start(torch.arange(len(values)))), torch.cat((values, scales), 1))
+    table.close()
+    r.close()
+
+
+@pytest.mark.parametrize("fault", ["digest", "tier", "changed"])
+def test_bad_verified_source_closes_its_fd(rings, fault):
+    r, name = rings.release, rings.names[0]
+    source = r.open_verified(name)
+    digest = "0" * 64 if fault == "digest" else r.digest(name)
+    if fault == "changed":
+        with (rings.root / name).open("ab") as file:
+            file.write(b"x")
+        with pytest.raises(ValueError, match="changed after"):
+            r.open_verified(name)
+    match = {"digest": "sha256 differs", "tier": "tier rdma is required", "changed": "changed after"}
+    with pytest.raises(ValueError, match=match[fault]):
+        rt.OpenTable(source, ring_spec("L1"), digest, "rdma" if fault == "tier" else "nvme")
+    with pytest.raises(OSError):
+        os.fstat(source.fd)
+
+
+@pytest.mark.parametrize("fault", ["issue", "open", "budget", "missing"])
+def test_partial_engram_failure_closes_all_descriptors(rings, monkeypatch, fault):
+    r, issued = rings.release, []
+    real = r.open_verified
+
+    def issue(name):
+        if issued and fault == "issue":
+            raise ValueError("cannot issue")
+        issued.append(real(name))
+        return issued[-1]
+
+    monkeypatch.setattr(r, "open_verified", issue)
+    if fault == "issue":
+        with pytest.raises(ValueError, match="cannot issue"):
+            dsv41_model.open_engram(rings, small_config(), [1, 14])
+    else:
+        files = {n: issue(n) for n in rings.names}
+        specs = dict(zip(files, (ring_spec("L1"), ring_spec("L14"))))
+        digests = {n: r.digest(n) for n in files}
+        if fault == "open":
+            digests[rings.names[1]] = "0" * 64
+        if fault == "missing":
+            del digests[rings.names[1]]
+        match = {"open": "sha256 differs", "budget": "below two rows", "missing": "L14"}
+        with pytest.raises(KeyError if fault == "missing" else ValueError, match=match[fault]):
+            dsv41_tables.open_tables(specs, files, digests, tier="nvme", budget_bytes=1 if fault == "budget" else 4096)
+    assert len(issued) == (1 if fault == "issue" else 2)
+    for source in issued:
+        with pytest.raises(OSError):
+            os.fstat(source.fd)
 
 
 def by_oracle(rows, bias, heads, k):

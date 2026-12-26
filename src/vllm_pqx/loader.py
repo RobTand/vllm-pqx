@@ -7,7 +7,6 @@ from pathlib import Path
 import torch
 from vllm.model_executor.model_loader import register_model_loader
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
-from vllm.model_executor.model_loader.ep_weight_filter import should_skip_weight
 
 from .release import LOAD_FORMAT
 from .spec_ext import TORCH_TO_WIRE_DTYPE, read_header, require
@@ -42,12 +41,16 @@ class PqxModelLoader(DefaultModelLoader):
     def _get_weights_iterator(self, source):
         require(Path(source.model_or_path) == self.release.root and not source.subfolder,
                 f"{source.model_or_path} is not the pinned release")
+        experts = getattr(self, "local_expert_ids", None)
+        if experts is not None:
+            from vllm.model_executor.model_loader.ep_weight_filter import should_skip_weight
+
         for i, name in enumerate(self.shards):
             for ahead in self.shards[i:i + 2]:
                 os.posix_fadvise(self.release.fd(ahead), 0, 0, os.POSIX_FADV_WILLNEED)
             for key, tensor in shard_tensors(self.release, name):
                 unused = source.is_unused_weight is not None and source.is_unused_weight(key)
-                if not unused and not should_skip_weight(key, self.local_expert_ids):
+                if not unused and (experts is None or not should_skip_weight(key, experts)):
                     yield source.prefix + key, tensor
 
     def load_weights(self, model, model_config):

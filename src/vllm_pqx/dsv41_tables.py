@@ -5,10 +5,10 @@ from contextlib import nullcontext
 
 import torch
 
+from .release import VerifiedFile
 from .row_tables import OpenTable, RowTable, TableSpec
 from .spec_ext import require
-
-BLOCKED = -1  # A position before the sequence, or a masked token. It also blocks every older position.
+from .tiering import run_all
 
 
 def _is_prime(n):
@@ -62,34 +62,28 @@ def table_specs(text_config, *, engram_k: int | None) -> dict:
     return specs
 
 
-def engram_rows(window, vectors, pad):
-    """Row ids [tokens, heads] of one table. window [tokens, orders] holds compressed ids, newest first; BLOCKED marks a
-    missing or masked position. Integer arithmetic wraps at 64 bits as in the reference."""
-    sizes, offsets, multipliers = (torch.tensor(v, dtype=torch.long, device=window.device) for v in vectors)
-    window = window.long()
-    products = window.masked_fill((window == BLOCKED).cumsum(1) > 0, pad) * multipliers
-    rolling, per, cols = products[:, 0], len(sizes) // (window.size(1) - 1), []
-    for order in range(1, window.size(1)):
-        rolling = rolling ^ products[:, order]
-        cols.append(rolling.unsqueeze(1) % sizes[(order - 1) * per:order * per])
-    return torch.cat(cols, 1) + offsets
-
-
 def open_tables(specs, files, digests, *, tier, device="cpu", budget_bytes=16 << 20, ext=None) -> dict:
     """name -> RowTable. Hashes the files in parallel. tier names the storage that must serve every file. budget_bytes
     bounds the staging of all tables together and is split by the bytes that each table moves for one token."""
-    total, tables = sum(s.heads * s.row_bytes for s in specs.values()), {}
-    with ThreadPoolExecutor(len(specs)) as pool:
-        opened = {name: pool.submit(OpenTable, files[name], spec, digests[name], tier) for name, spec in specs.items()}
+    tables = dict.fromkeys(specs)
+
+    def open_one(name):
+        tables[name] = OpenTable(files[name], specs[name], digests[name], tier)
+
     try:
+        total = sum(s.heads * s.row_bytes for s in specs.values())
+        with ThreadPoolExecutor(len(specs)) as pool:
+            opened = [pool.submit(open_one, name) for name in specs]
+        for future in opened:
+            future.result()
         for name, spec in specs.items():
-            tables[name] = RowTable(opened[name].result(), device=device, ext=ext,
+            tables[name] = RowTable(tables[name], device=device, ext=ext,
                                     budget_bytes=budget_bytes * spec.heads * spec.row_bytes // total)
     except BaseException:
-        for name, table in opened.items():
-            if table.exception() is None:
-                tables.get(name, table.result()).close()
+        run_all(t.close for t in tables.values() if t is not None)
         raise
+    finally:
+        run_all(f.close for f in files.values() if type(f) is VerifiedFile)
     return tables
 
 

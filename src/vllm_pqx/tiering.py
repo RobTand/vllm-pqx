@@ -256,6 +256,10 @@ def rank_backing_tiers(topology: HostTopology, *, safety_margin_bytes: int = 0) 
     return (*(m.tier_id for m in measured), *rest)
 
 
+def _inverse_capacity(rows: int) -> int:
+    return max(512, 1 << (rows - 1).bit_length())
+
+
 def _pinned_alloc_bytes(nbytes: int) -> int:
     """PyTorch's CachingHostAllocator rounds pin_memory=True slabs up to the next power of two (min 4 KiB):
     e.g. 9.84 GiB -> 16 GiB, 19.37 GiB -> 32 GiB."""
@@ -734,9 +738,11 @@ def _release_rdma(fd, inner, gathers, transport):
                          fd is not None and (lambda: os.close(fd))) if s])
 
 
-def _release_rdma_gc(*resources):
+def _release_rdma_gc(fd, inner, gathers, transport):
     try:
-        _release_rdma(*resources)
+        release = lambda: _release_rdma(fd, inner, gathers, transport)
+        if not _defer_reader_gc(inner, release):
+            release()
     except BaseException:
         pass
 
@@ -877,6 +883,39 @@ def submit(pool, call, *args) -> Future:
     return future
 
 
+class _ReaderPool(ThreadPoolExecutor):
+    """A reader can collect its owner after submit returns, even before the worker runs its first task."""
+
+    def defer(self, jobs, release):
+        if threading.get_ident() not in [thread.ident for thread in list(self._threads)]:
+            return False
+        pending = [job for job in jobs if job and not job.done()]
+        if not pending:
+            return False
+        lock, left = threading.Lock(), len(pending)
+
+        def done(_):
+            nonlocal left
+            with lock:
+                left -= 1
+                if left:
+                    return
+            release()
+
+        for job in pending:
+            job.add_done_callback(done)
+        return True
+
+
+def _defer_reader_gc(source, release):
+    """Keep the owner's descriptor and buffers until all Python gathers have ended."""
+    if isinstance(source, RdmaRowSource):
+        source = source._inner
+    if isinstance(source, FdPreadRowSource) and source._pool:
+        return source._pool.defer([job for job, _ in list(source._gathers.live.values())], release)
+    return False
+
+
 def fadvise(fd, offset, length, advice):
     if hasattr(os, "posix_fadvise"):
         os.posix_fadvise(fd, offset, length, getattr(os, advice))
@@ -913,7 +952,7 @@ class FdPreadRowSource:
     def _launch(self, row_ids, dst_buf):
         if self.ext is not None:
             return self.ext.ngram_gather_start_cpu(self.fd, self.base, self.width, row_ids, 0, self.rows, dst_buf)
-        self._pool = self._pool or ThreadPoolExecutor(1, thread_name_prefix="ple-pread")
+        self._pool = self._pool or _ReaderPool(1, "ple-pread")
         return submit(self._pool, self._read, row_ids.tolist(), memoryview(dst_buf.numpy()).cast("B"))
 
     def _finish(self, job):

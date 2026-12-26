@@ -5,6 +5,8 @@ import json
 import os
 import pickle
 import struct
+import subprocess
+import sys
 from types import SimpleNamespace as NS
 
 import pytest
@@ -18,6 +20,64 @@ from vllm_pqx import release, spec
 def load(root, pin):
     r = release.Release(root, pin)
     return spec.load_and_validate_checkpoint(root, release=r), r
+
+
+def record_hashes(monkeypatch):
+    from vllm_pqx import row_tables
+
+    inodes, real = [], release.hash_fd
+
+    def count(fd, *args):
+        inodes.append(os.fstat(fd).st_ino)
+        return real(fd, *args)
+
+    for module in (release, row_tables):
+        monkeypatch.setattr(module, "hash_fd", count)
+    return inodes
+
+
+def test_only_a_verified_file_can_transfer_its_descriptor_once(tmp_path):
+    r = release.Release(tmp_path, seal(write(tmp_path)))
+    fd = r.fd(MODEL)
+    with pytest.raises(ValueError, match="not verified"):
+        r.open_verified(MODEL)
+    with pytest.raises(ValueError, match="only Release"):
+        release.VerifiedFile(MODEL, r.digest(MODEL), r.seen[MODEL], fd, object())
+    r.verify([MODEL])
+    source = r.open_verified(MODEL)
+    dup = source.take_fd()
+    try:
+        assert dup != fd and not os.get_inheritable(dup)
+        with pytest.raises(ValueError, match="already consumed"):
+            source.take_fd()
+        source.close()
+        assert os.path.samestat(os.fstat(dup), os.fstat(fd))
+    finally:
+        os.close(dup)
+        r.close()
+
+
+def test_worker_never_caches_a_failed_replacement(tmp_path):
+    _, r = load(tmp_path, seal(write(tmp_path)))
+    raw = (tmp_path / MODEL).read_bytes()
+    (tmp_path / "copy").write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+    os.replace(tmp_path / "copy", tmp_path / MODEL)
+    code = """
+import pickle, sys
+from vllm_pqx import release
+r, name = pickle.load(sys.stdin.buffer)
+assert r.verified == r.digests.keys()
+original = r.seen[name]
+for _ in range(2):
+    try:
+        r.open_verified(name)
+    except ValueError as e:
+        assert 'differs from SHA256SUMS' in str(e)
+        assert not r.fds and r.seen[name] == original
+    else:
+        raise AssertionError('accepted changed file')
+"""
+    subprocess.run([sys.executable, "-B", "-c", code], input=pickle.dumps((r, MODEL)), check=True)
 
 
 @pytest.mark.parametrize("name", (MODEL, QCFG, "config.json", INDEX))
@@ -184,6 +244,31 @@ def test_a_shard_that_changes_in_place_during_the_load_is_refused(swapped):
     config = NS(quant_config=swapped.cfg, model=NS(load_weights=load_weights))
     with pytest.raises(ValueError, match="changed after its digest"):
         swapped.loader.load_model(config, NS(model=str(swapped.live)))
+
+
+@pytest.mark.parametrize("legacy", (False, True))
+def test_only_expert_parallel_loading_needs_the_vllm_filter(tmp_path, runtime, monkeypatch, legacy):
+    import vllm_pqx
+
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.ep_weight_filter", None)
+    vllm_pqx.register()
+    assert runtime.registered == [("pqx", runtime.config)]
+    write(tmp_path, weights(1), index=True)
+    monkeypatch.setenv(release.RELEASE_ENV, seal(tmp_path))
+    seen, loader = {}, runtime.loaders["pqx"]()
+    config = NS(quant_config=configured(runtime, tmp_path), model=NS(load_weights=seen.update))
+    model = NS(model=str(tmp_path))
+    for experts in ({0}, set()):
+        loader.local_expert_ids = experts
+        with pytest.raises(ImportError, match="ep_weight_filter"):
+            loader.load_model(config, model)
+        assert not seen
+    if legacy:
+        del loader.local_expert_ids
+    else:
+        loader.local_expert_ids = None
+    assert loader.load_model(config, model) is config.model
+    assert seen.keys() == weights(1).keys() and seen["norm.weight"].tolist() == [1.0] * 4
 
 
 def test_the_loader_serves_only_the_pinned_release(swapped, monkeypatch):

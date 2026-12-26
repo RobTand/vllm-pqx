@@ -15,6 +15,7 @@ the load without a pause and holds the interpreter lock, so the transfer threads
 
 The store has no eviction; min_free_bytes is its only limit. DeepSeek V4.1 at 1,048,576 tokens takes 1.91 GB without
 windows. If vLLM stores every window block that it computes, 256 tokens are 17 files of 466,944 B, or 32.5 GB in all.
+An upgrade of vllm, vllm_pqx or pqx_ext selects a new store directory and leaves the old directories on disk.
 """
 
 import contextlib
@@ -106,6 +107,20 @@ def describe(text, kv_cache_config, *, allow_window_replay=False) -> dict:
     return {"rows": rows, "stages": stages, "window": text.get("sliding_window") if text.get("kv_source_layer_ids") else None}
 
 
+def _runtime_versions():
+    """The scheduler and workers read the same module versions, even without package metadata."""
+    import vllm
+
+    from . import __version__
+
+    try:
+        import pqx_ext
+    except ImportError:
+        pqx_ext = None
+    return {"vllm": getattr(vllm, "__version__", None), "vllm_pqx": __version__,
+            "pqx_ext": getattr(pqx_ext, "__version__", None)}
+
+
 class PqxKVConnector(OffloadingConnector):
     """vLLM's connector, plus the descriptor. vLLM gives the KV specs to a connector but not to an offloading spec. The
     config and the pin come from the release that this engine verified and that its loader reads."""
@@ -153,6 +168,7 @@ class PqxKVStoreSpec(FSOffloadingSpec):
         extra = self._backend(config.extra_config)
         descriptor, root, tier = extra.get("descriptor"), extra.get("root_dir"), extra.get("require_tier")
         require(isinstance(descriptor, dict), "KV store: select the kv_connector PqxKVConnector")
+        extra["descriptor"] = descriptor = descriptor | {"runtime": _runtime_versions()}
         require(isinstance(root, str) and os.path.isabs(root) and os.path.isdir(root),
                 f"KV store: root_dir {root!r} is not an absolute path of an existing directory")
         storage = storage_of(root)
@@ -167,7 +183,8 @@ class PqxKVStoreSpec(FSOffloadingSpec):
                 require(kept >= descriptor["window"], f"KV store: group {g.group_id} keeps {kept} of {descriptor['window']} window tokens")
         layout = json.dumps([descriptor, config.model.dtype, config.kv_cache_layout, config.worker_kv_bytes_per_block,
                              config.cache.tokens_per_hash,
-                             [[g.group_id, g.tokens_per_block, g.sliding_window_size_in_chunks, g.layer_names] for g in groups]])
+                             [[g.group_id, g.tokens_per_block, g.sliding_window_size_in_chunks, g.layer_names] for g in groups]],
+                            sort_keys=True)
         extra["root_dir"] = f"{root}/{hashlib.sha256(layout.encode()).hexdigest()}"
         os.makedirs(extra["root_dir"], exist_ok=True)
         temporary = Path(extra["root_dir"], f".layout-{uuid.uuid4().hex}")

@@ -223,7 +223,8 @@ class PqxLinearMethod(LinearMethodBase):
                     idx = by_id.get(raw) if valid else None
                     if type(idx) is int and self.leaf_specs[idx].has_bias:
                         if ("bias", idx) not in layer._pqx_loaded_shards:
-                            self.config._record_shard(self.leaf_specs[idx], "bias", f"{self.prefix}.bias", raw)
+                            self.config._record_shard(self.leaf_specs[idx], "bias", f"{self.prefix}.bias", raw,
+                                                      held=param[:self.ns[idx]])
                             layer._pqx_loaded_shards.add(("bias", idx))
                 return res
 
