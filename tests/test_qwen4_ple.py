@@ -314,7 +314,8 @@ def test_uva_pinned_ple_discrete_bind_bounds_dedup_compile_and_teardown(runtime,
     host_cache_clears = []
     monkeypatch.setattr(torch._C, "_host_emptyCache", lambda: host_cache_clears.append(1), raising=False)
 
-    def _fake_bind(owner, weight, target_device, *, freeze=False, weight_attr=None):
+    def _fake_bind(owner, weight, target_device, *, freeze=False, weight_attr=None, topology=None):
+        assert topology is discrete
         assert freeze is True and weight_attr == "_uva_table" and weight.dtype == torch.int16
         key, storage = ops._uva_cache_key(weight, torch.device("cpu"))
         bid = f"uva:{next(ops._UVA_BINDING_COUNTER)}"
@@ -463,9 +464,10 @@ def test_uva_pinned_ple_discrete_bind_bounds_dedup_compile_and_teardown(runtime,
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda d=None: teardown_events.append(("sync", d)))
 
-    def _spy_inv(owner, *, allow_frozen=False):
+    def _spy_inv(owner, *, allow_frozen=False, sync_device=True):
+        assert not sync_device
         teardown_events.append(("invalidate", allow_frozen))
-        return orig_inv(owner, allow_frozen=allow_frozen)
+        return orig_inv(owner, allow_frozen=allow_frozen, sync_device=sync_device)
 
     monkeypatch.setattr(ops, "invalidate_host_ram_uva_view", _spy_inv)
     monkeypatch.setattr(
@@ -572,7 +574,8 @@ def test_uva_pinned_ple_resolves_cuda_device_and_closes_on_sync_error(monkeypatc
             return orig_empty(size, dtype=dtype, device="cpu", **kwargs)
         return orig_empty(size, dtype=dtype, device=device, **kwargs)
 
-    def _fake_bind_resolved(owner, weight, target_device, *, freeze=False, weight_attr=None):
+    def _fake_bind_resolved(owner, weight, target_device, *, freeze=False, weight_attr=None, topology=None):
+        assert topology is discrete
         key, storage = ops._uva_cache_key(weight, resolved_dev)
         bid_r = f"uva:{next(ops._UVA_BINDING_COUNTER)}"
         view_r = _FakeCudaView(weight.detach().clone(), resolved_dev)
@@ -615,6 +618,11 @@ def test_uva_pinned_ple_resolves_cuda_device_and_closes_on_sync_error(monkeypatc
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "synchronize", _fail_sync)
+    with monkeypatch.context() as capture:
+        capture.setattr(ops, "_capturing_device", lambda dev: dev == resolved_dev)
+        with pytest.raises(RuntimeError, match="outside graph capture"):
+            res_tbl.close()
+        assert res_bid in ops._UVA_BINDING_REGISTRY and not sync_err_events
     monkeypatch.setattr(
         torch._C,
         "_host_emptyCache",

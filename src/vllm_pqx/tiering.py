@@ -659,6 +659,14 @@ def _discrete(topology):
            "pinned host rows need discrete VRAM; unified or unknown memory refused")
 
 
+def _release_pinned_host_cache():
+    import torch
+
+    host_empty = getattr(torch._C, "_host_emptyCache", None)
+    if callable(host_empty):
+        host_empty()
+
+
 class PinnedRamRowSource(ResidentRowSource):
     """Discrete Tier 1: the whole packed table in host RAM. Refused where host and device share one pool."""
 
@@ -676,11 +684,7 @@ class PinnedRamRowSource(ResidentRowSource):
             was_pinned = table.device.type == "cpu" and table.is_pinned()
             del table
             if was_pinned:
-                import torch
-
-                host_empty = getattr(torch._C, "_host_emptyCache", None)
-                if callable(host_empty):
-                    host_empty()
+                _release_pinned_host_cache()
 
     @classmethod
     def from_sidecar(cls, sidecar_path, layout, topology, *, pin_memory=None, chunk_rows=262144):

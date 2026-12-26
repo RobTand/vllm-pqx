@@ -43,6 +43,7 @@ from .tiering import (
     select_embed_placement,
     select_ple_placement,
 )
+from .uva_gather import resolve_tier_plan_activations
 from .spec import in_component
 from .spec_ext import SIDECAR_NGRAM, require, split_tensor_key
 
@@ -816,7 +817,7 @@ def _allocate_host_ram_embedding(embed, *, copy=False, pin=False):
         embed.use_fused_embedding = False
 
 
-def _host_ram_embedding(embed, *, copy=True, target_device=None, device_provider=None):
+def _host_ram_embedding(embed, *, copy=True, target_device=None, device_provider=None, topology=None):
     """Finalize post-load Host-RAM embedding: ensure pinned CPU storage, run definitive UVA bind + canary
     on the explicit execution device, freeze binding, and install the runtime forward."""
     param = embed.weight
@@ -831,7 +832,8 @@ def _host_ram_embedding(embed, *, copy=True, target_device=None, device_provider
     if exec_dev.type == "cuda":
         # Unconditionally bind, canary-verify loaded weights, and freeze (no pin-state early return).
         ops.invalidate_host_ram_uva_view(embed)
-        ops.ensure_host_ram_uva_view(embed, embed.weight, exec_dev, freeze=True)
+        ops.ensure_host_ram_uva_view(embed, embed.weight, exec_dev, freeze=True,
+                                     **({} if topology is None else {"topology": topology}))
 
     def forward(input_ids):
         w = embed.weight
@@ -1065,6 +1067,21 @@ def _install_pqx_draft_config(backend, *, mtp_prefix, capture):
             mtp_mod._make_draft_vllm_config = orig
 
 
+def _planned_modes(plan, embed_mode, ple_mode, ple_source):
+    """Translate the two in-memory assignments before either table is allocated."""
+    for a in plan.assignments:
+        if a.kind not in ("embed_tokens", "ngram_embedding"):
+            continue
+        resident = a.tier_id == "device"
+        require(resident or (a.tier_id == "pinned_host" and a.gather_mode == "uva_zero_copy"),
+                f"{a.name}: Qwen4 placement plan requires device or pinned_host UVA")
+        if a.kind == "embed_tokens":
+            embed_mode = "resident" if resident else "host_ram"
+        else:
+            ple_mode, ple_source = ("resident", "device") if resident else ("streaming", "pinned_ram")
+    return embed_mode, ple_mode, ple_source
+
+
 class _PqxQwen4Model:
     _pqx_backend = None  # "amd" or "nvidia", set by build_qwen4_model_classes.
 
@@ -1086,6 +1103,10 @@ class _PqxQwen4Model:
         embed_mode = parse_embed_mode(os.environ.get(EMBED_MODE_ENV))
         require(embed_mode not in ("nvme", "rdma"), f"{EMBED_MODE_ENV}={embed_mode} is not available for Qwen4")
         ple_source = parse_ple_source(os.environ.get(PLE_SOURCE_ENV))
+        plan = getattr(vllm_config, "_pqx_placement_plan", getattr(cfg, "_pqx_placement_plan", None))
+        if plan is not None:
+            self._pqx_placement_plan = plan
+            embed_mode, ple_mode, ple_source = _planned_modes(plan, embed_mode, ple_mode, ple_source)
         check_ple_source(ple_mode, ple_source)
         parse_rdma_sha256(os.environ.get(RDMA_SHA256_ENV))  # Validated here; topology detection reads it again.
         exec_dev = torch.get_default_device()
@@ -1158,6 +1179,18 @@ class _PqxQwen4Model:
         ring_embed = token.is_ring_embedding
         embed_bytes = 0 if ring_embed else embed.weight.numel() * embed.weight.element_size()
         injected_topo = getattr(self, "_pqx_ple_topology", None)
+        plan = getattr(self, "_pqx_placement_plan", None)
+        if plan is not None:
+            embed_mode, ple_mode, ple_source = _planned_modes(plan, embed_mode, ple_mode, ple_source)
+            snapshot = injected_topo or detect_host_topology(device=table.weight.device)
+            self._pqx_activations = resolve_tier_plan_activations(plan, snapshot, device=table.weight.device)
+            for a in self._pqx_activations.values():
+                if a.table_kind in ("embed_tokens", "ngram_embedding"):
+                    require(a.runtime_backend in ("resident_device", "native_uva", "triton_uva"),
+                            f"{a.table_name}: cannot activate Qwen4 placement: {a.reason}")
+            if embed_mode == "host_ram" and pre_embed_decision is None:
+                pre_embed_decision = select_embed_placement(snapshot, embed_bytes=embed_bytes, mode=embed_mode,
+                                                           is_ring_embedding=ring_embed)
         embed_decision = None
         if embed_mode == "host_ram":
             if injected_topo is not None:
@@ -1218,7 +1251,8 @@ class _PqxQwen4Model:
         if embed_decision.mode == "host_ram":
             moved_from_gpu = embed.weight.device.type == "cuda"
             _host_ram_embedding(embed, copy=True, target_device=table.head_bias.device,
-                                device_provider=lambda: table.head_bias.device)
+                                device_provider=lambda: table.head_bias.device, topology=topology)
+            self._pqx_host_embed_owner = token.name
             require(embed.weight.device.type == "cpu", "host_ram embed_tokens weight moved off CPU")
             if moved_from_gpu and torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -1272,6 +1306,8 @@ class _PqxQwen4Model:
             parent.ngram_embedding.abort_prefetch()
 
     def close(self):
+        if hasattr(self, "_pqx_host_embed_owner"):
+            ops.invalidate_host_ram_uva_view(self.get_submodule(self._pqx_host_embed_owner), allow_frozen=True)
         if hasattr(self, "_pqx_ple_owner"):
             self._pqx_ple_parent.ngram_embedding.close()
 

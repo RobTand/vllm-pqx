@@ -15,11 +15,13 @@ from functools import cache
 import torch
 
 from .dsv41 import Steps, TieredTable, step_state, tiered_engram
-from .dsv41_tables import FileRowSource, open_tables, table_specs
+from .dsv41_tables import FileRowSource, UvaEngramRowSource, open_tables, table_specs
 from .release import LOAD_FORMAT, RELEASE_ENV, VerifiedFile
-from .row_tables import table_source
+from .row_tables import OpenTable, table_source
 from .spec_ext import LEAF_TRELLIS_FORMATS, MOE_BOUNDARY_TOKENS, MOE_REFERENCE_TOKEN, require, split_tensor_key
-from .tiering import ENGRAM_MODE_ENV, detect_host_topology, parse_engram_mode
+from .tiering import (EMBED_MODE_ENV, ENGRAM_MODE_ENV, _pinned_alloc_bytes, detect_host_topology,
+                      parse_embed_mode, parse_engram_mode, run_all)
+from .uva_gather import EngramUvaPolicy, require_discrete_uva_capability
 
 ARCHITECTURE = "DeepseekV41ForCausalLM"
 # A checkpoint with the second name gets a clear refusal, because vLLM keys the settings of this model on the first one.
@@ -73,7 +75,11 @@ def check_engine(vllm_config, topology):
             f"DeepSeek V4.1 serves a pinned release: set {RELEASE_ENV} and --load-format {LOAD_FORMAT}")
     require(model.multimodal_config is None or model.multimodal_config.get_limit_per_prompt("image") == 0,
             "a PQX DeepSeek V4.1 artifact holds the text model only; pass --language-model-only")
-    require(host_steps_can_run(vllm_config), "the Engram rows are read from files in each step, which a full CUDA graph cannot do: pass --enforce-eager, "
+    use_uva = EngramUvaPolicy.from_env().mode == "pinned_host_uva"
+    require(not use_uva or topology.is_uma is False, "Engram UVA: uma_prohibited")
+    device_reads = use_uva and parse_embed_mode(os.environ.get(EMBED_MODE_ENV)) not in ("nvme", "rdma")
+    require(host_steps_can_run(vllm_config) or device_reads,
+            "the model reads rows from files in each step, which a full CUDA graph cannot do: pass --enforce-eager, "
             "or --compilation-config '{\"cudagraph_mode\": \"PIECEWISE\", \"use_breakable_cudagraph\": true}'")
     share = cache_config.gpu_memory_utilization
     require(topology.is_uma is not True or share is not None and share < 1.0,
@@ -133,25 +139,58 @@ def align_router_bias(cfg, text, hf_config):
 
 
 def open_engram(cfg, text, layers):
-    """owner -> FileRowSource of each table that a layer of this stage reads. The release names the file and its digest:
+    """owner -> source of each table that a layer of this stage reads. The release names the file and its digest:
     a ring sidecar of the config, or engram/L<layer>.safetensors with the planes of the source checkpoint."""
     local, tier = [n for n in text["engram_layer_ids"] if n in layers], parse_engram_mode(os.environ.get(ENGRAM_MODE_ENV))
     if not local:
         return {}
     device, ext = torch.get_default_device(), None
-    if device.type == "cuda":
-        import pqx_ext as ext
+    policy = EngramUvaPolicy.from_env()
     rings = {table.prefix: table.k for table in cfg.checkpoint.sidecar_specs}
-    specs, files, digests = {}, {}, {}
+    rates = {n: rings.get(f"layers.{n}.engram.embed_tokens") for n in local}
+    use_uva = policy.mode == "pinned_host_uva"
+    require(not use_uva or all(k is None for k in rates.values()), "Engram UVA requires e4m3_ue8m0, ring refused")
+    inventory = {k: table_specs(text, engram_k=k) for k in set(rates.values())}
+    specs = {n: inventory[k][f"L{n}"] for n, k in rates.items()}
+    if use_uva:
+        try:
+            import vllm.distributed as dist
+        except ModuleNotFoundError:
+            dist = None
+        ready = dist is not None and getattr(dist, "model_parallel_is_initialized", lambda: True)()
+        tp_size = dist.get_tensor_model_parallel_world_size() if ready else 1
+        require(tp_size == 1, "Engram UVA currently requires TP=1 until ranks share one host allocation")
+        topology = detect_host_topology(device=device)
+        require_discrete_uva_capability(device, topology=topology)
+        sizes = [s.rows * s.row_bytes for s in specs.values()]
+        for size in sizes:
+            reason = policy.refusal(size, topology.host_free_bytes)
+            if reason:
+                raise RuntimeError(f"Engram UVA: {reason}")
+        if parse_embed_mode(os.environ.get(EMBED_MODE_ENV)) == "host_ram":
+            embed = inventory[None]["embed"]
+            sizes.append(embed.rows * embed.row_bytes)
+        require(sum(map(_pinned_alloc_bytes, sizes)) + policy.min_host_free_bytes <= topology.host_free_bytes,
+                "Engram UVA: insufficient_host_memory for all pinned allocations")
+    elif device.type == "cuda":
+        import pqx_ext as ext
+    files, digests, sources = {}, {}, {}
     with ExitStack() as cleanup:
         for layer in local:
             owner = f"layers.{layer}.engram.embed_tokens"
             name = cfg.checkpoint.sidecar_files.get(owner, f"engram/L{layer}.safetensors")
-            specs[layer] = table_specs(text, engram_k=rings.get(owner))[f"L{layer}"]
             digests[layer] = cfg.release.digest(name)
             files[layer] = table_source(cfg.release, name, tier)
             if type(files[layer]) is VerifiedFile:
                 cleanup.callback(files[layer].close)
+        if use_uva:
+            for layer in local:
+                table = OpenTable(files[layer], specs[layer], digests[layer], tier)
+                source = UvaEngramRowSource.from_open_table(table, layer, device=device, topology=topology, policy=policy)
+                cleanup.callback(source.close)
+                sources[source.owner] = source
+            cleanup.pop_all()
+            return sources
         tables = open_tables(specs, files, digests, tier=tier, device=device, ext=ext)
         for table in tables.values():
             cleanup.callback(table.close)
@@ -282,6 +321,17 @@ class _PqxDeepseekV41:
             engram = self.language_model.model.layers[layer].engram
             require(engram is None or isinstance(engram.embed_tokens, TieredTable), f"layer {layer} has a resident Engram table")
         self._fp32_logits()
+
+    def close(self):
+        if self.engram_steps is not None:
+            self.engram_steps.abandon()
+        steps = [source.close for source in self.__dict__.get("_pqx_tables", {}).values()]
+        model = getattr(getattr(self, "language_model", None), "model", None)
+        embed = getattr(model, "embed_tokens", None)
+        close = getattr(getattr(embed, "quant_method", None), "close", None)
+        if callable(close):
+            steps.append(lambda: close(embed))
+        run_all(steps)
 
     def _fp32_logits(self):
         """The reference computes logits in FP32. vLLM rounds them to the model dtype, and cannot widen a quantized head."""

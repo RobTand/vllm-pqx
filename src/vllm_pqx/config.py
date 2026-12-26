@@ -220,7 +220,7 @@ def _resolve_host_ram_exec_device(layer) -> torch.device:
 
 class _HostRamEmbeddingMethod:
     """Keep an unquantized VocabParallelEmbedding table in pinned Host RAM on discrete GPUs (0 B VRAM),
-    gathered directly on CUDA/ROCm via zero-copy UVA Triton kernel (CUDA/HIP-Graph capturable, no CPU-sync fallback)."""
+    gathered directly on CUDA/ROCm via zero-copy UVA (CUDA/HIP-Graph capturable, no CPU-sync fallback)."""
 
     requires_device_loading = False
 
@@ -263,6 +263,9 @@ class _HostRamEmbeddingMethod:
                 w.data = pinned
             ops.invalidate_host_ram_uva_view(layer)
             ops.ensure_host_ram_uva_view(layer, layer.weight, dev, freeze=True)
+
+    def close(self, layer):
+        ops.invalidate_host_ram_uva_view(layer, allow_frozen=True)
 
     def embedding(self, layer, input_):
         return ops.host_ram_embedding_forward(input_, layer.weight, owner=layer)
