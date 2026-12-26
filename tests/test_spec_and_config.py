@@ -262,6 +262,10 @@ def test_sidecar_schema():
     storage = {NAME: DEFAULTS}
     validator.validate(summary)
     validator.validate(plain_summary)
+    boundaries = ["moe_reference_boundaries", "moe_tp_fp32_partial"]
+    for token in boundaries:
+        validator.validate(dict(plain_summary, must_understand=[token]))
+    assert not validator.is_valid(dict(plain_summary, must_understand=boundaries))
     validator.validate(dict(summary, tensor_storage=storage))
     validator.validate(dict(summary, tensor_storage=descriptors(dense())))
     validator.validate(dict(summary, leaf_defaults=DEFAULTS))

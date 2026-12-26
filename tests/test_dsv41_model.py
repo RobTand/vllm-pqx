@@ -96,6 +96,19 @@ def test_an_engine_that_cannot_serve_is_refused_at_the_start(runtime):
             dm.check_engine(engine(**bad), UMA)
 
 
+def test_missing_moe_boundary_token(runtime, tmp_path, monkeypatch):
+    from _dsv41 import one_layer, release
+
+    monkeypatch.setenv(dm.RELEASE_ENV, release(tmp_path, one_layer(), boundary=None))
+    monkeypatch.setattr(dm._PqxDeepseekV41, "_model_module", object())
+    config = engine()
+    config.quant_config = configured(runtime, tmp_path)
+    assert not config.quant_config._tied
+    monkeypatch.setattr(config.quant_config.release, "read", lambda name: pytest.fail(f"read {name} without an MoE boundary"))
+    with pytest.raises(ValueError, match="declares one of .*moe_reference_boundaries.*moe_tp_fp32_partial"):
+        dm._PqxDeepseekV41(vllm_config=config)
+
+
 def test_resident_tables_are_refused_on_unified_memory():
     stock = NS(model_config=NS(hf_config=NS(engram_num_embeddings=[384_006_168, 384_016_682], engram_head_dim=256)), engram_config=NS(peer_group_store=None))
     with pytest.raises(ValueError, match="the Engram tables take 202758032400 B"):

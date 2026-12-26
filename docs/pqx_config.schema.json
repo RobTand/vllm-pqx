@@ -573,6 +573,9 @@
         "must_understand": {
           "type": "array",
           "items": { "$ref": "#/$defs/mustUnderstandToken" },
+          "contains": { "enum": ["moe_reference_boundaries", "moe_tp_fp32_partial"] },
+          "minContains": 0,
+          "maxContains": 1,
           "uniqueItems": true
         },
         "ngram_sidecars": {
