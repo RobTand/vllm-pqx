@@ -180,7 +180,8 @@ def _ring_method(layer, leaf, config):
     spec = ring.validate_embed_ring_spec(leaf.name, *descriptor("trellis"), *descriptor("signs"),
                                          layer.embedding_dim, tied=config._tied)
     ops.register_custom_ops()
-    return ring.make_ring_embedding_method(spec, on_load=lambda k: config._record_shard(leaf, k, f"{leaf.name}.{k}"))
+    return ring.make_ring_embedding_method(
+        spec, on_load=lambda k, held: config._record_shard(leaf, k, f"{leaf.name}.{k}", held=held))
 
 
 def _normalize_cuda_device(dev: torch.device) -> torch.device:
