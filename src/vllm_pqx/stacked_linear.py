@@ -54,6 +54,13 @@ def lookup_stacked_linear(layer) -> StackedLinearSpec | None:
             return _REGISTRY[cls.__name__]
     return None
 
+
+def stack_planes(layer, index, leaf, activation):
+    """Keep each local trellis, scale pair and rate in the same stack slot."""
+    planes = (getattr(layer, f"_pqx_{p}_{index}") for p in ("trellis", "suh", "svh"))
+    return (*planes, leaf.plan.k4, activation)
+
+
 def urtq1_stack_leaves(leaves):
     """Normalize stacked leaves when URTQ1 or native 8-bit formats participate in the projection."""
     if not any(leaf.quant_format == QUANT_FORMAT_URTQ1 or leaf.quant_format in NATIVE_FORMATS for leaf in leaves):

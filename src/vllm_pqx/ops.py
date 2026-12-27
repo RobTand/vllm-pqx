@@ -15,7 +15,7 @@ from typing import Optional
 import torch
 from torch import Tensor
 
-from ._runtime import get_ext, get_urtq_ext, require_keywords
+from ._runtime import get_ext, get_urtq_ext, require_abi2, require_keywords
 from .native_dispatch import get_native_fp
 from .ring import _decode as _ring_decode, _embedding_forward
 from .runtime_contract import SLAB_ALIGNMENT, urtq1_moe_table_bytes
@@ -25,10 +25,17 @@ from .spec_ext import (
     QUANT_FORMAT_URTQ1,
     TILE,
     URTQ1_ACTIVATION_FORMATS,
+    QUARTER_SCHEDULES,
+    QUARTER_TOKEN,
     URTQ1_K2,
+    URTQ1_K4,
     URTQ1_MARKER,
     URTQ1_WEIGHT,
+    Urtq1LeafPlanV2,
     assert_activation_precision_monotonic,
+    bpw_to_k4,
+    check_plan_words,
+    k2_of,
     require,
 )
 from .tp_spans import pad_128
@@ -98,7 +105,10 @@ def load_shard(param, t, s, kind, norm, dim, ranges, *, alloc=None, discard=Fals
     if t.dtype != expected_dtype or t.is_neg() or any(step < 0 for step in t.stride()):
         raise ValueError(f"{s.name}.{kind} invalid dtype or negative view")
     if norm == "trellis":
-        if t.shape != (s.in_pad // TILE, s.out_pad // TILE, int(TILE * s.bits_per_weight)):
+        # A PQX 1.0 shard can be sliced before its serving plan exists.
+        q = bpw_to_k4(s.bits_per_weight, canonical=isinstance(s.plan, Urtq1LeafPlanV2))
+        require(q == s.plan.k4 if s.plan else q not in QUARTER_SCHEDULES, f"{s.name} urtq1 plan mismatch")
+        if t.shape != (s.in_pad // TILE, s.out_pad // TILE, 4 * q):
             raise ValueError(f"{s.name}.trellis invalid shape")
         t = select(dim, TILE)
     else:
@@ -1046,18 +1056,38 @@ class _Urtq1Handle:
         return work
 
 
-def _urtq1_operands(trellises, su, sv, k2):
-    require(trellises and len(trellises) == len(su) == len(sv) == len(k2), "URTQ1 incomplete native operands")
+def uses_abi2(leaves):
+    """Select one ABI for a layer before TP or EP removes any leaf."""
+    return any(s.quant_format == QUANT_FORMAT_URTQ1 and s.plan.k4 in QUARTER_SCHEDULES for s in leaves)
+
+
+def plan_rates(abi2, k4):
+    if abi2:
+        return {"k2": None, "k4": k4}
+    return {"k2": [k2_of(q) for q in k4]}
+
+
+def _urtq1_operands(trellises, su, sv, k2, k4):
+    require((k2 is None) != (k4 is None), "URTQ1 requires one rate unit")
+    rates = k4 if k4 is not None else k2
+    require(trellises and len(trellises) == len(su) == len(sv) == len(rates), "URTQ1 incomplete native operands")
     device = trellises[0].device
-    for b, u, v, rate in zip(trellises, su, sv, k2):
+    for b, u, v, rate in zip(trellises, su, sv, rates):
         require(all(t.device == device and t.is_contiguous() and not t.is_neg() and not t.is_conj()
                     and t.data_ptr() % 16 == 0 for t in (b, u, v)), "URTQ1 invalid native weight storage")
-        require(rate in URTQ1_K2 and u.ndim == v.ndim == 1 and u.numel() > 0 and v.numel() > 0
+        require(type(rate) is int and rate in (URTQ1_K4 if k4 is not None else URTQ1_K2), "invalid URTQ1 rate")
+        q = rate if k4 is not None else 2 * rate
+        require(u.ndim == v.ndim == 1 and u.numel() > 0 and v.numel() > 0
                 and u.numel() % TILE == v.numel() % TILE == 0
-                and b.shape == (u.numel() // TILE, v.numel() // TILE, 8 * rate)
+                and b.shape == (u.numel() // TILE, v.numel() // TILE, 4 * q)
                 and b.dtype == torch.int16 and u.dtype == v.dtype and u.dtype in (torch.half, torch.bfloat16),
                 "URTQ1 invalid native weight geometry or dtype")
-    return device
+        if k4 is not None:
+            check_plan_words(u.numel(), v.numel(), q)
+    ext = get_urtq_ext(device)
+    if k4 is not None:
+        require_abi2(ext)
+    return device, ext, (QUARTER_TOKEN, tuple(k4)) if k4 is not None else tuple(k2)
 
 
 def urtq1_activation_format(leaf):
@@ -1074,14 +1104,18 @@ def require_a16_role(prefix, role, leaves):
                 f"{prefix} {role} run A16 activations, but {leaf.name} declares {leaf.activation_format or leaf.activation_bits}")
 
 
-def prepare_urtq1_linear(trellises, su, sv, k2, act, pool, *, names=(), rows, head=False, grouped=False,
+def prepare_urtq1_linear(trellises, su, sv, k2, act, pool, *, k4=None, names=(), rows, head=False, grouped=False,
                         sidecar_sha256="", prefix="", tp_rank=0, tp_size=1):
-    device = _urtq1_operands(trellises, su, sv, k2)
-    require(1 <= len(k2) <= 4 and all(rate in URTQ1_K2 for rate in k2) and len({u.numel() for u in su}) == 1
-            and (not head or len(k2) == 1) and len(act) == len(k2), "URTQ1 invalid linear plan geometry")
+    device, ext, rate_key = _urtq1_operands(trellises, su, sv, k2, k4)
+    require(1 <= len(su) <= 4 and len({u.numel() for u in su}) == 1 and len(act) == len(su)
+            and (not head or len(su) == 1 and k4 is None), "URTQ1 invalid linear plan geometry")
     require(not (head or grouped) or all(a == "bf16" for a in act), f"{prefix} URTQ1 {'head' if head else 'grouped plan'} needs A16 activations")
-    ext = get_urtq_ext(device)
-    plan = ext.Urtq1LinearPlan(trellises, su, sv, k2, act, **({"grouped": True} if grouped else {}))
+    options = {"grouped": True} if grouped else {}
+    if k4 is not None:
+        require(sum(v.numel() for v in sv) < 2**31 - 64, "URTQ1 output width must fit int32")
+        plan = ext.Urtq1LinearPlanV2(trellises, su, sv, act, k4=k4, **options)
+    else:
+        plan = ext.Urtq1LinearPlan(trellises, su, sv, k2, act, **options)
     executed = tuple(plan.activation_formats())  # of each leaf: the declared format, or bf16 when this GPU has no kernel for it
     require(len(executed) == len(act), "URTQ1 invalid plan activation modes")
     for want, have in zip(act, executed):
@@ -1100,7 +1134,7 @@ def prepare_urtq1_linear(trellises, su, sv, k2, act, pool, *, names=(), rows, he
         prefix=prefix,
         tp_rank=tp_rank,
         tp_size=tp_size,
-        geometry=(k, n, bool(head), bool(grouped), tuple(int(r) for r in k2), tuple(v.numel() for v in sv), executed),
+        geometry=(k, n, bool(head), bool(grouped), rate_key, tuple(v.numel() for v in sv), executed),
         tensors=tuple(itertools.chain(trellises, su, sv)),
     )
     handle = _Urtq1Handle(plan, pool, device, k, n, plan_id=plan_id, rows=rows, selected=n if head else None)
@@ -1112,17 +1146,25 @@ def prepare_urtq1_linear(trellises, su, sv, k2, act, pool, *, names=(), rows, he
 
 
 def prepare_urtq1_moe(trellises, su, sv, codec, k2, rotation, g2l, h, i, topk, activation, limit, pool,
-                     *, names, rows, codecs, reference=False, round_expert_bf16=True, sidecar_sha256="", prefix="", tp_rank=0, tp_size=1,
+                     *, names, rows, codecs, k4=None, reference=False, round_expert_bf16=True, sidecar_sha256="", prefix="", tp_rank=0, tp_size=1,
                      ep_rank=0, ep_size=1):
     """reference applies w before the down projection. Without round_expert_bf16 no expert output is cast to BF16, so the
     output must be FP32: it can be a part of a sum over TP ranks."""
     require(reference or round_expert_bf16, "URTQ1 MoE has no unrounded plan with w after the down projection")
-    device = _urtq1_operands(trellises, su, sv, k2)
+    device, ext, rate_key = _urtq1_operands(trellises, su, sv, k2, k4)
     require(g2l.device == device and g2l.dtype == torch.long and g2l.ndim == 1 and g2l.is_contiguous()
             and not g2l.is_neg() and g2l.data_ptr() % 16 == 0, "URTQ1 invalid expert map storage")
-    plan = get_urtq_ext(device).Urtq1MoePlan(trellises, su, sv, codec, k2, rotation, g2l, h, i, topk, activation, limit,
-                                             **({"reference": True, "round_expert_bf16": round_expert_bf16} if reference else {}))
     roles = 2 if activation == "relu2_no_mul" else 3
+    options = {"reference": True, "round_expert_bf16": round_expert_bf16} if reference else {}
+    if k4 is not None:
+        require(len(k4) == len(codec) == len(rotation) == len(names) and len(k4) % roles == 0
+                and all(type(c) is int and c == 1 for c in codec) and all(type(r) is int and r == 0 for r in rotation)
+                and all((u.numel(), v.numel()) == ((i, h) if j % roles == roles - 1 else (h, i))
+                        for j, (u, v) in enumerate(zip(su, sv))), "invalid URTQ1 ABI 2 roles")
+        plan = ext.Urtq1MoePlanV2(trellises, su, sv, codec, rotation, g2l, h, i, topk, activation, limit,
+                                  k4=k4, **options)
+    else:
+        plan = ext.Urtq1MoePlan(trellises, su, sv, codec, k2, rotation, g2l, h, i, topk, activation, limit, **options)
     expected = _storage_sizes(itertools.chain(trellises, su, sv))
     live = _storage_sizes(plan.resident_tensors())
     map_key, = _storage_sizes((g2l,))
@@ -1141,7 +1183,7 @@ def prepare_urtq1_moe(trellises, su, sv, codec, k2, rotation, g2l, h, i, topk, a
         ep_size=ep_size,
         geometry=(
             int(h), int(i), int(topk), str(activation), limit_bits, bool(reference), bool(round_expert_bf16),
-            tuple(int(c) for c in codec), tuple(int(r) for r in k2),
+            tuple(int(c) for c in codec), rate_key,
             tuple(int(r) for r in rotation), tuple(str(c) for c in codecs),
         ),
         tensors=tuple(itertools.chain(trellises, su, sv, (g2l,))),

@@ -142,6 +142,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
         aliases = {r: {p, r, _ROLE_ALIASES[r]} for r, p in roles.items()}
         require(sum(map(len, aliases.values())) == len(set().union(*aliases.values())),
                 f"{self.prefix} ambiguous expert role names")
+        self._abi2 = ops.uses_abi2(self.leaves.values())
         shards, rates = {}, []
         for e in range(self.global_num_experts):
             for role, proj in roles.items():
@@ -157,18 +158,16 @@ class PqxMoEMethod(FusedMoEMethodBase):
                 require(not s.is_ring_embedding and s.quant_format == QUANT_FORMAT_URTQ1,
                         f"{name} expected a urtq1 expert leaf")
                 shards[role, e] = s, ops.wire_kinds(s)
-            gu = shards["w1", e][0].bits_per_weight
-            if self.gated and gu != shards["w3", e][0].bits_per_weight:
-                if self.config:
-                    require("split_gate_up_k" in self.config.checkpoint.must_understand,
-                            f"{self.prefix}.{e} undeclared split_gate_up_k")
-            rates.append((round(2 * gu), round(2 * shards["w2", e][0].bits_per_weight)))
+            gate, down = shards["w1", e][0].plan, shards["w2", e][0].plan
+            if self.config and self.gated and gate.k4 != shards["w3", e][0].plan.k4:
+                require("split_gate_up_k" in self.config.checkpoint.must_understand,
+                        f"{self.prefix}.{e} undeclared split_gate_up_k")
+            rates.append((gate.k4, down.k4) if self._abi2 else (gate.k2, down.k2))
         if len(shards) != len(self.leaves) or len(set(roles.values())) != len(roles):
             raise ValueError(f"{self.prefix} unexpected expert projections")
         self.is_mixed = len(set(rates)) > 1
-        mixed_roles = any(len({shards[r, e][0].bits_per_weight for e in range(self.global_num_experts)}) > 1
-                          for r in roles)
-        if self.config and mixed_roles:
+        mixed_up = self.gated and len({shards["w3", e][0].plan.k4 for e in range(self.global_num_experts)}) > 1
+        if self.config and (self.is_mixed or mixed_up):
             require("per_expert_mixed_k" in self.config.checkpoint.must_understand,
                     f"{self.prefix} undeclared per_expert_mixed_k")
         self.roles, self.shards, self.rates = roles, shards, rates
@@ -183,7 +182,8 @@ class PqxMoEMethod(FusedMoEMethodBase):
             self.bind(layer)
         require(params_dtype in ((torch.bfloat16,) if self.boundary else _INPUT_DTYPES), f"{self.prefix} expected FP16 or BF16 params_dtype")
         if self.boundary:
-            ops.require_keywords(ops.get_urtq_ext(torch.get_default_device()), "Urtq1MoePlan")
+            name = "Urtq1MoePlanV2" if self._abi2 else "Urtq1MoePlan"
+            ops.require_keywords(ops.get_urtq_ext(torch.get_default_device()), name)
         self._params_dtype = params_dtype
         width = intermediate_size_per_partition
         if num_experts != self.local_num_experts or type(width) is not int or width <= 0:
@@ -305,7 +305,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
         s = self.shards[role, expert][0]
         d, n = (self.inter_logical, self.hidden_size) if role == "w2" else (self.hidden_size, self.inter_logical)
         if plane == "trellis":
-            return d // TILE, n // TILE, int(TILE * s.bits_per_weight)
+            return d // TILE, n // TILE, s.plan.tile_words
         return (d,) if plane == "suh" else (n,)
 
     def _urtq1_load_planes(self, device):
@@ -399,7 +399,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
             for planes, kind in zip((trellises, su, sv), _PLANES):
                 planes.append(self._plane_views[role, kind, local])
             codecs.append(1)
-            rates.append(int(2 * leaf.bits_per_weight))
+            rates.append(leaf.plan.k4)
             rotations.append(_ROTATION_CODES[leaf.rotation["sides"]])
             names.append(leaf.name)
         sizes, rows = ops.urtq1_capture_bounds()
@@ -409,9 +409,9 @@ class PqxMoEMethod(FusedMoEMethodBase):
         ep_rank = getattr(self.moe, "ep_rank", 0)
         ep_size = getattr(self.moe, "ep_size", 1)
         self._urtq_handle = ops.prepare_urtq1_moe(
-            trellises, su, sv, codecs, rates, rotations, g2l_tensor,
-            self.hidden_size, self.inter_logical, self.topk,
-            self._native_activation, self.act_limit, self._urtq_pool,
+            trellises, su, sv, codecs, **ops.plan_rates(self._abi2, rates),
+            rotation=rotations, g2l=g2l_tensor, h=self.hidden_size, i=self.inter_logical, topk=self.topk,
+            activation=self._native_activation, limit=self.act_limit, pool=self._urtq_pool,
             names=names, rows=rows, codecs=("urtq1",), **(MOE_BOUNDARIES[self.boundary]["native"] if self.boundary else {}),
             sidecar_sha256=sidecar_sha256, prefix=self.prefix,
             tp_rank=0 if tp_rank is None else tp_rank,
@@ -425,6 +425,8 @@ class PqxMoEMethod(FusedMoEMethodBase):
         warm_key = ("urtq1", self.hidden_size, self.inter_logical, self.local_num_experts, self.topk,
                     self._native_activation, self.act_limit, self.boundary, self._params_dtype, ("urtq1",),
                     device, ops.stream_id(device))
+        if self._abi2:
+            warm_key += (tuple(rates),)
         seen = self.config._warm_moe_keys if self.config else None
         if seen is None or warm_key not in seen:
             with self._urtq_pool.suppress_dispatch():

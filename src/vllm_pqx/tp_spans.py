@@ -6,8 +6,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from .spec_ext import (
-    DEFAULT_NATIVE_ROTATION, MAX_SAFETENSORS_HEADER_BYTES, NATIVE_FORMATS, PAD_TO,
-    QUANT_FORMAT_URTQ1, TILE, URTQ1_SUFFIXES, WIRE_WIDTH, _read_header, _tensor_bounds,
+    COMPAT_PQX, COMPAT_PQX_11, DEFAULT_NATIVE_ROTATION, MAX_SAFETENSORS_HEADER_BYTES, NATIVE_FORMATS, PAD_TO,
+    QUANT_FORMAT_URTQ1, TILE, URTQ1_SUFFIXES, Urtq1LeafPlanV2, WIRE_WIDTH, _read_header, _tensor_bounds,
     require, split_tensor_key, validate_native_leaf, validate_urtq1_leaf,
 )
 
@@ -144,7 +144,9 @@ def urtq1_ranges(segments):
 
 def _urtq1(leaf, parts, row):
     logical = None if leaf.logical_shape is None else list(leaf.logical_shape)
-    plan = validate_urtq1_leaf(leaf.name, parts, leaf.bits_per_weight, leaf.rotation, logical=logical)
+    profile = COMPAT_PQX_11 if isinstance(leaf.plan, Urtq1LeafPlanV2) else COMPAT_PQX
+    plan = validate_urtq1_leaf(leaf.name, parts, leaf.bits_per_weight, leaf.rotation, logical=logical,
+                               compat_profile=profile)
     require(leaf.plan is None or leaf.plan == plan, f"{leaf.name} urtq1 plan mismatch")
     return (plan.in_features if row else plan.out_features), TILE, {
         "ext.trellis": (0 if row else 1, TILE), "su" if row else "sv": (0, 1),

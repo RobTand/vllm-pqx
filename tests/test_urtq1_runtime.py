@@ -1,19 +1,25 @@
 import gc
+import hashlib
+import json
 import sys
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from torch.nn import functional as F
 
-from _urtq1 import checkpoint, decode, descriptor, payload, tensors, weight
+from _urtq1 import (ASSETS, QUARTER, QUARTER_RATES, RATES, V11, checkpoint, decode, decode_k4, descriptor,
+                    payload, tensors, weight)
 from _checkpoint import configured
 from test_linear_and_ops import vllm_ops
 import vllm_pqx
 from vllm_pqx import _runtime, ops, tiering
 from vllm_pqx.runtime_contract import (
     URTQ1_RUNTIME_CONTRACT,
+    URTQ1_RUNTIME_CONTRACT_V2,
     urtq1_leaf_bytes,
+    urtq1_leaf_bytes_k4,
     urtq1_moe_slab_bytes,
     urtq1_moe_table_bytes,
     stacked_codec_set_admitted,
@@ -1215,3 +1221,201 @@ def test_runtime_contract_publishes_the_boundaries_that_the_reader_keeps():
     model, = c["models"].values()
     assert [*c["models"]] == [dsv41_model.ARCHITECTURE] and model["class"] == "vllm_pqx.dsv41_model:PqxDeepseekV41ForCausalLM"
     assert "tp" not in model["topologies"]["moe_reference_boundaries"] and model["engram_rows"] == tiering.ENGRAM_MODES
+
+
+ALL_RATES = tuple(sorted((*RATES, *QUARTER_RATES)))
+Q_VALUES = [2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 32]
+
+
+def _codes(trellis, q):
+    widths = URTQ1_RUNTIME_CONTRACT_V2["schedules"][str(q)]
+    matrix = np.block([[decode_k4(tile.tobytes(), widths)[0] for tile in row] for row in trellis.numpy()])
+    return torch.from_numpy(matrix).float()
+
+
+class LinearV2(ReferenceLinear):
+    def __init__(self, trellises, su, sv, act, grouped=False, *, k4):
+        self.k4, self.act, self.grouped = list(k4), act, grouped
+        self.views = list(zip(trellises, su, sv))
+        self.codes = [_codes(b, q) for b, q in zip(trellises, k4)]
+        self.calls, self.fused_biases, self.workspace_queries = [], [], 0
+
+
+class MoeV2(ReferenceMoe):
+    def __init__(self, trellises, su, sv, codec, rotation, g2l, h, i, topk, activation, limit,
+                 reference=False, round_expert_bf16=True, *, k4):
+        self.experts = sum(e != -1 for e in g2l.tolist())
+        self.roles = 2 if activation == "relu2_no_mul" else 3
+        self.g2l, self.limit, self.h, self.i, self.topk = g2l, limit, h, i, topk
+        self.activation = activation
+        self.views = [*trellises, *su, *sv, g2l]
+        self.weights = [_codes(b, q) * u.float()[:, None] * v.float() for b, q, u, v in zip(trellises, k4, su, sv)]
+        pointers = [[t.data_ptr() for t in group] for group in zip(trellises, su, sv)]
+        fields = [[q, c, r, len(u), len(v), int(u.dtype == torch.bfloat16)]
+                  for q, c, r, u, v in zip(k4, codec, rotation, su, sv)]
+        self.tables = [torch.tensor(pointers, dtype=torch.long).view(self.experts, self.roles, 3),
+                       torch.tensor(fields, dtype=torch.int32).view(self.experts, self.roles, 6),
+                       torch.arange(self.experts, dtype=torch.int32)]
+
+
+@pytest.fixture
+def abi2(urtq_native):
+    urtq_native.URTQ1_ABI_VERSIONS = (1, 2)
+    urtq_native.Urtq1LinearPlanV2 = LinearV2
+    urtq_native.Urtq1MoePlanV2 = MoeV2
+    return urtq_native
+
+
+def test_v11_contract_and_all_byte_vectors():
+    def digest(table):
+        return hashlib.sha256(json.dumps(table, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    assert digest(URTQ1_RUNTIME_CONTRACT) == "7bae4c67a6b8c90acc6b129126f4dad70ac337b71c9913b058af6fbf3db639f5"
+    c = URTQ1_RUNTIME_CONTRACT_V2
+    assert set(c) == {"schema", "abi_version", "k4", "capability_token", "schedules", "phase", "codebook_sha256",
+                      "marker", "leaf", "moe", "targets"}
+    assert c["schema"] == "vllm_pqx.urtq1_runtime_contract.v2" and c["abi_version"] == 2
+    assert c["k4"] == Q_VALUES and c["capability_token"] == QUARTER
+    assert c["phase"] == {"rol": 5, "xor": 42435} and c["marker"]["value"] == 0x31515455
+    assert c["moe"]["role_meta_fields"] == ["k4", "codec", "rot", "kp", "np", "scale_bf16"]
+    assert c["leaf"]["byte_function"] == "urtq1_leaf_bytes_k4"
+    golden = json.loads((ASSETS / "v11.json").read_text())
+    assert c["codebook_sha256"] == golden["book"]
+    assert digest(c) == "0bf23998b4fc32adcb8609b4a31d81b01c2eba523241a9371b4a5d8b0aa9ae55"
+    assert set(c["targets"]) == _runtime.URTQ1_CUDA_TARGETS | _runtime.URTQ1_ROCM_TARGETS
+    shifts = ["1010", "1110", "1111", "2111", "1212", "2221", "2222", "2323", "3333",
+              "3434", "4444", "4545", "5555", "5656", "6666", "6767", "7777", "8888"]
+    assert c["schedules"] == {str(q): list(map(int, s)) for q, s in zip(Q_VALUES, shifts)}
+    for row in golden["resident"]:
+        k, n, e = row["k"], row["n"], row["e"]
+        assert urtq1_leaf_bytes_k4(k, n, row["k4"]) == row["leaf"]
+        assert urtq1_moe_slab_bytes([row["trellis"], 2 * k, 2 * n]) == row["slot"]
+        assert urtq1_moe_table_bytes(e, 3, e) + 3 * e * row["slot"] == row["moe"]
+
+
+@pytest.mark.parametrize("q", Q_VALUES)
+def test_v11_byte_inventory(q):
+    for wire in (False, True):
+        for d in (0, 2, 4):
+            size = urtq1_leaf_bytes_k4(16, 32, q, bias_itemsize=d, wire=wire)
+            assert size == 16 * q + 96 + 32 * d + 4 * wire
+            if q not in (2, 3, 5, 7):
+                assert size == urtq1_leaf_bytes(16, 32, q // 2, bias_itemsize=d, wire=wire)
+
+
+@pytest.mark.parametrize("q", [None, False, 0, 1, 2.0, 9, 30, 33, "2"])
+def test_v11_refuses_bad_prices(q):
+    with pytest.raises(ValueError):
+        urtq1_leaf_bytes_k4(16, 16, q)
+
+
+@pytest.mark.parametrize("fault", ["v1", "missing_linear", "missing_moe", "wrong_signature", "bad_version", "bool"])
+def test_v11_refuses_incomplete_abi_before_shard(runtime, tmp_path, abi2, monkeypatch, fault):
+    from vllm_pqx import spec
+
+    if fault == "v1":
+        del abi2.URTQ1_ABI_VERSIONS
+    elif fault == "missing_linear":
+        del abi2.Urtq1LinearPlanV2
+    elif fault == "missing_moe":
+        del abi2.Urtq1MoePlanV2
+    elif fault == "wrong_signature":
+        abi2.Urtq1LinearPlanV2 = ReferenceLinear
+    elif fault == "bad_version":
+        abi2.URTQ1_ABI_VERSIONS = (1, 2.0)
+    else:
+        abi2.URTQ1_ABI_VERSION = True
+    checkpoint(tmp_path, payload("p", rate=0.5), {"p": descriptor(0.5)}, tokens=(QUARTER,), changes=V11)
+    monkeypatch.setattr(spec, "_physical", lambda *a: pytest.fail("read a shard on an incompatible runtime"))
+    with pytest.raises(ImportError, match="ABI 2|keyword-only"):
+        configured(runtime, tmp_path)
+
+
+def test_v11_loader_rechecks_abi_on_the_worker(runtime, abi2, tmp_path, monkeypatch):
+    from _dsv41 import pin
+    from vllm_pqx import loader, release
+
+    data = payload("p", rate=1.25)
+    checkpoint(tmp_path, data, {"p": descriptor(1.25)}, tokens=(QUARTER,), changes=V11)
+    monkeypatch.setenv(release.RELEASE_ENV, pin(tmp_path))
+    cfg = configured(runtime, tmp_path)
+    seen = {}
+    vllm = SimpleNamespace(quant_config=cfg, model=SimpleNamespace(load_weights=seen.update))
+    model = SimpleNamespace(model=str(tmp_path))
+    reader = loader.PqxModelLoader()
+    abi2.URTQ1_ABI_VERSIONS = (1,)
+    with pytest.raises(ImportError, match="ABI 2"):
+        reader.load_model(vllm, model)
+    assert not seen
+    abi2.URTQ1_ABI_VERSIONS = (1, 2)
+    reader.load_model(vllm, model)
+    assert seen.keys() == data.keys()
+    assert all(torch.equal(seen[k], t) for k, t in tensors(data).items())
+
+
+@pytest.mark.parametrize("rate,q", tuple(zip(ALL_RATES, Q_VALUES)))
+@pytest.mark.parametrize("stack", [False, True])
+def test_v11_physical_rank_residency(runtime, abi2, tmp_path, rate, q, stack):
+    names = ["gate_proj", "up_proj"] if stack else ["proj"]
+    rates = [rate, 0.5] if stack else [rate]
+    v2 = stack or rate in QUARTER_RATES
+    data, leaves = {}, {}
+    for i, (name, bits) in enumerate(zip(names, rates)):
+        data.update(payload(name, 16, 32, bits, seed=i))
+        leaves[name] = descriptor(bits)
+    checkpoint(tmp_path, data, leaves, tokens=(QUARTER,) if v2 else (), changes=V11 if v2 else {})
+    layer = runtime.linear.MergedColumnParallelLinear() if stack else runtime.linear.ColumnParallelLinear()
+    layer.tp_size, layer.tp_rank = 2, 1
+    method = load_linear(runtime, tmp_path, layer, "gate_up_proj" if stack else "proj", data, k=16,
+                         widths=[16] * len(names), ids={s: i if stack else None for i, s in enumerate(names)},
+                         column_size=32 * len(names))
+    plan = method._urtq_handle.plan
+    if v2:
+        assert type(plan) is LinearV2 and plan.k4 == ([q, 2] if stack else [q])
+    else:
+        assert type(plan) is ReferenceLinear
+    for (trellis, su, sv), name in zip(plan.views, names):
+        source = tensors(data)
+        assert torch.equal(trellis, source[name + ".ext.trellis"][:, 1:])
+        assert torch.equal(su, source[name + ".su"]) and torch.equal(sv, source[name + ".sv"][16:])
+    layer.register_buffer("bias", torch.zeros(16 * len(names), dtype=torch.float32))
+    layer.register_buffer("bias_view", layer.bias.view(-1))
+    actual = sum(t.untyped_storage().nbytes() for t in ops.resident_tensors(layer))
+    assert actual - sum(urtq1_leaf_bytes_k4(16, 16, r, bias_itemsize=4) for r in ([q, 2] if stack else [q])) == 0
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_v11_grouped_tp_selects_abi_before_partition(runtime, tmp_path, abi2, rank):
+    from test_dsv41 import K, N, WO_A, GroupedLinear, artifact, bind, fixed, grouped_layer
+
+    class GroupedV2(LinearV2):
+        result = GroupedLinear.result
+
+    abi2.Urtq1LinearPlanV2 = GroupedV2
+    rates = (0.5, 0.75, 1.25, 1.75, 1, 1.5, 2, 3)
+    leaves = {f"{WO_A}.g{g}": descriptor(rate) for g, rate in enumerate(rates)}
+    data = {k: v for name, rate in zip(leaves, rates) for k, v in payload(name, K, N, rate).items()}
+    cfg = configured(runtime, artifact(tmp_path, data | fixed(), leaves, tokens=(QUARTER,), changes=V11))
+    layer = grouped_layer(runtime, 2, rank)
+    bind(cfg, layer, data)
+    handle, = layer._pqx_urtq1_plans
+    plan = handle.plan
+    assert type(plan) is GroupedV2 and plan.grouped
+    assert plan.k4 == ([2, 3, 5, 7] if rank == 0 else [4, 6, 8, 12])
+    held = [buf for key, (_, _, buf) in data.items() if key in cfg.written_keys and not key.endswith(".urtq1")]
+    assert sum(t.untyped_storage().nbytes() for t in ops.resident_tensors(layer)) == sum(map(len, held))
+
+
+def test_v11_plan_word_limit_and_legacy_rate_guard():
+    from vllm_pqx.spec_ext import k2_of, validate_urtq1_leaf
+
+    for q in (2, 3, 5, 7, 30, True, 4.0):
+        with pytest.raises(ValueError, match="ABI 1"):
+            k2_of(q)
+    k, n = 2**19, 2**18
+    parts = {"ext.trellis": ("I16", [k // 16, n // 16, 8]), "su": ("F16", [k]),
+             "sv": ("F16", [n]), "urtq1": ("I32", [])}
+    with pytest.raises(ValueError, match="int32"):
+        validate_urtq1_leaf("proj", parts, 0.5, descriptor(0.5)["rotation"], compat_profile="pqx-1.1")
+    with pytest.raises(ValueError, match="int32"):
+        urtq1_leaf_bytes_k4(k, n, 2)

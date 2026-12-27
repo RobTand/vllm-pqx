@@ -1,4 +1,4 @@
-"""Validate effective PQX v1.0 metadata against physical tensor descriptors."""
+"""Validate effective PQX metadata against physical tensor descriptors."""
 
 import io
 import json
@@ -18,11 +18,19 @@ CODEBOOK = RING_CODEBOOK
 URTQ1_MARKER = 0x31515455
 URTQ1_WEIGHT = "urtq1_trellis"
 URTQ1_K2 = (*range(2, 15), 16)
+URTQ1_K4_V1 = tuple(2 * k2 for k2 in URTQ1_K2)
+QUARTER_TOKEN = "urtq1_quarter_rates_v1"
+QUARTER_SCHEDULES = {2: [1, 0, 1, 0], 3: [1, 1, 1, 0], 5: [2, 1, 1, 1], 7: [2, 2, 2, 1]}
+QUARTER_RATES = tuple(q / 4 for q in QUARTER_SCHEDULES)
+URTQ1_K4 = tuple(sorted((*URTQ1_K4_V1, *QUARTER_SCHEDULES)))
+_BPW_TO_K4 = {q / 4: q for q in URTQ1_K4}
 URTQ1_SUFFIXES = ("ext.trellis", QUANT_FORMAT_URTQ1, "su", "sv")
 CODEBOOKS = frozenset({URTQ1_CODEBOOK, NONE_CODEBOOK})
 LEAF_TRELLIS_FORMATS = frozenset({QUANT_FORMAT_URTQ1})
 FORMAT_VERSION = "1.0"
 COMPAT_PQX = "pqx-1.0"
+COMPAT_PQX_11 = "pqx-1.1"
+PROFILES = {FORMAT_VERSION: COMPAT_PQX, "1.1": COMPAT_PQX_11}
 PAD_TENSOR_PREFIX = "__pqx_pad__."
 PAD_TENSOR_PREFIXES = (PAD_TENSOR_PREFIX,)
 SIDECAR_NGRAM = "ngram_embedding.safetensors"
@@ -48,6 +56,7 @@ RESERVED_MUST_UNDERSTAND_TOKENS = frozenset({
     "bf16_scales", "pad_tensors", "urtq1",
     "per_leaf_activation_precision", URTQ1_ACTIVATION_PRECISION_TOKEN, *MOE_BOUNDARY_TOKENS,
 })
+SUPPORTED_TOKENS = RESERVED_MUST_UNDERSTAND_TOKENS | {QUARTER_TOKEN}
 ACTIVATION_PRECISION_BITS = (4, 8, 16)
 DEFAULT_ACTIVATION_BITS = 16
 DEFAULT_DECODE_M_THRESHOLD = 8
@@ -252,8 +261,33 @@ def _json(data):
     return obj
 
 
-def read_metadata(path, data=None):
+def _rate_json(data):
+    """Validate decimal rate tokens before a binary64 conversion can round them to a supported rate."""
+    from decimal import Decimal
+
+    def numbers(value):
+        if type(value) is list:
+            return [numbers(item) for item in value]
+        return float(value) if type(value) is Decimal else value
+
+    def exact(pairs):
+        obj = _unique(pairs)
+        rate = obj.get("bits_per_weight")
+        if type(rate) is Decimal:
+            require(rate in _BPW_TO_K4, "invalid urtq1 bits_per_weight")
+        for key, value in pairs:
+            if type(value) in (list, Decimal):
+                obj[key] = numbers(value)
+        return obj
+
+    obj = json.loads(data, parse_float=Decimal, object_pairs_hook=exact, parse_constant=_reject_constant)
+    require(isinstance(obj, dict), "invalid JSON object")
+    return obj
+
+
+def read_metadata(path, data=None, *, exact_rates=False):
     """Parse a metadata file. data holds its bytes when the caller has hashed them, so nobody reads the path twice."""
+    parse = _rate_json if exact_rates else _json
     limit = MAX_METADATA_BYTES
     message = f"{path.name} exceeds metadata limit of {limit} bytes"
     with (path.open("rb") if data is None else io.BytesIO(data)) as raw:
@@ -261,7 +295,7 @@ def read_metadata(path, data=None):
         if path.suffix == ".json":
             data = raw.read(limit + 1)
             require(len(data) <= limit, message)
-            return _json(data)
+            return parse(data)
         errors = (OSError, EOFError)
         if path.suffix == ".gz":
             import gzip
@@ -293,7 +327,7 @@ def read_metadata(path, data=None):
                     require(len(buf) <= limit, message)
         except errors as exc:
             raise ValueError(f"invalid compressed metadata {path.name}") from exc
-    return _json(buf)
+    return parse(buf)
 
 
 def valid_shape(shape):
@@ -396,13 +430,15 @@ def read_header(file, size=None, widths=WIRE_WIDTH):
 
 
 def validate_extended_tokens(must_understand, required_tokens, supported_tokens, compat_profile):
-    require(compat_profile == COMPAT_PQX, "invalid compat_profile")
+    require(compat_profile in PROFILES.values(), "invalid compat_profile")
     for group in (must_understand, required_tokens, supported_tokens):
         require(isinstance(group, (list, tuple, set, frozenset)) and
                 all(isinstance(t, str) for t in group), "invalid must_understand tokens")
     tokens = frozenset(must_understand)
     require(len(tokens) == len(must_understand), "duplicate must_understand tokens")
-    unknown = (tokens | set(required_tokens)) - RESERVED_MUST_UNDERSTAND_TOKENS
+    require((QUARTER_TOKEN in tokens) == (compat_profile == COMPAT_PQX_11),
+            f"{QUARTER_TOKEN} requires exactly {COMPAT_PQX_11}")
+    unknown = (tokens | set(required_tokens)) - SUPPORTED_TOKENS
     missing = set(required_tokens) - tokens
     unsupported = tokens - set(supported_tokens)
     require(not unknown, f"unknown must_understand {sorted(unknown)}")
@@ -435,6 +471,23 @@ def rotation_tokens(name, rotation, default):
     return tokens
 
 
+def bpw_to_k4(rate, *, canonical=True):
+    """Look up an exact rate. Only PQX 1.0 permits a float for a whole rate."""
+    require(type(rate) in (int, float) and rate in _BPW_TO_K4
+            and (not canonical or type(rate) is int or not rate.is_integer()), "invalid urtq1 bits_per_weight")
+    return _BPW_TO_K4[rate]
+
+
+def k2_of(k4):
+    require(type(k4) is int and k4 in URTQ1_K4_V1, "URTQ1 ABI 1 cannot represent this k4")
+    return k4 // 2
+
+
+def check_plan_words(k, n, k4):
+    require(max(k, n) < 2**31 and (k // TILE) * (n // TILE) * (2 * k4) < 2**31,
+            "URTQ1 dimensions and trellis word count must fit int32")
+
+
 @dataclass(frozen=True)
 class Urtq1LeafPlan:
     in_features: int
@@ -444,16 +497,37 @@ class Urtq1LeafPlan:
     scale_dtype: str
     required_tokens: frozenset[str]
 
+    @property
+    def k4(self):
+        return 2 * self.k2
 
-def validate_urtq1_leaf(name, parts, rate, rotation, *, logical=None, tile_words=None):
-    require(type(rate) in (int, float) and rate * 2 in URTQ1_K2, f"{name} urtq1 bits_per_weight")
+
+@dataclass(frozen=True)
+class Urtq1LeafPlanV2:
+    in_features: int
+    out_features: int
+    k4: int
+    tile_words: int
+    scale_dtype: str
+    required_tokens: frozenset[str]
+
+    @property
+    def k2(self):
+        return k2_of(self.k4)
+
+
+def validate_urtq1_leaf(name, parts, rate, rotation, *, logical=None, tile_words=None, compat_profile=COMPAT_PQX):
+    require(compat_profile in PROFILES.values(), "invalid compat_profile")
+    k4 = bpw_to_k4(rate, canonical=compat_profile == COMPAT_PQX_11)
     tokens = rotation_tokens(name, rotation, DEFAULT_TRELLIS_ROTATION)
     require(rotation["kind"] == "none", f"{name} urtq1 rotation must be none")
     expected = set(URTQ1_SUFFIXES)
     require(parts.keys() in (expected, expected | {"bias"}), f"{name} urtq1 tensor suffixes")
     dtype, dims = parts["ext.trellis"]
-    k2 = int(rate * 2)
-    words = 8 * k2
+    if k4 in QUARTER_SCHEDULES:
+        require(compat_profile == COMPAT_PQX_11, f"{name} urtq1 bits_per_weight requires {COMPAT_PQX_11}")
+        tokens.add(QUARTER_TOKEN)
+    words = 4 * k4
     require(dtype == "I16" and len(dims) == 3 and all(type(v) is int and v > 0 for v in dims)
             and dims[2] == words and (tile_words is None or type(tile_words) is int and tile_words == words),
             f"{name} urtq1 trellis dtype, shape or tile_words")
@@ -466,14 +540,18 @@ def validate_urtq1_leaf(name, parts, rate, rotation, *, logical=None, tile_words
     if "bias" in parts:
         tag, dims = parts["bias"]
         require(tag in FLOAT_DTYPES and dims == [n], f"{name} urtq1 bias dtype or shape")
-    return Urtq1LeafPlan(k, n, k2, words, scale_dtype, frozenset(tokens | {"urtq1"}))
+    required = frozenset(tokens | {"urtq1"})
+    if compat_profile == COMPAT_PQX_11:
+        check_plan_words(k, n, k4)
+        return Urtq1LeafPlanV2(k, n, k4, words, scale_dtype, required)
+    return Urtq1LeafPlan(k, n, k2_of(k4), words, scale_dtype, required)
 
 
 def validate_pad_tensors(ordered_keys, has_index, compat_profile, must_understand):
     pads, seen_shard, pad_after_shard = set(), False, False
     for key in ordered_keys:
         if is_pad_key(key):
-            require(compat_profile == COMPAT_PQX, "pad_tensors require pqx-1.0 profile")
+            require(compat_profile in PROFILES.values(), "pad_tensors require a PQX profile")
             require(isinstance(must_understand, (list, tuple, set, frozenset))
                     and "pad_tensors" in must_understand, "undeclared pad_tensors")
             require(has_index is True, "pad_tensors require index")

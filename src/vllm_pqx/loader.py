@@ -8,8 +8,9 @@ import torch
 from vllm.model_executor.model_loader import register_model_loader
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 
+from ._runtime import require_abi2
 from .release import LOAD_FORMAT
-from .spec_ext import TORCH_TO_WIRE_DTYPE, read_header, require
+from .spec_ext import COMPAT_PQX_11, TORCH_TO_WIRE_DTYPE, read_header, require
 
 DTYPES = {wire: getattr(torch, name.removeprefix("torch.")) for name, wire in TORCH_TO_WIRE_DTYPE.items()}
 
@@ -32,6 +33,8 @@ class PqxModelLoader(DefaultModelLoader):
         quant = vllm_config.quant_config
         self.release = getattr(quant, "release", None)
         require(self.release is not None, "--load-format pqx needs a PQX release and PQX_RELEASE_SHA256")
+        if quant.checkpoint.compat_profile == COMPAT_PQX_11:
+            require_abi2()  # Each worker can have a different extension from the process that parsed the config.
         self.shards = sorted(set(quant.checkpoint.key_files.values()))
         return super().load_model(vllm_config, model_config, prefix)
 
