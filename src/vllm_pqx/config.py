@@ -19,6 +19,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 
 from . import ops, ring
+from ._runtime import require_abi2
 from .delegate import NativeDelegationRegistry, _stock_config, declared_activation_bits
 from .grouped_linear import PqxGroupedLinearMethod, group_leaves, is_grouped_linear
 from .linear import PqxLinearMethod
@@ -536,7 +537,7 @@ class PqxConfig(QuantizationConfig):
             raise ValueError("PQX requires a local checkpoint directory for physical shard validation")
         self.release = Release.from_environ(model_name)
         ck = load_and_validate_checkpoint(model_name, hf_config=hf_config, release=self.release,
-                                          auxiliary_groups=self._auxiliary_groups.values())
+                                          auxiliary_groups=self._auxiliary_groups.values(), check_abi2=require_abi2)
         self._sidecar_bindings = _resolve_sidecars(model_name, ck, self._sidecar_override)
         self.native = NativeDelegationRegistry(ck.must_understand)
         self._raw_leaves = ck.leaves

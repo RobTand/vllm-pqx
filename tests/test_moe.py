@@ -11,6 +11,8 @@ from vllm_pqx import ops, spec
 from vllm_pqx.spec_ext import URTQ1_MARKER, Urtq1LeafPlan
 
 from _checkpoint import configured, dense, write
+from _urtq1 import QUARTER, V11, checkpoint, descriptor, payload, tensors
+from test_urtq1_runtime import ALL_RATES, Q_VALUES, LinearV2, MoeV2, abi2, urtq_native
 
 PARENTS = {"model.layers.0.conv.conv.weight": ("BF16", [128, 1, 3], bytes(768)),
            "model.layers.2.feed_forward.expert_bias": ("F32", [2], bytes(8))}
@@ -242,6 +244,7 @@ def test_mixed(runtime, urtq_moe, tmp_path):
     load(layer, method, MIXED)
     assert method.is_mixed
     plan = urtq_moe.plans[-1]
+    assert method.rates == [(8, 6), (5, 8)]
     assert plan.k2 == [8, 8, 6, 5, 5, 8]
     x = torch.ones(3, 128, dtype=torch.bfloat16)
     ids = torch.tensor([[0, 1], [1, -1], [-1, 5]], dtype=torch.int32)
@@ -874,3 +877,77 @@ def test_routed_experts_v030_ep_non_pqx_and_fail_closed(runtime, urtq_moe):
     assert idem._pqx_orig_load_weights is orig_ref
     assert len(list(idem.load_weights(_expert_stream_items(UNIFORM, LFM, 128)))) == 2 * 3 * 4
     assert not idem.delegated
+
+
+def _bind_v11_experts(runtime, root, mapping, experts, *, hidden=16):
+    """Load rank 1 of a TP=2 layer. Each expert lists the rates in producer role order."""
+    roles = len(experts[0])
+    names = LFM if roles == 3 else ("w1", "w2")
+    layer = runtime.experts(num_experts=len(experts), expert_map=mapping)
+    c = layer.moe_config
+    c.hidden_dim, c.intermediate_size_per_partition, c.tp_size, c.tp_rank = hidden, 16, 2, 1
+    if roles == 2:
+        c.activation, c.is_act_and_mul, layer.ckpt_up_proj_name = "relu2_no_mul", False, None
+    layer.load_weights = lambda ws: iter(())
+    data, leaves = {}, {}
+    for e, rates in enumerate(experts):
+        for r, (role, rate) in enumerate(zip(names, rates)):
+            name = f"{PREFIX}.{e}.{role}"
+            k, n = (32, hidden) if role == "w2" else (hidden, 32)
+            if rate is None:
+                data[name + ".weight"] = ("BF16", [n, k], bytes(k * n * 2))
+                leaves[name] = {"quant_format": "bf16"}
+            else:
+                scale = "bf16" if role == "w2" else "fp16"
+                data.update(payload(name, k, n, rate, scale, seed=e * 3 + r))
+                leaves[name] = descriptor(rate, scale)
+    checkpoint(root, data, leaves, tokens=(QUARTER, "per_expert_mixed_k", "split_gate_up_k"), changes=V11)
+    cfg = configured(runtime, root)
+    method = layer.quant_method = cfg.get_quant_method(layer, PREFIX)
+    create(layer, method)
+    mapped = cfg.get_checkpoint_weight_mapper().apply(tensors(data).items())
+    list(layer.load_weights(reversed([(k.removeprefix(PREFIX + "."), v) for k, v in mapped])))
+    method.process_weights_after_loading(layer)
+    return layer
+
+
+@pytest.mark.parametrize("rate,q", tuple(zip(ALL_RATES, Q_VALUES)))
+@pytest.mark.parametrize("roles", [2, 3])
+def test_v11_moe_role_order_and_unique_slab(runtime, abi2, tmp_path, rate, q, roles):
+    experts = [(rate,) * roles, (0.5,) * roles, (1.5,) * roles]
+    layer = _bind_v11_experts(runtime, tmp_path, [1, 0, -1], experts)
+    plan = layer.quant_method._urtq_handle.plan
+    assert type(plan) is MoeV2 and plan.g2l.tolist() == [1, 0, -1]
+    addresses, fields, order = plan.tables
+    assert fields.tolist() == [[[code, 1, 0, 16, 16, int(r == roles - 1)] for r in range(roles)] for code in (2, q)]
+    assert (fields.dtype, addresses.dtype, order.dtype) == (torch.int32, torch.int64, torch.int32)
+    base = layer._pqx_moe_slab_0.data_ptr()
+    assert (addresses.flatten() - base).tolist() == [i * 256 for i in range(2 * roles * 3)]
+    # Every plane, even a 16 x 16 tile at 8 bpw, takes exactly one 256-byte slot.
+    sizes = sorted(t.untyped_storage().nbytes() for t in ops.resident_tensors(layer))
+    assert sizes == [8, 24, 48 * roles, 48 * roles, 1536 * roles]
+    assert sum(sizes) - (2 * roles * (768 + 48) + 8 + 24) == 0
+
+
+@pytest.mark.parametrize("mapping", [[-1, -1], [-1, 0], [0, 1]])
+def test_v11_empty_remote_and_split_roles(runtime, abi2, tmp_path, mapping):
+    layer = _bind_v11_experts(runtime, tmp_path, mapping, [(0.5, 0.75, 1.25), (1.5, 1.5, 1.5)], hidden=32)
+    actual = sum(t.untyped_storage().nbytes() for t in ops.resident_tensors(layer))
+    local = sum(e >= 0 for e in mapping)
+    if not local:
+        assert actual == 0 and layer._pqx_urtq1_plans == ()
+        return
+    plan = layer.quant_method._urtq_handle.plan
+    rows = plan.tables[1].reshape(-1, 6).tolist()
+    assert rows == [[q, 1, 0, 32, 16, 0] if r < 2 else [q, 1, 0, 16, 32, 1]
+                    for rates in [(2, 3, 5), (6, 6, 6)][-local:] for r, q in enumerate(rates)]
+    assert actual - (local * (3 * 768 + 144 + 4) + 16) == 0
+
+
+def test_v11_mixed_codec_experts_keep_one_rate_unit(runtime, abi2, tmp_path):
+    layer = _bind_v11_experts(runtime, tmp_path, [0, 1], [(1.5, 1.5, 1.5), (1.75, None, None)])
+    moe, linear = (handle.plan for handle in layer._pqx_urtq1_plans)
+    assert type(moe) is MoeV2 and moe.tables[1][0, :, 0].tolist() == [6, 6, 6]
+    assert type(linear) is LinearV2 and linear.k4 == [7]
+    actual = sum(t.untyped_storage().nbytes() for t in ops.resident_tensors(layer))
+    assert actual - (4 * 768 + 144 + 4 + 16 + 2 * 512) == 0

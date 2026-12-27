@@ -1,4 +1,4 @@
-"""Check local PQX v1.0 metadata and physical safetensors before name mapping."""
+"""Check local PQX metadata and physical safetensors before name mapping."""
 
 import hashlib
 import json
@@ -8,23 +8,24 @@ import re
 import struct
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
 
 from . import ring
 from .delegate import DelegateKey
 from .spec_ext import (
-    ALLOWED_HEADER_ALIGNS, ALLOWED_TENSOR_ALIGNS, CODEBOOKS, COMPAT_PQX, DEFAULT_ACTIVATION_BITS,
+    ALLOWED_HEADER_ALIGNS, ALLOWED_TENSOR_ALIGNS, CODEBOOKS, COMPAT_PQX, COMPAT_PQX_11, DEFAULT_ACTIVATION_BITS,
     DEFAULT_NATIVE_ROTATION, DEFAULT_TRELLIS_ROTATION, FLOAT_DTYPES, FORMAT_VERSION, LEAF_TRELLIS_FORMATS,
     MAX_METADATA_BYTES, NATIVE_FORMATS, NONE_CODEBOOK, PAD_TO, QUANT_FORMAT_URTQ1, QUANT_METHOD,
-    RESERVED_MUST_UNDERSTAND_TOKENS, RING_CODEBOOK, SIDECAR_NGRAM, TORCH_TO_WIRE_DTYPE,
+    PROFILES, QUARTER_RATES, QUARTER_SCHEDULES, QUARTER_TOKEN, RESERVED_MUST_UNDERSTAND_TOKENS, RING_CODEBOOK,
+    SIDECAR_NGRAM, SUPPORTED_TOKENS, TORCH_TO_WIRE_DTYPE, bpw_to_k4,
     URTQ1_ACTIVATION_FORMATS, URTQ1_ACTIVATION_PRECISION_TOKEN, URTQ1_CODEBOOK, URTQ1_MARKER, URTQ1_WEIGHT,
     WIRE_WIDTH, extract_leaf_suffix, is_pad_key, native_rotation_tokens, read_header, read_metadata,
     require, rotation_tokens, split_tensor_key, valid_shape, validate_extended_tokens,
     validate_leaf_activation_precision, validate_native_leaf, validate_pad_tensors, validate_urtq1_leaf,
 )
 
-SUPPORTED_TOKENS = RESERVED_MUST_UNDERSTAND_TOKENS
 SIDECAR_ONLY_KEYS = frozenset({"tensor_storage", "leaf_defaults", "leaf_overrides"})
 _URTQ1_SUMMARY_KEYS = frozenset({
     "quant_method", "format_version", "compat_profile", "bits", "codebook", "must_understand", "version",
@@ -237,9 +238,9 @@ def _object(value, field):
 def validate_raw_quant_config(cfg_qcfg, *, supported_tokens=SUPPORTED_TOKENS):
     q = _object(cfg_qcfg, "quantization_config").copy()
     require(q.get("quant_method") == QUANT_METHOD, "invalid quant_method")
-    require(q.get("format_version") == FORMAT_VERSION, "invalid format_version")
-    profile = q.get("compat_profile")
-    require(profile == COMPAT_PQX, "invalid compat_profile")
+    version, profile = q.get("format_version"), q.get("compat_profile")
+    require(type(version) is str and version in PROFILES, "invalid format_version")
+    require(profile == PROFILES[version], "invalid compat_profile")
     require("avg_bits" not in q, "avg_bits forbidden with format_version")
     if "leaf_defaults" in q or "leaf_overrides" in q:
         require("leaf_defaults" in q and "tensor_storage" not in q,
@@ -251,6 +252,10 @@ def validate_raw_quant_config(cfg_qcfg, *, supported_tokens=SUPPORTED_TOKENS):
     require(isinstance(codebook, str) and codebook in CODEBOOKS, "invalid codebook")
     tokens = q.get("must_understand", [])
     require(isinstance(tokens, list), "invalid must_understand")
+    if profile == COMPAT_PQX_11:
+        require(codebook == URTQ1_CODEBOOK and "bits" in q and q["bits"] <= 32, "invalid PQX 1.1 codebook or bits")
+        for key in ("head_bits", "mtp_bits"):
+            require(key not in q or type(q[key]) in (int, float) and 1 <= q[key] <= 16, f"invalid {key}")
     required = {"urtq1", "custom_rotation"} if codebook == URTQ1_CODEBOOK else set()
     require("split_gate_up_k" not in tokens or "urtq1" in tokens, "unsupported split_gate_up_k without urtq1")
     if "urtq1" in tokens:
@@ -290,7 +295,34 @@ def validate_raw_quant_config(cfg_qcfg, *, supported_tokens=SUPPORTED_TOKENS):
         require(isinstance(q["excluded_components"], list), "invalid excluded_components")
         component_names(q["excluded_components"])
     validate_extended_tokens(tokens, required, supported_tokens, profile)
+    if SIDECAR_ONLY_KEYS.intersection(q):
+        _check_declared_rates(q)
     return q
+
+
+def _check_declared_rates(q):
+    """Reject incompatible rates before opening a shard. Headers determine which leaves inherit a default."""
+    v11 = q["compat_profile"] == COMPAT_PQX_11
+    default = q.get("leaf_defaults", {})
+    field = "leaf_overrides" if "leaf_defaults" in q else "tensor_storage"
+    entries = _object(q.get(field, {}), field)
+    found = False
+    for name, desc in chain(((None, default),), entries.items()):
+        if not isinstance(desc, dict):
+            raise ValueError(f"invalid {field} entry {name!r}")
+        if "bits_per_weight" not in desc:
+            continue
+        fmt = desc.get("quant_format", default.get("quant_format"))
+        rate = desc["bits_per_weight"]
+        if not v11:
+            require(rate not in QUARTER_RATES, f"{name} invalid bits_per_weight")
+        elif fmt == QUANT_FORMAT_URTQ1:
+            found |= bpw_to_k4(rate) in QUARTER_SCHEDULES
+        else:
+            require(fmt is None or isinstance(fmt, str), f"{name} quant_format")
+            valid = (8,) if fmt in NATIVE_FORMATS else range(1, 9) if fmt == "mul1_ring" else (16, 32)
+            require(type(rate) is int and rate in valid, f"{name} invalid bits_per_weight")
+    require(found or not v11, "PQX 1.1 requires a quarter-rate URTQ1 leaf")
 
 
 def check_parity(a, b):
@@ -319,7 +351,8 @@ def _config(root, cfg, supported_tokens, release=None):
         else:
             raw = release.read(path.name)
         sidecar_sha256 = hashlib.sha256(raw).hexdigest()
-        q = validate_raw_quant_config(read_metadata(path, raw), supported_tokens=supported_tokens)
+        v11 = summary is not None and summary["compat_profile"] == COMPAT_PQX_11
+        q = validate_raw_quant_config(read_metadata(path, raw, exact_rates=v11), supported_tokens=supported_tokens)
         if summary is not None:
             check_parity(summary, q)
     require(q is not None, "missing quantization_config")
@@ -529,7 +562,7 @@ def _storage(q, grouped):
     return storage
 
 
-def _urtq1(leaf, meta, parts):
+def _urtq1(leaf, meta, parts, profile):
     name = leaf.name
     require(meta.keys() <= {"quant_format", "codebook", "bits_per_weight", "rotation", "tile_words",
                             "logical_shape", "stored_tensors", "compute_hint",
@@ -538,7 +571,11 @@ def _urtq1(leaf, meta, parts):
     require(all(key not in meta or meta[key] is not None for key in ("logical_shape", "tile_words")),
             f"{name} null urtq1 logical_shape or tile_words")
     plan = leaf.plan = validate_urtq1_leaf(name, parts, leaf.bits_per_weight, leaf.rotation,
-                                          logical=meta.get("logical_shape"), tile_words=meta.get("tile_words"))
+                                          logical=meta.get("logical_shape"), tile_words=meta.get("tile_words"),
+                                          compat_profile=profile)
+    if QUARTER_TOKEN in plan.required_tokens:
+        require({"lm_head", "mtp", "embed_tokens"}.isdisjoint(name.split(".")),
+                f"{name} quarter rates require a dense projection or routed expert")
     leaf.logical_shape = leaf.in_pad, leaf.out_pad = (plan.in_features, plan.out_features)
     leaf.trellis_suffix, leaf.su_suffix, leaf.sv_suffix = "ext.trellis", "su", "sv"
     return plan.required_tokens
@@ -652,7 +689,7 @@ def _leaf(name, meta, q, tensors, sidecars, required, auxiliary, *, defaults=Non
         leaf.delegate_key = DelegateKey(fmt, *layout, plan.weight_scale_name)
         required.update(plan.required_tokens)
     elif fmt == QUANT_FORMAT_URTQ1:
-        required.update(_urtq1(leaf, meta, parts))
+        required.update(_urtq1(leaf, meta, parts, q["compat_profile"]))
     else:
         _plain(leaf, parts, meta)
     if "activation_bits" in meta or "activation_format" in meta:
@@ -718,23 +755,29 @@ def _tied(cfg, hf_config, leaves):
     return any(values)
 
 
+def _verify_payloads(release, cfg, locations, tables):
+    pending = release.digests.keys() - release.verified
+    if cfg.get("model_type") == "deepseek_v41":
+        # open_engram hashes the raw table on the tier that serves this layer.
+        for layer in cfg["text_config"]["engram_layer_ids"]:
+            if type(layer) is int and f"layers.{layer}.engram.embed_tokens" not in tables:
+                pending.discard(f"engram/L{layer}.safetensors")
+    release.verify(sorted(pending | {path.name for path, _ in locations.values()} | {rel for rel, _, _ in tables.values()}))
+
+
 def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=SUPPORTED_TOKENS,
-                                 auxiliary_groups=None, release=None) -> CheckpointSpec:
+                                 auxiliary_groups=None, release=None, check_abi2=None) -> CheckpointSpec:
     """Parse pinned metadata from verified bytes. Hash each shard and declared sidecar through its header descriptor."""
     root = Path(model_dir)
     if release is not None:
         release.recheck()
     cfg = read_metadata(root / "config.json", release and release.read("config.json"))
     q, sidecar_sha256 = _config(root, cfg, supported_tokens, release)
+    if q["compat_profile"] == COMPAT_PQX_11 and check_abi2 is not None:
+        check_abi2()
     shards, tables, pads, locations = _physical(root, q, release)
-    if release is not None:
-        pending = release.digests.keys() - release.verified
-        if cfg.get("model_type") == "deepseek_v41":
-            # open_engram hashes the raw table on the tier that serves this layer.
-            for layer in cfg["text_config"]["engram_layer_ids"]:
-                if type(layer) is int and f"layers.{layer}.engram.embed_tokens" not in tables:
-                    pending.discard(f"engram/L{layer}.safetensors")
-        release.verify(sorted(pending | {path.name for path, _ in locations.values()} | {rel for rel, _, _ in tables.values()}))
+    if release is not None and q["compat_profile"] == COMPAT_PQX:
+        _verify_payloads(release, cfg, locations, tables)
     excluded = tuple(q.get("excluded_components", ()))
     covered = sorted(p for p in tables for c in excluded if in_component(p, c))
     require(not covered, f"excluded_components cover sidecars {covered}")
@@ -763,9 +806,13 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
     expected = URTQ1_CODEBOOK if has_urtq1 else NONE_CODEBOOK
     require(summary_book == expected, f"checkpoint requires summary codebook {expected}")
     profile = q["compat_profile"]
+    require((QUARTER_TOKEN in required) == (profile == COMPAT_PQX_11),
+            "PQX 1.1 requires an effective quarter-rate URTQ1 leaf")
     _cohorts(leaves, required)
     tokens = validate_extended_tokens(q.get("must_understand", []), required, supported_tokens, profile)
     tied = _tied(cfg, hf_config, leaves)
+    if release is not None and profile == COMPAT_PQX_11:
+        _verify_payloads(release, cfg, locations, tables)
     return CheckpointSpec(profile, q["format_version"], True, tokens, q.get("bits"), leaves,
                           pads, frozenset(physical), bool(tables), q, tied,
                           sidecar_specs=tuple(table for _, table, _ in tables.values()),

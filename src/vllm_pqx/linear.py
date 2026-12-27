@@ -15,6 +15,7 @@ from .native_dispatch import (
     native_leaf_kinds,
     native_placeholder_dtype,
 )
+from .stacked_linear import stack_planes
 from .spec_ext import (
     DEFAULT_ACTIVATION_BITS,
     NATIVE_FORMATS,
@@ -36,6 +37,8 @@ class PqxLinearMethod(LinearMethodBase):
         self.leaf_specs, self.prefix = leaf_specs, prefix
         self.is_lm_head, self.config = is_lm_head, config
         self._urtq1 = any(s.quant_format == QUANT_FORMAT_URTQ1 for s in leaf_specs)
+        self._abi2 = ops.uses_abi2(leaf_specs)
+        require(not (is_lm_head and self._abi2), f"{prefix} output heads cannot use quarter rates")
         self._has_native = any(s.quant_format in NATIVE_FORMATS for s in leaf_specs)
         self._urtq_pool = (config._urtq_pool if config else ops.Urtq1WorkspacePool()) if self._urtq1 else None
         self._virtual_out = 0
@@ -288,8 +291,7 @@ class PqxLinearMethod(LinearMethodBase):
                 self._urtq_slots.append(("urtq1", self._urtq_width, self._urtq_width + n, None))
                 self._urtq_width += n
                 if n:
-                    planes.append((*[getattr(layer, f"_pqx_{p}_{i}") for p in ("trellis", "suh", "svh")],
-                                   s.plan.k2, ops.urtq1_activation_format(s)))
+                    planes.append(stack_planes(layer, i, s, ops.urtq1_activation_format(s)))
                     names.append(s.name)
             elif s.quant_format == "bf16":
                 self._urtq_slots.append(("bf16", 0, n, getattr(layer, f"_pqx_weight_{i}")))
@@ -312,8 +314,10 @@ class PqxLinearMethod(LinearMethodBase):
             sidecar_sha256 = getattr(getattr(self.config, "checkpoint", None), "sidecar_sha256", "")
             tp_rank = getattr(layer, "tp_rank", 0)
             tp_size = getattr(layer, "tp_size", 1)
+            trellises, su, sv, rates, act = zip(*planes)
             self._urtq_handle = ops.prepare_urtq1_linear(
-                *zip(*planes), self._urtq_pool, names=names, rows=rows, head=self.is_lm_head,
+                trellises, su, sv, act=act, pool=self._urtq_pool, **ops.plan_rates(self._abi2, rates),
+                names=names, rows=rows, head=self.is_lm_head,
                 sidecar_sha256=sidecar_sha256, prefix=self.prefix,
                 tp_rank=0 if tp_rank is None else tp_rank,
                 tp_size=1 if tp_size is None else tp_size,

@@ -9,9 +9,9 @@ import pytest
 from jsonschema import Draft202012Validator
 from safetensors.numpy import load_file
 
-from _urtq1 import ASSETS, RATES, byte_sum, checkpoint, cubic, decode, descriptor, payload, windows
+from _urtq1 import ASSETS, RATES, byte_sum, checkpoint, cubic, decode, decode_k4, descriptor, payload, windows
 from vllm_pqx import spec, tp_spans
-from vllm_pqx.runtime_contract import urtq1_leaf_bytes
+from vllm_pqx.runtime_contract import URTQ1_RUNTIME_CONTRACT_V2, urtq1_leaf_bytes
 from vllm_pqx.spec_ext import URTQ1_MARKER
 
 MANIFEST = json.loads((ASSETS / "fixtures.json").read_text())
@@ -259,3 +259,76 @@ def test_urtq1_schema_constrains_stored_tensors_and_marker(tmp_path):
         "stored_tensors": {"norm.urtq1": {"dtype": "F32", "shape": [], "n_bytes": 4}},
     }}}
     assert not validator.is_valid(bad_marker_other)
+
+
+GOLDEN = json.loads((ASSETS / "v11.json").read_text())
+
+
+def _encode(target, widths):
+    """Two passes in stream order. Use an exact double intermediate for each binary16 FMA."""
+    widths = widths * 64
+    slots = [p for p, w in enumerate(widths) if w]
+    raw = np.arange(65536, dtype=np.uint32)
+    book = cubic(np.fromiter(map(byte_sum, raw), dtype=np.int32)).astype("f8")
+    phase = book[(((raw << 5) | (raw >> 11)) & 65535) ^ 0xa5c3]
+    history = {}
+    cost = np.zeros(1 << (16 - widths[0]), dtype="f8")
+
+    def forward(order):
+        nonlocal cost
+        for p in order:
+            a, b = widths[p], widths[(p + (1 if widths[(p + 1) % 256] else 2)) % 256]
+            scores = np.repeat(cost, 1 << a)
+            for slot, emission in [(p, book)] + ([(p + 1, phase)] if not widths[(p + 1) % 256] else []):
+                d = (emission - target[slot]).astype("f2").astype("f8")
+                scores = (scores + d * d).astype("f2").astype("f8")
+            # Ascending rows enforce the smaller-candidate tie rule.
+            by_candidate = scores.reshape(1 << b, -1)
+            history[p] = by_candidate.argmin(axis=0).astype("u1")
+            cost = by_candidate.min(axis=0)
+
+    def traceback(state, order):
+        for p in reversed(order):
+            s = state + int(history[p][state]) * len(history[p])
+            trace[p] = s
+            if not widths[(p + 1) % 256]:
+                trace[p + 1] = s
+            state = s >> widths[p]
+        return state
+
+    trace = np.empty(256, dtype="<u2")
+    half = len(slots) // 2
+    forward(slots[half:] + slots[:half])
+    rev = [int(f"{i:05b}"[::-1], 2) for i in range(32)]
+    terminal = min(np.flatnonzero(cost == cost.min()).tolist(),
+                   key=lambda e: (rev[(e >> 5) & 31], rev[e & 31], e >> 10))
+    boundary = traceback(terminal, slots[:half])
+    cost.fill(np.inf)
+    cost[boundary] = 0
+    forward(slots)
+    assert np.isfinite(cost[boundary]) and traceback(boundary, slots) == boundary
+    bits = "".join(f"{int(trace[p]) & ((1 << widths[p]) - 1):0{widths[p]}b}" for p in slots)
+    return trace, b"".join(struct.pack("<I", int(bits[j:j + 32], 2)) for j in range(0, len(bits), 32))
+
+
+@pytest.mark.parametrize("q", [2, 3, 4, 5, 7])
+def test_v11_golden_wire(q):
+    actual = {}
+    widths = URTQ1_RUNTIME_CONTRACT_V2["schedules"][str(q)]
+    words = ((np.arange(1, 8 * q + 1, dtype="<u4") * 0x9E3779B9) ^ 0x243F6A88).reshape(2, 2, 2 * q)
+    su = np.array([(-1)**i * (i + 1) / 32 for i in range(32)], dtype="<f2")
+    sv = np.array([(48 - j) / 32 for j in range(32)], dtype="<f2")
+    z = np.block([[decode_k4(tile.tobytes(), widths)[0] for tile in row] for row in words])
+    nk = (z.astype("<f4") * su[:, None] * sv).T
+    target = np.array([((137 * p + 29) % 1021 - 510) / 512 for p in range(256)], dtype="<f4")
+    trace, wire = _encode(target, widths)
+    tile, recovered = decode_k4(wire, widths)
+    assert trace.tobytes() == recovered.tobytes()
+    if q == 4:
+        assert z.tobytes() == decode(words.view("<i2"), 2).numpy().tobytes()
+    for key, array in dict(raw=words[0, 0], tile_f16=z[:16, :16], multi_raw=words, su=su, sv=sv,
+                           multi_nk_f32=nk, target_f32=target, trace_u16=trace, roundtrip_f16=tile).items():
+        actual[key] = hashlib.sha256(array.tobytes()).hexdigest()
+    actual.update(encoded=hashlib.sha256(wire).hexdigest(), encoded_hex=wire.hex())
+    assert actual == GOLDEN["vectors"][str(q)]
+    assert hashlib.sha256(cubic(np.arange(1021)).tobytes()).hexdigest() == GOLDEN["book"]

@@ -95,3 +95,30 @@ def weight(trellis, su, sv, k2):
 
 def explicit_storage(name, data, **fields):
     return dict(descriptors(data)[name], **fields)
+
+
+QUARTER_RATES = (0.5, 0.75, 1.25, 1.75)
+V11 = {"format_version": "1.1", "compat_profile": "pqx-1.1"}
+QUARTER = "urtq1_quarter_rates_v1"
+
+
+def decode_k4(tile, widths):
+    """Read each raw state directly from the circular stream. Return Z and the raw trace."""
+    bits = "".join(f"{w:032b}" for w, in struct.iter_unpack("<I", tile))
+    assert len(bits) == 64 * sum(widths)
+    ring = bits[-16:] + bits
+    states = np.empty(256, dtype="<u2")
+    sums = []
+    end = 0
+    for p, width in enumerate(widths * 64):
+        end += width
+        raw = int(ring[end:end + 16], 2)
+        states[p] = raw
+        u = raw if width else (((raw << 5) | (raw >> 11)) & 65535) ^ 0xa5c3
+        sums.append(byte_sum(u))
+    # One lane emits two columns, with four input rows in each.
+    z = np.empty((16, 16), dtype="<f2")
+    for lane, values in enumerate(cubic(sums).reshape(32, 2, 4)):
+        r, c = 2 * (lane % 4), lane // 4
+        z[[r, r + 1, r + 8, r + 9], c::8] = values.T
+    return z, states

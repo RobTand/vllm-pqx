@@ -245,7 +245,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                 require(not s.is_ring_embedding, f"{name} ring embedding cannot serve an expert")
                 if s.quant_format in LEAF_TRELLIS_FORMATS:
                     kinds = ops.wire_kinds(s)
-                    trellis_rates_by_role[role].add(s.bits_per_weight)
+                    trellis_rates_by_role[role].add(s.plan.k4)
                 elif s.quant_format in NATIVE_FORMATS:
                     kinds = native_leaf_kinds(s)
                 else:
@@ -255,7 +255,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
             if self.gated:
                 s1, s3 = shards["w1", e][0], shards["w3", e][0]
                 if (s1.quant_format in LEAF_TRELLIS_FORMATS and s3.quant_format in LEAF_TRELLIS_FORMATS
-                        and s1.bits_per_weight != s3.bits_per_weight and tokens is not None):
+                        and s1.plan.k4 != s3.plan.k4 and tokens is not None):
                     require("split_gate_up_k" in tokens, f"{self.prefix}.{e} undeclared split_gate_up_k")
 
         if len(shards) != len(self.leaves) or len(set(roles.values())) != len(roles):
@@ -265,6 +265,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
 
         self.roles = roles
         self.shards = shards
+        self._abi2 = ops.uses_abi2(self.leaves.values())
         self._proj_by_len = tuple(sorted(
             ((proj, role) for role, projs in aliases.items() for proj in projs),
             key=lambda item: (-len(item[0]), item[0]),
@@ -280,7 +281,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
     def _trellis_plane_shape(self, role, plane, s):
         d, n = (self.inter_logical, self.hidden_size) if role == "w2" else (self.hidden_size, self.inter_logical)
         if plane == "trellis":
-            return d // TILE, n // TILE, int(TILE * s.bits_per_weight)
+            return d // TILE, n // TILE, s.plan.tile_words
         return (d,) if plane == "suh" else (n,)
 
     def create_weights(self, layer, num_experts, hidden_size, intermediate_size_per_partition,
@@ -615,14 +616,14 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                     for planes, kind in zip((trellises, su, sv), _PLANES):
                         planes.append(self._plane_views[role, kind, local])
                     codecs.append(1)
-                    rates.append(int(2 * leaf.bits_per_weight))
+                    rates.append(leaf.plan.k4)
                     rotations.append(_ROTATION_CODES[leaf.rotation["sides"]])
                     names.append(leaf.name)
             _, rows = ops.urtq1_capture_bounds()
             self._urtq_handle = ops.prepare_urtq1_moe(
-                trellises, su, sv, codecs, rates, rotations, g2l_a_t,
-                self.hidden_size, self.inter_logical, self.topk,
-                self._native_activation, self.act_limit, self._urtq_pool,
+                trellises, su, sv, codecs, **ops.plan_rates(self._abi2, rates),
+                rotation=rotations, g2l=g2l_a_t, h=self.hidden_size, i=self.inter_logical, topk=self.topk,
+                activation=self._native_activation, limit=self.act_limit, pool=self._urtq_pool,
                 names=names, rows=rows, codecs=("urtq1",), prefix=self.prefix,
                 ep_rank=getattr(self.moe, "ep_rank", 0) or 0, ep_size=getattr(self.moe, "ep_size", 1) or 1, **identity,
             )
@@ -745,8 +746,8 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                         _, rows = ops.urtq1_capture_bounds()
                         planes = tuple(self._plane_views[role, p, local] for p in _PLANES)
                         handle = ops.prepare_urtq1_linear(
-                            (planes[0],), (planes[1],), (planes[2],), (leaf.plan.k2,), ("bf16",),
-                            self._urtq_pool, names=(leaf.name,), rows=rows, head=False, prefix=leaf.name, **identity,
+                            (planes[0],), (planes[1],), (planes[2],), **ops.plan_rates(self._abi2, (leaf.plan.k4,)),
+                            act=("bf16",), pool=self._urtq_pool, names=(leaf.name,), rows=rows, head=False, prefix=leaf.name, **identity,
                         )
                         self._role_urtq_handles.append(handle)
                         role_runners[role] = ("urtq1", (handle, out_dim))

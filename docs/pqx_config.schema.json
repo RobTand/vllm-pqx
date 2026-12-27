@@ -1,19 +1,171 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/RobTand/vllm-pqx/main/docs/pqx_config.schema.json",
-  "title": "PQX v1.0 Quantization Configuration",
-  "description": "Validates the PQX v1.0 configuration summary and the decoded metadata sidecar with explicit or default leaf descriptors for urtq1, native fp8_e4m3, mul1_ring, and unquantized fp16/bf16 leaves.",
+  "title": "PQX 1.0 and 1.1 quantization configuration",
+  "description": "Validate a summary or a sidecar. The reader also checks canonical JSON numbers, effective rates and physical tensors.",
   "type": "object",
-  "if": {
-    "$ref": "#/$defs/hasSidecarKeys"
-  },
-  "then": {
-    "$ref": "#/$defs/quantizationConfigFile"
-  },
+  "if": { "properties": { "format_version": { "const": "1.1" } }, "required": ["format_version"] },
+  "then": { "$ref": "#/$defs/config11" },
   "else": {
-    "$ref": "#/$defs/quantizationConfigSummary"
+    "if": { "$ref": "#/$defs/hasSidecarKeys" },
+    "then": { "$ref": "#/$defs/quantizationConfigFile" },
+    "else": { "$ref": "#/$defs/quantizationConfigSummary" }
   },
   "$defs": {
+    "quarterRate": { "enum": [0.5, 0.75, 1.25, 1.75] },
+    "quarterLeaf": {
+      "required": ["bits_per_weight"],
+      "properties": { "bits_per_weight": { "$ref": "#/$defs/quarterRate" } }
+    },
+    "hasQuarterLeaf": {
+      "not": { "additionalProperties": { "not": { "$ref": "#/$defs/quarterLeaf" } } }
+    },
+    "urtqFields11": {
+      "type": "object",
+      "additionalProperties": false,
+      "anyOf": [
+        { "properties": { "bits_per_weight": { "const": 0.5 }, "tile_words": { "const": 8 } } },
+        { "properties": { "bits_per_weight": { "const": 0.75 }, "tile_words": { "const": 12 } } },
+        { "properties": { "bits_per_weight": { "const": 1 }, "tile_words": { "const": 16 } } },
+        { "properties": { "bits_per_weight": { "const": 1.25 }, "tile_words": { "const": 20 } } },
+        { "properties": { "bits_per_weight": { "const": 1.5 }, "tile_words": { "const": 24 } } },
+        { "properties": { "bits_per_weight": { "const": 1.75 }, "tile_words": { "const": 28 } } },
+        { "properties": { "bits_per_weight": { "const": 2 }, "tile_words": { "const": 32 } } },
+        { "properties": { "bits_per_weight": { "const": 2.5 }, "tile_words": { "const": 40 } } },
+        { "properties": { "bits_per_weight": { "const": 3 }, "tile_words": { "const": 48 } } },
+        { "properties": { "bits_per_weight": { "const": 3.5 }, "tile_words": { "const": 56 } } },
+        { "properties": { "bits_per_weight": { "const": 4 }, "tile_words": { "const": 64 } } },
+        { "properties": { "bits_per_weight": { "const": 4.5 }, "tile_words": { "const": 72 } } },
+        { "properties": { "bits_per_weight": { "const": 5 }, "tile_words": { "const": 80 } } },
+        { "properties": { "bits_per_weight": { "const": 5.5 }, "tile_words": { "const": 88 } } },
+        { "properties": { "bits_per_weight": { "const": 6 }, "tile_words": { "const": 96 } } },
+        { "properties": { "bits_per_weight": { "const": 6.5 }, "tile_words": { "const": 104 } } },
+        { "properties": { "bits_per_weight": { "const": 7 }, "tile_words": { "const": 112 } } },
+        { "properties": { "bits_per_weight": { "const": 8 }, "tile_words": { "const": 128 } } }
+      ],
+      "properties": {
+        "quant_format": { "const": "urtq1" },
+        "codebook": { "const": "urtq1_cubic" },
+        "bits_per_weight": { "type": "number" },
+        "tile_words": { "type": "integer" },
+        "logical_shape": { "$ref": "#/$defs/urtq1Leaf/properties/logical_shape" },
+        "rotation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "none" }, "block_size": { "const": 0 },
+            "sides": { "const": "none" }, "scale_dtype": { "enum": ["fp16", "bf16"] }
+          }
+        },
+        "compute_hint": { "$ref": "#/$defs/computeHint" },
+        "activation_bits": { "$ref": "#/$defs/activationBits" },
+        "activation_format": { "$ref": "#/$defs/activationFormat" },
+        "stored_tensors": { "$ref": "#/$defs/urtq1StoredTensors" }
+      }
+    },
+    "urtqDescriptor11": {
+      "$ref": "#/$defs/urtqFields11",
+      "required": ["quant_format", "codebook", "bits_per_weight", "rotation"],
+      "properties": { "rotation": { "$ref": "#/$defs/urtq1Leaf/properties/rotation" } }
+    },
+    "isUrtq": { "required": ["quant_format"], "properties": { "quant_format": { "const": "urtq1" } } },
+    "leafMap11": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/tensorStorage/propertyNames" },
+      "patternProperties": {
+        "(^|\\.)(lm_head|mtp|embed_tokens)(\\.|$)": { "not": { "$ref": "#/$defs/quarterLeaf" } }
+      }
+    },
+    "config11": {
+      "required": ["quant_method", "format_version", "compat_profile", "bits", "codebook", "must_understand"],
+      "additionalProperties": false,
+      "properties": {
+        "quant_method": { "const": "pqx" },
+        "format_version": { "const": "1.1" },
+        "compat_profile": { "const": "pqx-1.1" },
+        "codebook": { "const": "urtq1_cubic" },
+        "must_understand": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "anyOf": [{ "$ref": "#/$defs/mustUnderstandToken" }, { "const": "urtq1_quarter_rates_v1" }] },
+          "contains": { "const": "urtq1_quarter_rates_v1" }
+        },
+        "version": { "$ref": "#/$defs/quantizationConfigBase/properties/version" },
+        "bits": { "$ref": "#/$defs/quantizationConfigBase/properties/bits" },
+        "head_bits": { "$ref": "#/$defs/quantizationConfigBase/properties/head_bits" },
+        "mtp_bits": { "$ref": "#/$defs/quantizationConfigBase/properties/mtp_bits" },
+        "out_scales": { "$ref": "#/$defs/quantizationConfigBase/properties/out_scales" },
+        "rotation_defaults": { "$ref": "#/$defs/rotationDefaults" },
+        "shard_alignment": { "$ref": "#/$defs/shardAlignment" },
+        "compute_hint": { "$ref": "#/$defs/computeHint" },
+        "ngram_sidecars": { "$ref": "#/$defs/quantizationConfigBase/properties/ngram_sidecars" },
+        "excluded_components": { "$ref": "#/$defs/quantizationConfigBase/properties/excluded_components" },
+        "tensor_storage": {
+          "$ref": "#/$defs/leafMap11",
+          "allOf": [{ "$ref": "#/$defs/hasQuarterLeaf" }],
+          "additionalProperties": {
+            "if": { "$ref": "#/$defs/isUrtq" },
+            "then": { "$ref": "#/$defs/urtqDescriptor11" },
+            "else": { "$ref": "#/$defs/leafDescriptor" }
+          }
+        },
+        "leaf_defaults": {
+          "if": { "$ref": "#/$defs/isUrtq" },
+          "then": {
+            "$ref": "#/$defs/urtqFields11",
+            "not": { "anyOf": [{ "required": ["logical_shape"] }, { "required": ["stored_tensors"] }] }
+          },
+          "else": { "$ref": "#/$defs/leafDefaults" }
+        },
+        "leaf_overrides": { "$ref": "#/$defs/leafMap11" }
+      },
+      "dependentRequired": { "leaf_overrides": ["leaf_defaults"] },
+      "allOf": [
+        { "$ref": "#/$defs/quantizationConfigBase/allOf/0" },
+        { "$ref": "#/$defs/quantizationConfigBase/allOf/2" },
+        {
+          "properties": {
+            "must_understand": {
+              "contains": { "enum": ["moe_reference_boundaries", "moe_tp_fp32_partial"] },
+              "minContains": 0, "maxContains": 1
+            }
+          }
+        },
+        {
+          "if": { "required": ["leaf_defaults"] },
+          "then": {
+            "not": { "required": ["tensor_storage"] },
+            "anyOf": [
+              { "properties": { "leaf_defaults": { "$ref": "#/$defs/quarterLeaf" } } },
+              { "required": ["leaf_overrides"], "properties": { "leaf_overrides": { "$ref": "#/$defs/hasQuarterLeaf" } } }
+            ],
+            "if": { "properties": { "leaf_defaults": { "$ref": "#/$defs/isUrtq" } } },
+            "then": {
+              "properties": {
+                "leaf_overrides": {
+                  "additionalProperties": {
+                    "if": { "properties": { "quant_format": { "const": "urtq1" } } },
+                    "then": { "$ref": "#/$defs/urtqFields11" },
+                    "else": { "$ref": "#/$defs/leafOverride" }
+                  }
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "leaf_overrides": {
+                  "additionalProperties": {
+                    "if": { "$ref": "#/$defs/isUrtq" },
+                    "then": { "$ref": "#/$defs/urtqDescriptor11" },
+                    "else": { "$ref": "#/$defs/leafOverride" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
     "hasSidecarKeys": {
       "anyOf": [
         { "required": ["tensor_storage"] },

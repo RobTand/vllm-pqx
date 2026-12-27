@@ -13,6 +13,7 @@ from types import MappingProxyType, SimpleNamespace
 import pytest
 
 from vllm_pqx import spec, spec_ext
+from _urtq1 import QUARTER, QUARTER_RATES, V11, checkpoint, descriptor, payload
 
 from _checkpoint import (INDEX, MODEL, NAME, PAD, QCFG, change, configured, dense, descriptors, ple, ple_table, shard,
                          write)
@@ -2935,3 +2936,153 @@ def test_config_embed_mode_auto_placement_discrete_vs_uma_and_tied(runtime, tmp_
     tied_cfg.checkpoint.leaves[NAME].stored_tensors[NAME + ".ext.trellis"]["n_bytes"] = int(7.749 * GB)
     assert tied_cfg.get_quant_method(runtime.embedding(), "model.embed_tokens") is None
     assert tied_cfg._embed_placement_decision is None
+
+
+@pytest.fixture(scope="module")
+def wire_schema():
+    from jsonschema import Draft202012Validator
+
+    return Draft202012Validator(json.loads((Path(__file__).parents[1] / "docs/pqx_config.schema.json").read_text()))
+
+
+@pytest.mark.parametrize("rate,q", tuple(zip(QUARTER_RATES, (2, 3, 5, 7))))
+@pytest.mark.parametrize("layout", ["tensor_storage", "default", "override"])
+def test_v11_rates_and_tp(tmp_path, wire_schema, rate, q, layout):
+    from vllm_pqx import tp_spans
+
+    data = payload(NAME, 32, 32, rate)
+    leaf = dict(descriptor(rate), tile_words=4 * q, logical_shape=[32, 32])
+    checkpoint(tmp_path, data, {NAME: leaf}, tokens=(QUARTER,), changes=V11)
+    if layout == "default":
+        compact(tmp_path, descriptor(rate))
+    if layout == "override":
+        compact(tmp_path, descriptor(1), leaf_overrides={NAME: {"bits_per_weight": rate, "tile_words": 4 * q}})
+    ck = spec.load_and_validate_checkpoint(tmp_path)
+    plan = ck.leaves[NAME].plan
+    assert plan.k4 == q and plan.tile_words == 4 * q and QUARTER in ck.must_understand
+    with pytest.raises(ValueError, match="ABI 1"):
+        _ = plan.k2
+    wire_schema.validate(ck.raw_qcfg)
+    with pytest.raises(ValueError, match="unsupported"):
+        spec.load_and_validate_checkpoint(tmp_path, supported_tokens=spec.RESERVED_MUST_UNDERSTAND_TOKENS)
+    old = dict(ck.raw_qcfg, format_version="1.0", compat_profile="pqx-1.0", must_understand=["urtq1", "custom_rotation"])
+    assert not wire_schema.is_valid(old)
+    with pytest.raises(ValueError, match="bits_per_weight"):
+        spec.validate_raw_quant_config(old)
+    header, length = tp_spans.read_safetensors_header(tmp_path / MODEL)
+    spans = tp_spans.plan_leaf_spans(ck.leaves[NAME], header, length, axis="row", tp_rank=1, tp_size=2)
+    with (tmp_path / MODEL).open("rb") as file:
+        shard_data = tp_spans.assemble_span_bytes(file, spans)
+    assert shard_data[NAME + ".ext.trellis"] == data[NAME + ".ext.trellis"][2][16 * q:]
+
+
+@pytest.mark.parametrize("version", [None, "1.0", "1.1"])
+@pytest.mark.parametrize("profile", [None, "pqx-1.0", "pqx-1.1"])
+@pytest.mark.parametrize("token", [None, False, True])
+def test_v11_negotiation(runtime, wire_schema, version, profile, token):
+    q = dict(quant_method="pqx", codebook="urtq1_cubic", bits=0.5, tensor_storage={NAME: descriptor(0.5)})
+    if version:
+        q["format_version"] = version
+    if profile:
+        q["compat_profile"] = profile
+    if token is not None:
+        q["must_understand"] = ["urtq1", "custom_rotation"] + ([QUARTER] if token else [])
+    if (version, profile, token) == ("1.1", "pqx-1.1", True):
+        wire_schema.validate(q)
+        assert runtime.config.from_config(q).raw_qcfg == q
+    else:
+        assert not wire_schema.is_valid(q)
+        with pytest.raises(ValueError):
+            runtime.config.from_config(q)
+
+
+@pytest.mark.parametrize("bad", [0.6, 1.3, 7.5, 1.0, True, False, "0.5", None, [], {}, math.nan, math.inf, -math.inf])
+def test_v11_no_rounding_or_coercion(tmp_path, bad):
+    with pytest.raises(ValueError, match="bits_per_weight"):
+        spec_ext.bpw_to_k4(bad)
+    data = payload("a", rate=0.5) | payload("b", rate=1)
+    checkpoint(tmp_path, data, {"a": descriptor(0.5), "b": descriptor(bad)}, tokens=(QUARTER,), changes=V11)
+    with pytest.raises(ValueError):
+        spec.load_and_validate_checkpoint(tmp_path)
+
+
+def test_v11_requires_an_effective_new_rate(tmp_path, wire_schema):
+    data = payload(NAME, rate=1)
+    checkpoint(tmp_path, data, {NAME: descriptor(1.0)})
+    assert spec.load_and_validate_checkpoint(tmp_path).leaves[NAME].plan.k2 == 2
+    checkpoint(tmp_path, data, {NAME: descriptor(1)}, tokens=(QUARTER,), changes=V11)
+    assert not wire_schema.is_valid(json.loads((tmp_path / QCFG).read_text()))
+    with pytest.raises(ValueError, match="quarter-rate"):
+        spec.load_and_validate_checkpoint(tmp_path)
+    compact(tmp_path, descriptor(0.75), leaf_overrides={NAME: {"bits_per_weight": 1}})
+    with pytest.raises(ValueError, match="effective"):
+        spec.load_and_validate_checkpoint(tmp_path)
+
+
+@pytest.mark.parametrize("key", ["head_bits", "mtp_bits"])
+def test_v11_excludes_heads_and_mtp(tmp_path, wire_schema, key):
+    name = "lm_head" if key == "head_bits" else "model.mtp.layers.0.proj"
+    checkpoint(tmp_path, payload(name, rate=0.75), {name: descriptor(0.75)}, tokens=(QUARTER,), changes=V11)
+    with pytest.raises(ValueError, match="quarter rates"):
+        spec.load_and_validate_checkpoint(tmp_path)
+    assert not wire_schema.is_valid(json.loads((tmp_path / QCFG).read_text()))
+    q = json.loads((tmp_path / "config.json").read_text())["quantization_config"]
+    wire_schema.validate(q)
+    for value in (0.5, 0.75, True):
+        bad = q | {key: value}
+        assert not wire_schema.is_valid(bad)
+        with pytest.raises(ValueError, match=key):
+            spec.validate_raw_quant_config(bad)
+
+
+@pytest.mark.parametrize("bad", ["shape", "dtype", "words", "fraction", "marker", "scale", "logical", "codec", "extra"])
+def test_v11_bad_inventory(tmp_path, bad):
+    leaf = dict(descriptor(0.75), tile_words=12, logical_shape=[16, 32])
+    data = payload(NAME, rate=0.5 if bad == "shape" else 0.75)
+    if bad == "dtype":
+        data[NAME + ".ext.trellis"] = ("F16", [1, 2, 12], bytes(48))
+    elif bad == "marker":
+        data[NAME + ".urtq1"] = ("I32", [], bytes(4))
+    elif bad == "scale":
+        data[NAME + ".sv"] = ("BF16", [32], bytes(64))
+    else:
+        leaf.update({"words": {"tile_words": 8}, "fraction": {"tile_words": 12.0}, "logical": {"logical_shape": [15, 32]},
+                     "codec": {"quant_format": "bf16"}, "extra": {"unknown": True}}.get(bad, {}))
+    checkpoint(tmp_path, data, {NAME: leaf}, tokens=(QUARTER,), changes=V11)
+    with pytest.raises(ValueError):
+        spec.load_and_validate_checkpoint(tmp_path)
+
+
+@pytest.mark.parametrize("compression", ["json", "gz"])
+def test_v11_decimal_cannot_round_to_an_admitted_rate(tmp_path, compression):
+    checkpoint(tmp_path, payload(NAME, rate=0.5), {NAME: descriptor(0.5)}, tokens=(QUARTER,), changes=V11)
+    path = tmp_path / QCFG
+    data = path.read_bytes().replace(b'"bits_per_weight": 0.5', b'"bits_per_weight": 0.5000000000000000001')
+    if compression == "gz":
+        path.unlink()
+        (tmp_path / (QCFG + ".gz")).write_bytes(gzip.compress(data))
+    else:
+        path.write_bytes(data)
+    with pytest.raises(ValueError, match="bits_per_weight"):
+        spec.load_and_validate_checkpoint(tmp_path)
+
+
+def test_v11_schema_pairs_widths_with_rates(wire_schema):
+    q = dict(quant_method="pqx", codebook="urtq1_cubic", bits=0.5, must_understand=["urtq1", "custom_rotation", QUARTER],
+             tensor_storage={"expert": descriptor(0.5)}, **V11)
+    for rate, words in [(0.5, 8), (0.75, 12), (1, 16), (1.25, 20), (1.5, 24), (1.75, 28), (8, 128)]:
+        leaf = q["tensor_storage"][NAME] = dict(descriptor(rate), tile_words=words)
+        wire_schema.validate(q)
+        leaf["tile_words"] = 12 if words == 8 else 8
+        assert not wire_schema.is_valid(q)
+
+
+@pytest.mark.parametrize("missing", ["per_expert_mixed_k", "split_gate_up_k", "bf16_scales"])
+def test_v11_requires_existing_expert_tokens(tmp_path, missing):
+    rates = {"experts.0.w1": 0.5, "experts.0.w3": 0.75, "experts.1.w1": 1.5}
+    data = {k: v for name, rate in rates.items() for k, v in payload(name, rate=rate, scale="bf16").items()}
+    tokens = ["urtq1", "custom_rotation", QUARTER, "per_expert_mixed_k", "split_gate_up_k", "bf16_scales"]
+    checkpoint(tmp_path, data, {name: descriptor(rate, "bf16") for name, rate in rates.items()},
+               changes=dict(V11, must_understand=[t for t in tokens if t != missing]))
+    with pytest.raises(ValueError, match=missing):
+        spec.load_and_validate_checkpoint(tmp_path)

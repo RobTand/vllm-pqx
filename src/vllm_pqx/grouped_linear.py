@@ -59,7 +59,9 @@ class PqxGroupedLinearMethod(LinearMethodBase):
                 method.create_weights(child, self.k, [self.width], self.k, self.width, params_dtype)
             else:
                 self._discard_weights(child, leaf)
-        ops.require_keywords(ops.get_urtq_ext(torch.get_default_device()), "Urtq1LinearPlan")
+        self._abi2 = ops.uses_abi2(self.leaves)
+        name = "Urtq1LinearPlanV2" if self._abi2 else "Urtq1LinearPlan"
+        ops.require_keywords(ops.get_urtq_ext(torch.get_default_device()), name)
         layer.grouped_forward = partial(self.grouped_forward, layer)
 
     def _owns(self, g):
@@ -92,7 +94,8 @@ class PqxGroupedLinearMethod(LinearMethodBase):
             leaves, children = zip(*own[a:a + PLAN_LEAVES])
             planes = [[getattr(child, f"_pqx_{p}_0") for child in children] for p in ("trellis", "suh", "svh")]
             handles.append(ops.prepare_urtq1_linear(
-                *planes, [leaf.plan.k2 for leaf in leaves], [ops.urtq1_activation_format(leaf) for leaf in leaves], pool, names=[leaf.name for leaf in leaves], rows=rows,
+                *planes, **ops.plan_rates(self._abi2, [leaf.plan.k4 for leaf in leaves]),
+                act=[ops.urtq1_activation_format(leaf) for leaf in leaves], pool=pool, names=[leaf.name for leaf in leaves], rows=rows,
                 grouped=True, sidecar_sha256=self.config.checkpoint.sidecar_sha256, prefix=f"{self.prefix}[{a}]", tp_rank=layer.tp_rank,
                 tp_size=layer.tp_size))
         layer._pqx_urtq1_plans, layer._pqx_urtq1_workspace = tuple(handles), pool

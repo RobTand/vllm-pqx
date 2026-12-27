@@ -1,10 +1,15 @@
 """URTQ1 byte and dispatch accounting for checkpoint planners (pure stdlib, zero torch)."""
 
+from copy import deepcopy
+
 from .spec_ext import (
     ACTIVATION_FORMAT_BITS, MOE_FP32_PARTIAL_TOKEN, MOE_REFERENCE_TOKEN, NATIVE_FORMATS, QUANT_FORMAT_URTQ1, TILE,
-    URTQ1_ACTIVATION_PRECISION_TOKEN, URTQ1_K2, require,
+    QUARTER_SCHEDULES, QUARTER_TOKEN, URTQ1_ACTIVATION_PRECISION_TOKEN, URTQ1_K2, URTQ1_K4, URTQ1_MARKER,
+    check_plan_words, require,
 )
 
+URTQ1_CUDA_TARGETS = frozenset(("sm_80", "sm_86", "sm_89", "sm_90", "sm_120", "sm_121a"))
+URTQ1_ROCM_TARGETS = frozenset(("gfx1201", "gfx1151", "gfx1100"))
 NATIVE_FP_ABI_VERSION = 1
 DECODE_M_THRESHOLD = 8
 HW_FP8_M_THRESHOLD = 32
@@ -277,6 +282,48 @@ URTQ1_RUNTIME_CONTRACT = {
     "silicon_profiles": SILICON_PROFILES,
     "workspace_scope": "separate_from_resident_weights",
 }
+
+
+def _schedule(q):
+    if q in QUARTER_SCHEDULES:
+        return QUARTER_SCHEDULES[q].copy()
+    return [(p + 1) * q // 4 - p * q // 4 for p in range(4)]
+
+
+URTQ1_RUNTIME_CONTRACT_V2 = {
+    "schema": "vllm_pqx.urtq1_runtime_contract.v2",
+    "abi_version": 2,
+    "k4": list(URTQ1_K4),
+    "capability_token": QUARTER_TOKEN,
+    "schedules": {str(q): _schedule(q) for q in URTQ1_K4},
+    "phase": {"rol": 5, "xor": 0xA5C3},
+    "codebook_sha256": "d0d291f668ab6bcbb2cabbccd99f262229078c37f5248d646d843372b3b6d01a",
+    "marker": {"suffix": ".urtq1", "dtype": "I32", "shape": [], "value": URTQ1_MARKER},
+    "leaf": {
+        "byte_function": "urtq1_leaf_bytes_k4", "tile_size": TILE,
+        "tile_words_i16": "4*k4", "tile_words_u32": "2*k4", "trellis_bytes": "K*N*k4/32",
+        "trellis_bytes_per_elem_per_k4": [1, 32], "scale_bytes": "2*(K+N)", "scale_bytes_per_dim": 2,
+        "marker_bytes": 4, "resident_marker_bytes": 0, "bias_bytes": "N*itemsize(bias_dtype)",
+        "bias_itemsize_by_dtype": URTQ1_RUNTIME_CONTRACT["leaf"]["bias_itemsize_by_dtype"].copy(),
+    },
+    "moe": deepcopy(URTQ1_RUNTIME_CONTRACT["moe"]) | {
+        "role_meta_fields": ["k4", "codec", "rot", "kp", "np", "scale_bf16"], "codec": 1,
+    },
+    "targets": {
+        arch: {"backend": "cuda" if arch in URTQ1_CUDA_TARGETS else "rocm",
+               "linear": "Urtq1LinearPlanV2", "moe": "Urtq1MoePlanV2",
+               "activation_formats": URTQ1_RUNTIME_CONTRACT["activation_precision"]["native_targets"].get(arch, ("bf16",))}
+        for arch in sorted(URTQ1_CUDA_TARGETS | URTQ1_ROCM_TARGETS)
+    },
+}
+
+
+def urtq1_leaf_bytes_k4(k, n, k4, *, bias_itemsize=0, wire=False):
+    require(type(k) is type(n) is type(k4) is type(bias_itemsize) is int and k > 0 and n > 0
+            and k % TILE == n % TILE == 0 and k4 in URTQ1_K4 and bias_itemsize in (0, 2, 4)
+            and type(wire) is bool, "invalid URTQ1 byte inventory")
+    check_plan_words(k, n, k4)
+    return k * n * k4 // 32 + 2 * (k + n) + bias_itemsize * n + (4 if wire else 0)
 
 
 def urtq1_leaf_bytes(k, n, k2, *, bias_itemsize=0, wire=False):
