@@ -526,6 +526,7 @@ def test_workspace_sizes_short_warmup_and_capture_from_the_actual_call(monkeypat
     handle = ops._Urtq1Handle(plan, pool, x.device, 16, 16, plan_id="urtq1:scratch", rows=128, selected=16)
     main = handle.work(x[:1]).fill_(5)
     assert handle.work(x).numel() == 4800
+    assert handle.work(x[:160]).numel() == 2560
     assert handle.work(x[:1]) is main
     state.stream = 2
     warmup = handle.work(x[:8]).fill_(7)
