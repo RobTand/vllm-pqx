@@ -44,3 +44,16 @@ def test_graph_topology_and_single_process(rank):
     assert kwargs["distributed_executor_backend"] == "external_launcher" and "nnodes" not in kwargs
     assert kwargs["compilation_config"] == json.loads(args[args.index("--compilation-config") + 1]) == dict(
         cudagraph_mode="PIECEWISE", use_breakable_cudagraph=True, cudagraph_capture_sizes=[1, 2, 4, 8])
+
+
+@pytest.mark.parametrize("diagnostic", (False, True))
+def test_indexer_worker_is_opt_in_and_separate_from_the_logit_budget(diagnostic):
+    def run(arm):
+        return experiment(arm, "eager", 0, "master", 8000, diagnostic=diagnostic)
+
+    reference, _ = run("nccl_trimmed")
+    env, argv = run("indexer")
+    assert env == reference and ("VLLM_DEBUG_WORKSPACE" in env) == diagnostic
+    expected = "SingleSequenceMemoryWorker" if diagnostic else "SingleSequenceWorker"
+    assert argv[argv.index("--worker-cls") + 1] == "dsv41_memory_worker." + expected
+    assert run("indexer_128") == (dict(env, VLLM_SPARSE_INDEXER_MAX_LOGITS_MB="128"), argv)

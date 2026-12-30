@@ -1,4 +1,4 @@
-"""Startup probe for vLLM fc6955592. Select this worker only in an isolated diagnostic container."""
+"""Opt-in DSV4.1 memory experiments for vLLM fc6955592."""
 
 import inspect
 import json
@@ -149,3 +149,30 @@ class MemoryWorker(Worker):
     def shutdown(self):
         self._finish_probe()
         super().shutdown()
+
+
+class SingleSequenceWorker(Worker):
+    """Size the indexer profile for one request. Real gathers use each chunk's actual compressed length."""
+
+    def load_model(self, **kwargs):
+        from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
+
+        cfg = self.vllm_config
+        if (cfg.scheduler_config.max_num_seqs != 1 or cfg.speculative_config is not None
+                or cfg.parallel_config.prefill_context_parallel_size != 1
+                or cfg.parallel_config.decode_context_parallel_size != 1
+                or cfg.parallel_config.pipeline_parallel_size != 1
+                or "DeepseekV41ForCausalLM" not in cfg.model_config.architectures):
+            raise ValueError("Expected one DSV4.1 sequence without speculation or context or pipeline parallelism")
+        super().load_model(**kwargs)
+        indexers = [op for op in self.get_model().modules() if type(op) is SparseAttnIndexer]
+        if (not indexers or len(indexers) != len(cfg.model_config.hf_text_config.index_source_layer_ids)
+                or any(op.use_fp4_cache or not 0 < op.max_model_len <= op.max_total_seq_len for op in indexers)):
+            raise ValueError("Expected one FP8 sparse indexer per index source layer")
+        for op in indexers:
+            # vLLM already divided max_model_len by this layer's compression ratio.
+            op.max_total_seq_len = op.max_model_len
+
+
+class SingleSequenceMemoryWorker(SingleSequenceWorker, MemoryWorker):
+    """Record startup memory for the bounded indexer experiment."""

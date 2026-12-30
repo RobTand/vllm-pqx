@@ -20,6 +20,8 @@ ARMS = {
     "single_proc": ({**TRIMMED, **NO_MP}, 2048),
     "batched_512": (TRIMMED, 512),
     "batched_1024": (TRIMMED, 1024),
+    "indexer": (TRIMMED, 2048),
+    "indexer_128": ({**TRIMMED, "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": "128"}, 2048),
 }
 
 
@@ -36,9 +38,12 @@ def experiment(arm, phase, rank, master, port, *, diagnostic):
     else:
         model.update(compilation_config=dict(cudagraph_mode="PIECEWISE", use_breakable_cudagraph=True,
                                              cudagraph_capture_sizes=[1, 2, 4, 8]))
+    bounded = arm in ("indexer", "indexer_128")
+    if diagnostic or bounded:
+        worker = ("SingleSequence" if bounded else "") + ("Memory" if diagnostic else "") + "Worker"
+        model.update(worker_cls=f"dsv41_memory_worker.{worker}")
     if diagnostic:
-        model.update(worker_cls="dsv41_memory_worker.MemoryWorker")
-        env.update(DSV41_MEMORY_DIR="/results", NCCL_DEBUG="INFO",
+        env.update(DSV41_MEMORY_DIR="/results", VLLM_DEBUG_WORKSPACE="1", NCCL_DEBUG="INFO",
                    NCCL_DEBUG_SUBSYS="INIT,ENV,GRAPH,NET,ALLOC,ALLOC_HOST")
     rendezvous = port + (1 if phase == "eager" else 2)
     if arm == "single_proc":

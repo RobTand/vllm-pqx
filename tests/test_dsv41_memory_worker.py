@@ -94,6 +94,45 @@ def test_process_bytes(probe, tmp_path):
     assert dict(probe.processes(tmp_path)) == {"123": dict(name="Worker", RssShmem=16384, Pss=12288)}
 
 
+def test_indexer_profile_covers_each_compressed_context(probe, runtime):
+    class Indexer(torch.nn.Module):
+        def __init__(self, length, capacity):
+            super().__init__()
+            self.use_fp4_cache = False
+            self.max_model_len = length
+            self.max_total_seq_len = capacity
+
+    runtime.module("vllm.model_executor.layers.sparse_attn_indexer", SparseAttnIndexer=Indexer)
+    worker = probe.SingleSequenceMemoryWorker()
+    worker.vllm_config = cfg = SimpleNamespace(
+        model_config=SimpleNamespace(architectures=["DeepseekV41ForCausalLM"],
+                                     hf_text_config=SimpleNamespace(index_source_layer_ids=[2, 20])),
+        scheduler_config=SimpleNamespace(max_num_seqs=1), speculative_config=None,
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1,
+                                        pipeline_parallel_size=1))
+    compressed, full = Indexer(524288, 8388608), Indexer(1048576, 16777216)
+    model = torch.nn.ModuleList([compressed, full])
+    worker.get_model = lambda: model
+    for obj, name, bad in [(cfg.scheduler_config, "max_num_seqs", 2), (cfg, "speculative_config", object()),
+                           (cfg.parallel_config, "prefill_context_parallel_size", 2),
+                           (cfg.parallel_config, "decode_context_parallel_size", 2),
+                           (cfg.parallel_config, "pipeline_parallel_size", 2),
+                           (cfg.model_config, "architectures", ["Other"])]:
+        old = getattr(obj, name)
+        setattr(obj, name, bad)
+        with pytest.raises(ValueError, match="one DSV4.1 sequence"):
+            worker.load_model()
+        setattr(obj, name, old)
+    full.use_fp4_cache = True
+    with pytest.raises(ValueError, match="FP8 sparse indexer"):
+        worker.load_model()
+    assert compressed.max_total_seq_len == 8388608 and full.max_total_seq_len == 16777216
+    full.use_fp4_cache = False
+    worker.load_model()
+    assert [op.max_total_seq_len for op in model] == [524288, 1048576]
+    assert [op.max_model_len for op in model] == [524288, 1048576]
+
+
 if hasattr(sys, "monitoring"):
     def test_probe_records_each_group_and_stops_after_warmup(probe, tmp_path, monkeypatch):
         monkeypatch.setenv("DSV41_MEMORY_DIR", str(tmp_path))
