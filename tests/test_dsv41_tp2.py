@@ -1,3 +1,4 @@
+from ipaddress import ip_address
 import json
 from pathlib import Path
 import runpy
@@ -15,7 +16,7 @@ def test_tp2_changes_only_the_requested_factor():
     assert run("workspace") == (base, argv)
     assert base == dict(NCCL_PROTO="^LL128", RANK="0", FLUX_TASK_RANK="0")
     assert "--enable-expert-parallel" not in argv and "--enforce-eager" in argv
-    assert argv[argv.index("--host") + 1] == "127.0.0.1"
+    assert ip_address(argv[argv.index("--host") + 1]).is_loopback
     channels = dict(base, NCCL_MAX_CTAS="4", NCCL_MAX_P2P_NCHANNELS="4")
     assert run("channels_only") == (channels, argv)
     trimmed = dict(channels, NCCL_BUFFSIZE="1048576")

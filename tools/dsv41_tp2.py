@@ -1,6 +1,8 @@
 """Arguments for one TP2 experiment. The fleet worker supplies the image, mounts, transport and release pin."""
 
+from ipaddress import IPv4Address
 import json
+from socket import INADDR_LOOPBACK
 
 
 CHANNELS = {"NCCL_MAX_CTAS": "4", "NCCL_MAX_P2P_NCHANNELS": "4"}
@@ -47,7 +49,7 @@ def experiment(arm, phase, rank, master, port, *, diagnostic):
     if rank:
         model.update(headless=True)
     else:
-        model.update(served_model_name="dsv41", host="127.0.0.1", port=port)
+        model.update(served_model_name="dsv41", host=str(IPv4Address(INADDR_LOOPBACK)), port=port)
     argv = ["vllm", "serve", "/release"]
     for name, value in model.items():
         argv.append(("--no-" if value is False else "--") + name.replace("_", "-"))
