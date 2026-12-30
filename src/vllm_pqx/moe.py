@@ -9,7 +9,7 @@ from vllm.model_executor.utils import set_weight_attrs
 
 from . import ops
 from .native_dispatch import load_mx_shard
-from .runtime_contract import MOE_BOUNDARIES, SLAB_ALIGNMENT as _MOE_SLAB_ALIGN, aligned_slab_slot
+from .runtime_contract import MOE_BOUNDARIES, MX_MOE_PASS_ROWS, SLAB_ALIGNMENT as _MOE_SLAB_ALIGN, aligned_slab_slot, require_mx_ep
 from .spec_ext import MOE_BOUNDARY_TOKENS, MOE_REFERENCE_TOKEN, MXFP4, QUANT_FORMAT_URTQ1, TILE, URTQ1_WEIGHT, require
 from .tp_spans import require_tp
 
@@ -132,8 +132,8 @@ class PqxMoEMethod(FusedMoEMethodBase):
             require(getattr(self.moe, "in_dtype", torch.bfloat16) == torch.bfloat16, f"{self.prefix} {self.boundary} needs BF16 inputs")
             require(self.config.joins_moe_fp32, f"{self.prefix} {self.boundary} needs a model that adds the expert sums in FP32")
             require(self.boundary != MOE_REFERENCE_TOKEN or getattr(self.moe, "tp_size", 1) == 1,
-                    f"{self.prefix} {MOE_REFERENCE_TOKEN} rounds complete expert outputs, and a TP rank holds a part of each. Use expert or "
-                    f"pipeline parallelism, or an artifact with another boundary")
+                    f"{self.prefix} {MOE_REFERENCE_TOKEN} rounds complete expert outputs, and a TP rank holds a part of each. "
+                    f"Use pipeline parallelism or an artifact with another boundary")
         up = getattr(layer, "ckpt_up_proj_name", "up_proj" if self.gated else None)
         if self.gated != (up is not None) or self.gated != self.moe.is_act_and_mul:
             raise ValueError(f"{self.prefix} activation and up projection disagree")
@@ -174,6 +174,8 @@ class PqxMoEMethod(FusedMoEMethodBase):
             rates.append((gate.k4, down.k4) if self._abi2 else (gate.k2, down.k2))
         if len(shards) != len(self.leaves) or len(set(roles.values())) != len(roles):
             raise ValueError(f"{self.prefix} unexpected expert projections")
+        if self._mx:
+            require_mx_ep(getattr(self.moe, "ep_size", 1), complete=self.local_num_experts == self.global_num_experts)
         self.is_mixed = len(set(rates)) > 1
         mixed_up = self.gated and len({shards["w3", e][0].plan.k4 for e in range(self.global_num_experts) if e not in self._mx}) > 1
         if self.config and (self.is_mixed or mixed_up):
@@ -440,7 +442,9 @@ class PqxMoEMethod(FusedMoEMethodBase):
             rotations.append(_ROTATION_CODES[leaf.rotation["sides"]])
             names.append(leaf.name)
         # A mixed layer needs each expert term before the FP32 sum in global ID order.
-        topk = 1 if self._mx_offsets is not None else self.topk
+        topk = self.topk
+        if self._mx_offsets is not None:
+            rows, topk = min(rows, MX_MOE_PASS_ROWS) * self.topk, 1
         sidecar_sha256 = getattr(getattr(self.config, "checkpoint", None), "sidecar_sha256", "")
         tp_rank = getattr(self.moe, "tp_rank", 0)
         tp_size = getattr(self.moe, "tp_size", 1)
@@ -450,7 +454,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
             trellises, su, sv, codecs, **ops.plan_rates(self._abi2, rates),
             rotation=rotations, g2l=g2l_tensor, h=self.hidden_size, i=self.inter_logical, topk=topk,
             activation=self._native_activation, limit=self.act_limit, pool=self._urtq_pool,
-            names=names, rows=rows * self.topk // topk, codecs=("urtq1",), **(MOE_BOUNDARIES[self.boundary]["native"] if self.boundary else {}),
+            names=names, rows=rows, codecs=("urtq1",), **(MOE_BOUNDARIES[self.boundary]["native"] if self.boundary else {}),
             sidecar_sha256=sidecar_sha256, prefix=self.prefix,
             tp_rank=0 if tp_rank is None else tp_rank,
             tp_size=1 if tp_size is None else tp_size,
@@ -480,5 +484,9 @@ class PqxMoEMethod(FusedMoEMethodBase):
         kernel = torch.ops.vllm if torch.compiler.is_compiling() else ops
         if self._mx_offsets is None:
             return kernel.pqx_urtq1_moe_fwd(x, ids, weights, self._urtq_handle.plan_id, bool(self.boundary))
-        return kernel.pqx_mxfp4_moe_fwd(x, ids, weights, layer._pqx_moe_slab_0, self._mx_offsets, self.inter_logical,
-                                         self.boundary == MOE_REFERENCE_TOKEN, self._urtq_handle.plan_id if self._urtq_handle else "")
+        out = kernel.pqx_mxfp4_moe_fwd(x, ids, weights, layer._pqx_moe_slab_0, self._mx_offsets, self.inter_logical,
+                                       self.boundary == MOE_REFERENCE_TOKEN, self._urtq_handle.plan_id if self._urtq_handle else "")
+        if not torch.compiler.is_compiling():
+            passes = len(range(0, len(x), MX_MOE_PASS_ROWS))
+            self._urtq_pool.record_many((MXFP4,) * passes, "native")
+        return out

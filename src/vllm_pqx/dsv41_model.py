@@ -18,7 +18,8 @@ from .dsv41 import Steps, TieredTable, step_state, tiered_engram
 from .dsv41_tables import FileRowSource, UvaEngramRowSource, open_tables, table_specs
 from .release import LOAD_FORMAT, RELEASE_ENV, VerifiedFile
 from .row_tables import OpenTable, table_source
-from .spec_ext import LEAF_TRELLIS_FORMATS, MOE_BOUNDARY_TOKENS, MOE_REFERENCE_TOKEN, MX_FORMATS, MXFP8, require, split_tensor_key
+from .runtime_contract import require_mx_ep
+from .spec_ext import LEAF_TRELLIS_FORMATS, MOE_BOUNDARY_TOKENS, MOE_REFERENCE_TOKEN, MX_FORMATS, MXFP4, MXFP8, require, split_tensor_key
 from .tiering import (EMBED_MODE_ENV, ENGRAM_MODE_ENV, _pinned_alloc_bytes, detect_host_topology,
                       parse_embed_mode, parse_engram_mode, run_all)
 from .uva_gather import EngramUvaPolicy, require_discrete_uva_capability
@@ -73,6 +74,12 @@ def check_engine(vllm_config, topology):
             f"vLLM keys the Engram, KV and graph settings of DeepSeek V4.1 on its architecture name: config.json must have [{ARCHITECTURE!r}]")
     require(vllm_config.quant_config.release is not None and vllm_config.load_config.load_format == LOAD_FORMAT,
             f"DeepSeek V4.1 serves a pinned release: set {RELEASE_ENV} and --load-format {LOAD_FORMAT}")
+    formats = {leaf.quant_format for leaf in vllm_config.quant_config.checkpoint.leaves.values()}
+    if MXFP4 in formats and parallel.enable_expert_parallel:
+        require_mx_ep(parallel.tensor_parallel_size * parallel.data_parallel_size)
+    if not formats.isdisjoint(MX_FORMATS):
+        device = torch.get_default_device()
+        require(device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 1), "DSV4.1 MX requires SM121")
     require(model.multimodal_config is None or model.multimodal_config.get_limit_per_prompt("image") == 0,
             "a PQX DeepSeek V4.1 artifact holds the text model only; pass --language-model-only")
     use_uva = EngramUvaPolicy.from_env().mode == "pinned_host_uva"
@@ -338,7 +345,9 @@ class _PqxDeepseekV41:
         text = self.language_model
         if isinstance(text.lm_head, self._model_module.PPMissingLayer):
             return
-        if self._pqx_config.checkpoint.leaves["language_model.lm_head"].quant_format in ("urtq1", "bf16"):
+        ck = self._pqx_config.checkpoint
+        head = ck.leaves["language_model.lm_head"]
+        if head.quant_format == "urtq1" or ck.declares_bf16(head):
             _fp32_output(text.lm_head, "lm_head")
             text.logits_processor.head_dtype = None  # The head method returns FP32 by itself.
         else:

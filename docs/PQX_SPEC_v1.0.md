@@ -420,7 +420,9 @@ Advisory per-leaf (or top-level default) object inside `quantization_config.json
   - `K_gate != K_up` within any gated URTQ1 expert requires `"split_gate_up_k"`.
   - One MoE layer can mix `urtq1`, `fp8_e4m3`, and `bf16` experts.
   - With `dsv41_native_mx_v1`, an MXFP4 expert MUST own all of `w1`, `w3` and `w2`.
-    Other routed experts in the layer MUST use URTQ1. A mix requires `per_expert_mixed_k`.
+    Each other routed expert in the layer MUST use MXFP4 or URTQ1. A mix requires `per_expert_mixed_k`.
+    The SM121 reader MUST refuse EP greater than one for MXFP4. Each rank must have all expert IDs
+    to sum the terms in ID order. Tensor splits still require `moe_tp_fp32_partial`.
     MXFP8 accepts attention `wq_a`, `wq_b`, `wkv`, `wo_a.g0` through `wo_a.g7`, `wo_b`,
     shared expert projections and `engram.wkv`. Use whole 32-element blocks on both axes.
     MX metadata permits only `quant_format`, optional `logical_shape` and `stored_tensors`.

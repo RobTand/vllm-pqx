@@ -42,7 +42,8 @@ class PqxLinearMethod(LinearMethodBase):
         self._abi2 = ops.uses_abi2(leaf_specs)
         require(not (is_lm_head and self._abi2), f"{prefix} output heads cannot use quarter rates")
         self._has_native = any(s.quant_format in NATIVE_FORMATS for s in leaf_specs)
-        self._urtq_pool = (config._urtq_pool if config else ops.Urtq1WorkspacePool()) if self._urtq1 else None
+        counted = self._urtq1 or any(s.quant_format == MXFP8 for s in leaf_specs)
+        self._urtq_pool = (config._urtq_pool if config else ops.Urtq1WorkspacePool()) if counted else None
         self._virtual_out = 0
         self.discard = False
         self.out_fp32 = False  # A model that adds or gathers this output in FP32 sets it before the plan is bound.
@@ -345,7 +346,7 @@ class PqxLinearMethod(LinearMethodBase):
                     ids = x.new_zeros((1,), dtype=torch.int32)
                     ops.pqx_urtq1_columns_fwd(x[:1], ids, self._urtq_handle.plan_id, self.out_fp32, None)
                     ops.pqx_urtq1_tiles_fwd(ids, self._urtq_handle.plan_id, self.d)
-        if self._urtq1:
+        if self._urtq_pool is not None:
             layer._pqx_urtq1_plans = (self._urtq_handle,) if self._urtq_handle else ()
             layer._pqx_urtq1_workspace = self._urtq_pool
         ops.register_custom_ops()
@@ -430,6 +431,8 @@ class PqxLinearMethod(LinearMethodBase):
                         self._urtq_pool.record(codec, "plain")
                 elif codec == MXFP8:
                     slots.append(kernel.pqx_mx_linear_fwd(x, *extra, self.out_fp32))
+                    if not compiling and x.numel():
+                        self._urtq_pool.record(codec, "native")
                 elif codec == "native":
                     slots.append(extra.apply(x, kernel))
                     if not compiling and self._urtq_pool is not None:

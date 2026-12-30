@@ -18,7 +18,7 @@ from torch import Tensor
 from ._runtime import get_ext, get_urtq_ext, require_abi2, require_keywords
 from .native_dispatch import get_native_fp
 from .ring import _decode as _ring_decode, _embedding_forward
-from .runtime_contract import SLAB_ALIGNMENT, urtq1_moe_table_bytes
+from .runtime_contract import MX_MOE_PASS_ROWS, SLAB_ALIGNMENT, urtq1_moe_table_bytes
 from .spec_ext import (
     ACTIVATION_FORMAT_BITS,
     DEFAULT_ACTIVATION_BITS,
@@ -1307,13 +1307,11 @@ def pqx_mx_linear_fwd(x: Tensor, weight: Tensor, scale: Tensor, out_fp32: bool) 
 
 
 def _mx_moe_fake(x, ids, weights, slab, offsets, width, round_expert, plan_id):
-    return torch.empty_like(x, dtype=torch.float32)
+    return x.new_empty(x.shape, dtype=torch.float32)
 
 
 def pqx_mxfp4_moe_fwd(x: Tensor, ids: Tensor, weights: Tensor, slab: Tensor, offsets: Tensor, width: int,
                       round_expert: bool, plan_id: str) -> Tensor:
-    from .mx import project
-
     require(x.device == ids.device == weights.device == slab.device == offsets.device
             and x.ndim == ids.ndim == 2 and ids.shape == weights.shape and ids.shape[0] == x.shape[0]
             and x.dtype == torch.bfloat16 and width > 0 and width % 32 == x.shape[1] % 32 == 0
@@ -1321,12 +1319,22 @@ def pqx_mxfp4_moe_fwd(x: Tensor, ids: Tensor, weights: Tensor, slab: Tensor, off
             and slab.ndim == offsets.ndim == 1 and slab.is_contiguous() and offsets.is_contiguous()
             and ids.dtype in (torch.int32, torch.int64) and weights.dtype in (torch.half, torch.bfloat16, torch.float32),
             "invalid MX routing inputs")
+    if 0 < len(x) <= MX_MOE_PASS_ROWS:
+        return _mx_moe_pass(x, ids, weights, slab, offsets, width, round_expert, plan_id)
+    out = x.new_empty(x.shape, dtype=torch.float32)
+    for start in range(0, len(x), MX_MOE_PASS_ROWS):
+        part = slice(start, start + MX_MOE_PASS_ROWS)
+        out[part].copy_(_mx_moe_pass(x[part], ids[part], weights[part], slab, offsets, width, round_expert, plan_id))
+    return out
+
+
+def _mx_moe_pass(x, ids, weights, slab, offsets, width, round_expert, plan_id):
+    from .mx import project
+
     rows, h = x.shape
     topk, slots = ids.shape[1], ids.numel()
-    if not rows:
-        return torch.empty_like(x, dtype=torch.float32)
     if plan_id:
-        # One term per slot. Remote and MX slots start at zero in the URTQ1 plan.
+        # One term per slot. MX slots start at zero in the URTQ1 plan.
         terms = pqx_urtq1_moe_fwd(x.repeat_interleave(topk, 0), ids.reshape(-1, 1), weights.reshape(-1, 1), plan_id, True)
     else:
         terms = x.new_zeros((slots, h), dtype=torch.float32)

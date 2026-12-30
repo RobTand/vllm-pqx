@@ -1099,7 +1099,7 @@ class PqxConfig(QuantizationConfig):
         if head and self._tied and (trellis or native):
             raise ValueError("quantized lm_head requires tie_word_embeddings=false")
         if any(s.quant_format == MXFP8 for s in components) or (
-                self.joins_moe_fp32 and all(s.quant_format == "bf16" for s in components)):
+                self.joins_moe_fp32 and all(self.checkpoint.declares_bf16(s) for s in components)):
             require(not self._tied or not head, "a native output head must be untied")
             require(not native and all(s.activation_bits == 16 and s.activation_format in (None, "bf16") for s in components
                                        if s.quant_format != QUANT_FORMAT_URTQ1), f"{prefix} needs BF16 activations")

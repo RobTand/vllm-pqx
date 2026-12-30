@@ -285,6 +285,7 @@ URTQ1_RUNTIME_CONTRACT = {
 
 
 # This capability has its own pin. The two published URTQ1 contracts describe unchanged extension ABIs.
+MX_MOE_PASS_ROWS = 2048
 DSV41_NATIVE_CONTRACT = {
     "schema": "vllm_pqx.dsv41_native.v1", "capability_token": MX_TOKEN, "targets": ("sm_121a",),
     "activation": "bf16", "boundaries": tuple(MOE_BOUNDARIES), "grouped_linear": ("urtq1", MXFP8, "bf16"),
@@ -293,7 +294,8 @@ DSV41_NATIVE_CONTRACT = {
     "scale_codes": {MXFP4: (1, 252), MXFP8: (3, 246)},
     "planes": {MXFP4: ("I8[N,K/2]", "F8_E8M0[N,K/32]"), MXFP8: ("F8_E4M3[N,K]", "F8_E8M0[N/32,K/32]")},
     "moe": {"unit": ("w1", "w3", "w2"), "slot_alignment": SLAB_ALIGNMENT, "offset_bytes_per_global_expert": 8,
-            "urtq1_table_scope": "local_urtq1_experts_only", "term_order": "global_expert_id"},
+            "urtq1_table_scope": "local_urtq1_experts_only", "term_order": "global_expert_id",
+            "ep_size": 1, "pass_rows": MX_MOE_PASS_ROWS},
 }
 
 
@@ -371,9 +373,15 @@ def dsv41_native_bytes(fmt, k, n, *, wire=False):
     return sum(planes) if wire else urtq1_moe_slab_bytes(planes)
 
 
-def dsv41_moe_table_bytes(urtq, mx, global_e):
+def require_mx_ep(ep_size, *, complete=True):
+    require(ep_size == 1 and complete, "MXFP4 needs EP=1 to sum in global expert ID order")
+
+
+def dsv41_moe_table_bytes(urtq, mx, global_e, *, ep_size=1):
     """Each codec with local experts uses its own global ID map."""
     require(type(mx) is type(urtq) is type(global_e) is int and mx >= 0 and mx + urtq <= global_e, "invalid MX expert counts")
+    if mx:
+        require_mx_ep(ep_size, complete=mx + urtq == global_e)
     return urtq1_moe_table_bytes(urtq, 3, global_e) + (8 * global_e if mx else 0)
 
 

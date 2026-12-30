@@ -190,13 +190,22 @@ def test_two_engram_tables_and_components(runtime, tmp_path):
         cfg.maybe_update_config(str(root))
 
 
-def test_head_needs_an_explicit_untied_config(tmp_path):  # The artifact names the head lm_head.
-    data = groups() | fixed() | payload("lm_head", 16, 32, 6) | floats("embed.weight", 32, 16)
-    leaves = {f"{WO_A}.g{g}": descriptor(rate) for g, rate in enumerate(RATES)} | {"lm_head": descriptor(6)}
-    spec.load_and_validate_checkpoint(artifact(tmp_path, data, leaves))
+@pytest.mark.parametrize("bf16", [True, False])
+@pytest.mark.parametrize("nested", [True, False])
+@pytest.mark.parametrize("missing", [True, False])
+def test_head_needs_an_explicit_untied_config(tmp_path, bf16, nested, missing):
+    data = groups() | fixed() | floats("embed.weight", 32, 16)
+    data |= floats("lm_head.weight", 32, 16) if bf16 else payload("lm_head", 16, 32, 6)
+    leaves = {f"{WO_A}.g{g}": descriptor(rate) for g, rate in enumerate(RATES)}
+    leaves["lm_head"] = dict(quant_format="bf16") if bf16 else descriptor(6)
     root = artifact(tmp_path, data, leaves)
+    spec.load_and_validate_checkpoint(root)
     cfg = json.loads((root / "config.json").read_text())
-    del cfg["tie_word_embeddings"]
+    scope = cfg["text_config"] if nested else cfg
+    if missing:
+        del scope["tie_word_embeddings"]
+    else:
+        scope["tie_word_embeddings"] = True
     (root / "config.json").write_text(json.dumps(cfg))
     with pytest.raises(ValueError, match="explicitly false"):
         spec.load_and_validate_checkpoint(root)

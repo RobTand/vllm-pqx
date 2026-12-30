@@ -9,10 +9,16 @@ from .spec_ext import MXFP4, require
 
 
 @triton.jit
+def _indices(row, stride: tl.constexpr, col):
+    # An activation or a weight plane can span more than 2^31 elements.
+    return row.to(tl.int64)[:, None] * stride + col.to(tl.int64)[None, :]
+
+
+@triton.jit(do_not_specialize=["rows"])
 def _project(X, W, S, Y, Offsets, Experts, Slots, Count, rows, E: tl.constexpr, TOPK: tl.constexpr,
              K: tl.constexpr, N: tl.constexpr, ROLE: tl.constexpr, STRIDE: tl.constexpr,
              BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
-    block, tile = tl.program_id(0), tl.program_id(1)
+    block, tile = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     m = block * BM + tl.arange(0, BM)
     if E:
         if Slots is not None:
@@ -36,23 +42,23 @@ def _project(X, W, S, Y, Offsets, Experts, Slots, Count, rows, E: tl.constexpr, 
     acc = tl.zeros((BM, BN), tl.float32)
     for b in range(K // BK):
         k = b * BK + tl.arange(0, BK)
-        a = tl.load(X + (m // TOPK)[:, None] * K + k[None, :], m[:, None] < rows, 0)
+        a = tl.load(X + _indices(m // TOPK, K, k), m[:, None] < rows, 0)
         g = b * (BK // 32) + tl.arange(0, BK // 32)
         if E:
             p = b * (BK // 2) + tl.arange(0, BK // 2)
-            w = tl.load(W + n[:, None] * (K // 2) + p[None, :])
-            s = tl.load(S + n[:, None] * (K // 32) + g[None, :])
+            w = tl.load(W + _indices(n, K // 2, p))
+            s = tl.load(S + _indices(n, K // 32, g))
             acc = tl.dot_scaled(a, None, "bf16", tl.trans(w), s, "e2m1", acc)
         else:
-            w = tl.load(W + n[:, None] * K + k[None, :]).to(tl.float8e4nv, bitcast=True)
-            s = tl.load(S + (n[:, None] // 32) * (K // 32) + g[None, :])
+            w = tl.load(W + _indices(n, K, k)).to(tl.float8e4nv, bitcast=True)
+            s = tl.load(S + _indices(n // 32, K // 32, g))
             acc = tl.dot_scaled(a, None, "bf16", tl.trans(w), s, "e4m3", acc)
     if ROLE == 0:
-        tl.store(Y + m[:, None] * (2 * N) + tile * BN + tl.arange(0, BN)[None, :], acc, m[:, None] < rows)
+        tl.store(Y + _indices(m, 2 * N, tile * BN + tl.arange(0, BN)), acc, m[:, None] < rows)
     else:
         if ROLE == 1:
             acc = acc.to(tl.bfloat16).to(tl.float32)
-        tl.store(Y + m[:, None] * N + n[None, :], acc, m[:, None] < rows)
+        tl.store(Y + _indices(m, N, n), acc, m[:, None] < rows)
 
 
 def project(x, weight, scale, out, *, routing=None, role=-1):

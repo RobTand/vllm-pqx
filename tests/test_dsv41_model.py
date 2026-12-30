@@ -72,10 +72,12 @@ def engine(**changes):
     vars(s).update(changes)
     graphs = {"FULL": mode("FULL", True), "FULL_AND_PIECEWISE": mode("FULL_AND_PIECEWISE", True), "PIECEWISE": mode("PIECEWISE", False), None: None}
     return NS(model_config=NS(architectures=s.archs, enforce_eager=s.eager, multimodal_config=NS(get_limit_per_prompt=lambda kind: s.images)),
-              compilation_config=NS(cudagraph_mode=graphs[s.graphs], use_breakable_cudagraph=s.breakable), quant_config=NS(release=s.release),
+              compilation_config=NS(cudagraph_mode=graphs[s.graphs], use_breakable_cudagraph=s.breakable),
+              quant_config=NS(release=s.release, checkpoint=NS(leaves={})),
               load_config=NS(load_format=s.load), cache_config=NS(gpu_memory_utilization=s.share),
               engram_config=NS(peer_group_size=s.peers, peer_group_store="store" if s.peers else None),
-              parallel_config=NS(data_parallel_size=s.dp, prefill_context_parallel_size=1, use_ubatching=False, enable_eplb=False),
+              parallel_config=NS(data_parallel_size=s.dp, prefill_context_parallel_size=1, use_ubatching=False, enable_eplb=False,
+                                 tensor_parallel_size=1, enable_expert_parallel=False),
               lora_config=None, speculative_config=None)
 
 
@@ -107,6 +109,32 @@ def test_missing_moe_boundary_token(runtime, tmp_path, monkeypatch):
     monkeypatch.setattr(config.quant_config.release, "read", lambda name: pytest.fail(f"read {name} without an MoE boundary"))
     with pytest.raises(ValueError, match="declares one of .*moe_reference_boundaries.*moe_tp_fp32_partial"):
         dm._PqxDeepseekV41(vllm_config=config)
+
+
+@pytest.mark.parametrize("fmt", ["mxfp4", "mxfp8_32x32"])
+def test_mx_preflight_before_loading(runtime, monkeypatch, fmt):
+    config = engine()
+    config.quant_config = runtime.config({})
+    config.quant_config.release = NS(read=lambda name: pytest.fail(f"read {name} before MX preflight"))
+    config.quant_config.checkpoint = NS(leaves={"mx": NS(quant_format=fmt)})
+    monkeypatch.setattr(dm._PqxDeepseekV41, "_model_module", object())
+    monkeypatch.setattr(dm, "detect_host_topology", lambda **kwargs: UMA)
+    monkeypatch.setattr(torch, "get_default_device", lambda: torch.device("cpu"))
+    with pytest.raises(ValueError, match="requires SM121"):
+        dm._PqxDeepseekV41(vllm_config=config)
+    monkeypatch.setattr(torch, "get_default_device", lambda: torch.device("cuda", 2))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 0))
+    with pytest.raises(ValueError, match="requires SM121"):
+        dm._PqxDeepseekV41(vllm_config=config)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 1) if device.index == 2 else (12, 0))
+    dm.check_engine(config, UMA)
+    config.parallel_config.enable_expert_parallel = True
+    config.parallel_config.tensor_parallel_size = 2
+    if fmt == "mxfp4":
+        with pytest.raises(ValueError, match="EP=1"):
+            dm._PqxDeepseekV41(vllm_config=config)
+    else:
+        dm.check_engine(config, UMA)
 
 
 def test_resident_tables_are_refused_on_unified_memory():

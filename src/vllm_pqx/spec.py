@@ -165,6 +165,11 @@ class CheckpointSpec:
         require(self.sidecar_spec is None or specs == (self.sidecar_spec,), "sidecar_spec is not the only sidecar")
         self.sidecar_specs, self.sidecar_spec = specs, specs[0] if len(specs) == 1 else None
 
+    def declares_bf16(self, leaf):
+        """An inherited default does not select a projection for PQX execution."""
+        entries = self.raw_qcfg.get("tensor_storage", self.raw_qcfg.get("leaf_overrides", {}))
+        return entries.get(leaf.raw_name, {}).get("quant_format") == "bf16"
+
     def apply_rename_mapper(self, mapper):
         mapped = {}
         new_mapped_keys = {}
@@ -728,7 +733,7 @@ def _leaf(name, meta, q, tensors, sidecars, required, auxiliary, *, defaults=Non
 
 def _cohorts(leaves, required):
     rates, pairs, cohorts = {}, {}, {}
-    packed = {}
+    packed, other = {}, set()
     roles = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2", "w1": "w1", "w2": "w2", "w3": "w3"}
     for name, leaf in leaves.items():
         if "experts." not in name:
@@ -746,8 +751,11 @@ def _cohorts(leaves, required):
             rates.setdefault((group, proj), set()).add(leaf.bits_per_weight)
             if proj in ("w1", "w3"):
                 pairs.setdefault((group, int(number)), set()).add(leaf.bits_per_weight)
+        else:
+            other.add(group)
     for owner, projections in packed.items():
         require(projections == {"w1", "w3", "w2"}, f"{owner} MXFP4 needs a complete expert")
+        require(owner[0] not in other and owner[0] not in leaves, f"{owner[0]} MXFP4 permits only URTQ1 peers")
     for values in pairs.values():
         if len(values) > 1:
             required.add("split_gate_up_k")
@@ -765,7 +773,7 @@ def _tied(cfg, hf_config, leaves):
     heads = [s for n, s in leaves.items() if n.rsplit(".", 1)[-1] == "lm_head"]
     if heads and (any(s.quant_format in LEAF_TRELLIS_FORMATS or s.quant_format in NATIVE_FORMATS
                       or s.is_ring_embedding for s in heads) or
-                  any(n.rsplit(".", 1)[-1] == "embed_tokens" for n in leaves)):
+                  any(n.rsplit(".", 1)[-1] in ("embed", "embed_tokens") for n in leaves)):
         require(values[0] is False and (not isinstance(nested, dict) or values[1] is False)
                 and not any(v is True for v in values[2:]),
                 "tie_word_embeddings must be explicitly false with a separate lm_head")

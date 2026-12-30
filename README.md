@@ -170,7 +170,7 @@ At 128K, PyTorch held 3.14 GB with this setting and 18.00 GB by default, excludi
 - On unified memory, `--gpu-memory-utilization` below 1.0 is required, because vLLM's KV cache can grow to all of the memory.
   `--kv-cache-memory-bytes` also sets a fixed size for the KV cache.
 - `must_understand` names the function of the routed experts. `moe_reference_boundaries` is the reference model. It runs on
-  one rank, with pipeline parallelism, and with `--enable-expert-parallel`. It is refused when tensor parallelism splits an
+  one rank, with pipeline parallelism, and with expert parallelism for URTQ-only experts. It is refused when tensor parallelism splits an
   expert. `moe_tp_fp32_partial` is another function, without a cast of each expert output, and also runs with split experts.
 - ROCm has no adapter for this model, so the class refuses a PQX release there.
 
@@ -195,6 +195,9 @@ Triton expands each tile for BF16 multiplication with FP32 accumulation. Activat
 Lossless weight storage does not imply identical logits to a model with quantized activations.
 Mixed URTQ and MXFP4 experts need `per_expert_mixed_k`. The layer applies the route weight before
 the BF16 input to the down projection and sums the terms in global expert ID order.
+MXFP4 requires EP=1. A rank-local sum before an expert-parallel reduction changes this order.
+Each pass handles at most 2,048 tokens. The mixed URTQ plan reserves one row per top-k slot in a pass.
+Declare `quant_format: bf16` on each selected BF16 leaf. A default alone leaves ordinary BF16 layers with vLLM.
 
 ## Stacked linear layers
 

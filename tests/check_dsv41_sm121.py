@@ -53,18 +53,23 @@ def routed(root, tp, rank, device):
     data, formats = {}, {}
     # One nonzero input and output per rank in the URTQ1 expert. Decode the raw all-zero tile independently.
     z = float(decode_k4(bytes(56), [2, 2, 2, 1])[0][0, 0])
+    d = 256
     for role, code in zip(("w1", "w3", "w2"), (0x21, 0xB4, 0x53)):
-        k, n = (128*tp, 128) if role == "w2" else (128, 128*tp)
+        k, n = (d*tp, d) if role == "w2" else (d, d*tp)
         mx, urtq = f"{FFN}.0.{role}", f"{FFN}.1.{role}"
         formats[mx] = MXFP4
         w = torch.zeros(n, k//2, dtype=torch.uint8)
         w[:, ::64] = code
         data[mx + ".weight"] = plane(w, "I8")
-        data[mx + ".scale"] = plane(torch.full((n, k//32), 127, dtype=torch.uint8), "F8_E8M0")
+        scales = torch.full((n, k//32), 127, dtype=torch.uint8)
+        scales[1::2] -= 1
+        scales[d:] -= 1
+        scales[:, 4::8] -= 9 if role == "w2" else 1
+        data[mx + ".scale"] = plane(scales, "F8_E8M0")
         data.update(dense(urtq, 1.75, d=k, n=n))
         for suffix, length in ((".su", k), (".sv", n)):
             scale = torch.zeros(length, dtype=torch.half)
-            scale[::128] = 1
+            scale[::d] = 1
             data[urtq + suffix] = plane(scale, "F16")
     cfg, tensors = artifact(root, data, formats, token, v11=True)
     layer = torch.nn.Module()
@@ -75,27 +80,37 @@ def routed(root, tp, rank, device):
                           is_act_and_mul=True, tp_size=tp, tp_rank=rank)
     method = PqxMoEMethod(moe, cfg.checkpoint.leaves, prefix=FFN, config=cfg)
     with torch.device(device):
-        method.create_weights(layer, 2, 128, 128, BF)
+        method.create_weights(layer, 2, d, d, BF)
     mapped = cfg.get_checkpoint_weight_mapper().apply(tensors.items())
     list(layer.load_weights((key.removeprefix(FFN + "."), t) for key, t in mapped))
     method.process_weights_after_loading(layer)
-    census(cfg, layer, 3*(8192+512+3584+256+256)+148+32, {MXFP4: (3, 0), "urtq1": (3, 0)})
+    census(cfg, layer, 3*(32768+2048+14336+512+512)+148+32, {MXFP4: (3, 0), "urtq1": (3, 0)})
     for m in (1, 37):
-        x = torch.zeros(m, 128, device=device, dtype=BF)
-        x[:, 0], x[:, 1] = torch.arange(m, device=device) % 4 + 1, .5
+        x = torch.zeros(m, d, device=device, dtype=BF)
+        x[:, 0], x[:, 1], x[:, 128] = torch.arange(m, device=device) % 4 + 1, .5, .25
+        if m > 1:
+            x[1, 1], x[2, 0], x[3, 1], x[3, 128] = 20, 48, 0, -8
         ids = torch.tensor([[1, 0]], device=device).expand(m, 2)
         weights = torch.tensor([[.317, .683]], device=device).expand(m, 2)
-        a, b = x[:, 0].float(), x[:, 1].float()
+        a, b = x[:, 0].float() + .5*x[:, 128].float(), x[:, 1].float()
 
-        def term(gate, up, route, down):
+        def mid(gate, up, route):
             g = gate.to(BF).float().clamp_max(10)
             u = up.to(BF).float().clamp(-10, 10)
-            mid = (route * (torch.nn.functional.silu(g) * u)).to(BF).float()
-            y = down * mid
-            return y.to(BF).float() if tp == 1 else y
+            return (route * (torch.nn.functional.silu(g) * u)).to(BF).float()
 
-        expected = term(.5*a + b, 2*a - 1.5*b, weights[:, 1], 4.5)[:, None].expand_as(x).clone()
-        expected[:, 0] += term(z*a, z*a, weights[:, 0], z)
+        # Two active input pairs per down row. The second pair contributes 2^-9 of the first.
+        even, odd = [mid((.5*a + b)*s, (2*a - 1.5*b)*s, weights[:, 1]) for s in (2.**-rank, 2.**(-rank-1))]
+        mx = (1.5*even + 3*odd) * (1 + 2**-9)
+        assert (mx != mx.to(BF).float()).any()
+        if m > 1:
+            assert mx[3] == 0
+        expected = mx[:, None] * torch.tensor([1., .5] * (d//2), device=device)
+        g = z*x[:, 0].float()
+        urtq = z*mid(g, g, weights[:, 0])
+        if tp == 1:
+            expected, urtq = expected.to(BF).float(), urtq.to(BF).float()
+        expected[:, 0] += urtq
         got = method.apply(layer, x, weights, ids)
         torch.testing.assert_close(got, expected, rtol=0, atol=0)
         print(f"PASS mixed {token} TP{tp} rank={rank} rows={m}", flush=True)
@@ -155,11 +170,13 @@ def projections(root, device):
 
 if __name__ == "__main__":
     import pqx_ext
-    from check_dsv41_tiles import check
+    from check_dsv41_tiles import check, check_offsets
 
     assert pqx_ext.urtq1_target(0) == "sm_121a" and torch.cuda.get_device_capability() == (12, 1)
     with tempfile.TemporaryDirectory() as root, torch.inference_mode():
+        check_offsets("cuda")
         check("cuda", 64, 128)
+        check("cuda", 128, 256)
         for tp, rank in ((1, 0), (2, 0), (2, 1)):
             routed(Path(root), tp, rank, "cuda")
         projections(Path(root), "cuda")

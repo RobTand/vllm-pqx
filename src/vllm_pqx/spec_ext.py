@@ -448,6 +448,7 @@ def validate_extended_tokens(must_understand, required_tokens, supported_tokens,
     require(not missing, f"undeclared must_understand {sorted(missing)}")
     require(not unsupported, f"unsupported must_understand {sorted(unsupported)}")
     require(not MOE_BOUNDARY_TOKENS <= tokens, f"{sorted(MOE_BOUNDARY_TOKENS)} are two functions; an artifact declares one")
+    require(MX_TOKEN not in tokens or MOE_BOUNDARY_TOKENS & tokens, f"{MX_TOKEN} needs a DSV4.1 MoE boundary")
     return tokens
 
 
