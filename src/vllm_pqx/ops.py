@@ -1003,6 +1003,7 @@ class _Urtq1Handle:
         if selected is not None:
             capacity = max(capacity, self.need(rows, selected))
         self._capacity = capacity
+        self._eager_rows = rows
         pool.reserve(device, capacity)
         self.plan_id = plan_id
         _URTQ1_PLANS.register(self.plan_id, self)
@@ -1031,10 +1032,15 @@ class _Urtq1Handle:
     def work(self, x, selected=-1):
         m = x.shape[0]
         capturing = _capturing(x)
-        in_bounds = m <= self.rows and (selected == -1 or self.selected is not None and selected <= self.selected)
+        valid_selection = selected == -1 or self.selected is not None and selected <= self.selected
         if capturing:
-            require(in_bounds, "URTQ1 request exceeds the declared capture bounds")
-        need = self._capacity if in_bounds and not capturing else self.need(m, selected)
+            require(m <= self.rows and valid_selection, "URTQ1 request exceeds the declared capture bounds")
+        limit = self._eager_rows if selected == -1 else self.rows
+        in_bounds = not capturing and m <= limit and valid_selection
+        need = self._capacity if in_bounds else self.need(m, selected)
+        # A monotone plan can cover more rows at the same capacity. Never increase the retained byte bound.
+        if not capturing and not in_bounds and selected == -1 and need <= self._capacity:
+            self._eager_rows = m
         if need == 0:
             return self._empty_work
         work = self.pool.workspace(x, need, capturing=capturing, size_for_rows=self.need if in_bounds else None,
