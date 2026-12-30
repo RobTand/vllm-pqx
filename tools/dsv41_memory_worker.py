@@ -140,6 +140,13 @@ class MemoryWorker(Worker):
         if stop := vars(self).pop("_stop_probe", None):
             stop()
 
+    def load_model(self, **kwargs):
+        try:
+            return super().load_model(**kwargs)
+        except BaseException:
+            self._finish_probe()
+            raise
+
     def compile_or_warm_up_model(self):
         try:
             return super().compile_or_warm_up_model()
@@ -174,5 +181,5 @@ class SingleSequenceWorker(Worker):
             op.max_total_seq_len = op.max_model_len
 
 
-class SingleSequenceMemoryWorker(SingleSequenceWorker, MemoryWorker):
+class SingleSequenceMemoryWorker(MemoryWorker, SingleSequenceWorker):
     """Record startup memory for the bounded indexer experiment."""

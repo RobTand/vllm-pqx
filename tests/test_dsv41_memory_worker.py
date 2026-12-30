@@ -26,7 +26,8 @@ def probe(runtime):
             Comm("ep:0")
 
         def load_model(self):
-            pass
+            if hasattr(self, "load_error"):
+                raise self.load_error
 
         def get_model(self):
             return torch.nn.Module()
@@ -134,20 +135,48 @@ def test_indexer_profile_covers_each_compressed_context(probe, runtime):
 
 
 if hasattr(sys, "monitoring"):
-    def test_probe_records_each_group_and_stops_after_warmup(probe, tmp_path, monkeypatch):
+    @pytest.fixture
+    def monitored(probe, tmp_path, monkeypatch, request):
         monkeypatch.setenv("DSV41_MEMORY_DIR", str(tmp_path))
         monkeypatch.setitem(probe.MemoryWorker.init_device.__globals__, "processes", lambda: ())
         pool = ops.Urtq1WorkspacePool()
         pool.reserve(torch.device("cpu"), 64)
-        worker = probe.MemoryWorker()
+        worker = getattr(probe, getattr(request, "param", "MemoryWorker"))()
         worker.vllm_config = SimpleNamespace(quant_config=SimpleNamespace(_urtq_pool=pool))
         worker.init_device()
         try:
-            worker.load_model()
-            assert worker.compile_or_warm_up_model() == 42
-            worker.load_model()
+            yield worker
         finally:
             worker.shutdown()
+
+    @pytest.mark.parametrize("monitored", ["MemoryWorker", "SingleSequenceMemoryWorker"], indirect=True)
+    def test_load_failure_releases_probe_before_shutdown(monitored, probe, runtime):
+        mon = sys.monitoring
+        tool = mon.PROFILER_ID
+        assert mon.get_tool(tool) == "pqx-startup"
+        if isinstance(monitored, probe.SingleSequenceWorker):
+            runtime.module("vllm.model_executor.layers.sparse_attn_indexer", SparseAttnIndexer=torch.nn.Module)
+            monitored.vllm_config.scheduler_config = SimpleNamespace(max_num_seqs=2)
+            with pytest.raises(ValueError, match="one DSV4.1 sequence"):
+                monitored.load_model()
+        else:
+            monitored.load_error = RuntimeError("load failed")
+            with pytest.raises(RuntimeError, match="load failed"):
+                monitored.load_model()
+        assert mon.get_tool(tool) is None
+        mon.use_tool_id(tool, "check-cleanup")
+        try:
+            assert mon.get_local_events(tool, probe.Worker.load_model.__code__) == 0
+            assert mon.get_local_events(tool, ops.Urtq1WorkspacePool.workspace.__code__) == 0
+            for kind in (mon.events.PY_START, mon.events.PY_RETURN):
+                assert mon.register_callback(tool, kind, None) is None
+        finally:
+            mon.free_tool_id(tool)
+
+    def test_probe_records_each_group_and_stops_after_warmup(monitored, tmp_path):
+        monitored.load_model()
+        assert monitored.compile_or_warm_up_model() == 42
+        monitored.load_model()
         rows = [json.loads(line) for line in next(tmp_path.glob("startup-0-*.jsonl")).read_text().splitlines()]
         assert [r["group"] for r in rows if "group" in r] == ["tp:0", "tp:0", "ep:0", "ep:0"]
         assert sum(r["phase"].endswith("load_model") for r in rows) == 2

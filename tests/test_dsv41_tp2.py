@@ -17,6 +17,10 @@ def test_tp2_changes_only_the_requested_factor():
     assert base == dict(NCCL_PROTO="^LL128", RANK="0", FLUX_TASK_RANK="0")
     assert "--enable-expert-parallel" not in argv and "--enforce-eager" in argv
     assert ip_address(argv[argv.index("--host") + 1]).is_loopback
+    assert argv[argv.index("--port") + 1] == "8000"
+    assert argv[argv.index("--master-port") + 1] == "8001"
+    assert argv[argv.index("--kv-cache-memory-bytes") + 1] == "2229041152"
+    assert argv[argv.index("--nnodes") + 1] == "2"
     channels = dict(base, NCCL_MAX_CTAS="4", NCCL_MAX_P2P_NCHANNELS="4")
     assert run("channels_only") == (channels, argv)
     trimmed = dict(channels, NCCL_BUFFSIZE="1048576")
@@ -37,6 +41,10 @@ def test_graph_topology_and_single_process(rank):
     assert ("--host" in args) != bool(rank)
     assert args[args.index("--node-rank") + 1] == env["RANK"] == str(rank)
     assert args[args.index("--master-port") + 1] == "8002"
+    assert args[args.index("--nnodes") + 1] == "2"
+    assert args[args.index("--kv-cache-memory-bytes") + 1] == "2229041152"
+    if not rank:
+        assert args[args.index("--port") + 1] == "8000"
     assert args[args.index("--worker-cls") + 1] == "dsv41_memory_worker.MemoryWorker"
     env, kwargs = experiment("single_proc", "graph", rank, "master", 8000, diagnostic=True)
     assert (env["LOCAL_RANK"], env["RANK"], env["WORLD_SIZE"], env["MASTER_PORT"]) == ("0", str(rank), "2", "8002")
