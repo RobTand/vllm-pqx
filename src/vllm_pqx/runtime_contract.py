@@ -5,7 +5,7 @@ from copy import deepcopy
 from .spec_ext import (
     ACTIVATION_FORMAT_BITS, MOE_FP32_PARTIAL_TOKEN, MOE_REFERENCE_TOKEN, NATIVE_FORMATS, QUANT_FORMAT_URTQ1, TILE,
     QUARTER_SCHEDULES, QUARTER_TOKEN, URTQ1_ACTIVATION_PRECISION_TOKEN, URTQ1_K2, URTQ1_K4, URTQ1_MARKER,
-    check_plan_words, require,
+    MX_TOKEN, MXFP4, MXFP8, check_plan_words, require,
 )
 
 URTQ1_CUDA_TARGETS = frozenset(("sm_80", "sm_86", "sm_89", "sm_90", "sm_120", "sm_121a"))
@@ -284,6 +284,19 @@ URTQ1_RUNTIME_CONTRACT = {
 }
 
 
+# This capability has its own pin. The two published URTQ1 contracts describe unchanged extension ABIs.
+DSV41_NATIVE_CONTRACT = {
+    "schema": "vllm_pqx.dsv41_native.v1", "capability_token": MX_TOKEN, "targets": ("sm_121a",),
+    "activation": "bf16", "boundaries": tuple(MOE_BOUNDARIES), "grouped_linear": ("urtq1", MXFP8, "bf16"),
+    "routes": {MXFP4: "native", MXFP8: "native", "bf16": "plain"},
+    "leaf_bytes": "dsv41_native_bytes", "table_bytes": "dsv41_moe_table_bytes",
+    "scale_codes": {MXFP4: (1, 252), MXFP8: (3, 246)},
+    "planes": {MXFP4: ("I8[N,K/2]", "F8_E8M0[N,K/32]"), MXFP8: ("F8_E4M3[N,K]", "F8_E8M0[N/32,K/32]")},
+    "moe": {"unit": ("w1", "w3", "w2"), "slot_alignment": SLAB_ALIGNMENT, "offset_bytes_per_global_expert": 8,
+            "urtq1_table_scope": "local_urtq1_experts_only", "term_order": "global_expert_id"},
+}
+
+
 def _schedule(q):
     if q in QUARTER_SCHEDULES:
         return QUARTER_SCHEDULES[q].copy()
@@ -346,7 +359,25 @@ def native_fp_moe_table_bytes(e_bucket_b, global_e):
     return 128 * e_bucket_b + 4 * global_e if e_bucket_b else 0
 
 
-_NATIVE_CODEC_ALIASES = frozenset((*NATIVE_FORMATS, "fp8_e4m3_channel", "fp8_e4m3_block"))
+def dsv41_native_bytes(fmt, k, n, *, wire=False):
+    """Physical bytes of the two MX planes or a plain BF16 weight. Use local dimensions for resident bytes."""
+    require(fmt in DSV41_NATIVE_CONTRACT["routes"] and type(k) is type(n) is int and min(k, n) > 0, "invalid DSV4.1 leaf")
+    if fmt == "bf16":
+        return 2 * k * n
+    require(k % 32 == n % 32 == 0, "MX requires whole blocks")
+    if fmt == MXFP8:
+        return k * n + k * n // 1024
+    planes = (k * n // 2, k * n // 32)
+    return sum(planes) if wire else urtq1_moe_slab_bytes(planes)
+
+
+def dsv41_moe_table_bytes(urtq, mx, global_e):
+    """Each codec with local experts uses its own global ID map."""
+    require(type(mx) is type(urtq) is type(global_e) is int and mx >= 0 and mx + urtq <= global_e, "invalid MX expert counts")
+    return urtq1_moe_table_bytes(urtq, 3, global_e) + (8 * global_e if mx else 0)
+
+
+_NATIVE_CODEC_ALIASES = frozenset((*NATIVE_FORMATS, "fp8_e4m3_channel", "fp8_e4m3_block", MXFP8))
 
 
 def stacked_launch_structure(codecs):
@@ -364,6 +395,8 @@ def stacked_launch_structure(codecs):
     if unknown:
         return {"admitted": False, "reason": f"unknown_codecs:{','.join(sorted(set(unknown)))}",
                 "urtq_plans": 0, "plain_slots": 0, "native_leaves": 0}
+    if MXFP8 in native and len(set(native)) > 1:
+        return {"admitted": False, "reason": "mixed_fp8_layouts", "urtq_plans": 0, "plain_slots": 0, "native_leaves": 0}
     if len(urtq) > MAX_URTQ1_PLAN_LEAVES:
         return {"admitted": False, "reason": "urtq_leaves_exceed_plan_max",
                 "urtq_plans": 0, "plain_slots": len(plain), "native_leaves": len(native)}

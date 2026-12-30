@@ -29,7 +29,7 @@ from .tiering import (EMBED_MODE_ENV, NVME_ROOT_ENV, EmbedPlacementDecision, det
                       parse_embed_mode, select_embed_placement, storage_of)
 from .spec import (component_names, in_component, load_and_validate_checkpoint, mapped_tensor_key,
                    register_auxiliary_group, validate_raw_quant_config)
-from .spec_ext import (URTQ1_WEIGHT, DEFAULT_ACTIVATION_BITS, LEAF_TRELLIS_FORMATS, MOE_BOUNDARY_TOKENS, NATIVE_FORMATS,
+from .spec_ext import (URTQ1_WEIGHT, DEFAULT_ACTIVATION_BITS, LEAF_TRELLIS_FORMATS, MOE_BOUNDARY_TOKENS, MX_FORMATS, MXFP4, MXFP8, NATIVE_FORMATS,
                        PAD_TENSOR_PREFIXES, PLE_SIDECAR_OWNER, QUANT_FORMAT_URTQ1, QUANT_METHOD, TORCH_TO_WIRE_DTYPE,
                        extract_leaf_suffix, is_pad_key, require, split_tensor_key)
 from .stacked_linear import urtq1_stack_leaves, lookup_stacked_linear
@@ -905,7 +905,7 @@ class PqxConfig(QuantizationConfig):
             missing = [n for n, leaf in leaves.items()
                        if n not in self._claimed_leaves and n not in self._excluded_leaves
                        and n not in bindings and n not in self._stage_leaves
-                       and (leaf.quant_format in LEAF_TRELLIS_FORMATS or leaf.quant_format in NATIVE_FORMATS
+                       and (leaf.quant_format in LEAF_TRELLIS_FORMATS or leaf.quant_format in NATIVE_FORMATS + MX_FORMATS
                             or leaf.is_ring_embedding)
                        and not (leaf.stored_tensors and leaf.stored_tensors.keys() <= declared)]
             require(not missing, f"unclaimed checkpoint leaves {missing}")
@@ -1003,7 +1003,7 @@ class PqxConfig(QuantizationConfig):
                 if self._is_stripped_excluded(prefix):
                     return None
                 raise ValueError(f"{prefix} missing checkpoint embedding leaf")
-            if leaf.quant_format in LEAF_TRELLIS_FORMATS or leaf.quant_format in NATIVE_FORMATS:
+            if leaf.quant_format in LEAF_TRELLIS_FORMATS or leaf.quant_format in NATIVE_FORMATS + MX_FORMATS:
                 raise NotImplementedError(f"{prefix} unsupported quantized input embedding")
             embed_mode = parse_embed_mode(os.environ.get(EMBED_MODE_ENV))
             if leaf.is_ring_embedding:
@@ -1098,7 +1098,13 @@ class PqxConfig(QuantizationConfig):
         trellis = [s for s in components if s.quant_format in LEAF_TRELLIS_FORMATS]
         if head and self._tied and (trellis or native):
             raise ValueError("quantized lm_head requires tie_word_embeddings=false")
-        if native:
+        if any(s.quant_format == MXFP8 for s in components) or (
+                self.joins_moe_fp32 and all(s.quant_format == "bf16" for s in components)):
+            require(not self._tied or not head, "a native output head must be untied")
+            require(not native and all(s.activation_bits == 16 and s.activation_format in (None, "bf16") for s in components
+                                       if s.quant_format != QUANT_FORMAT_URTQ1), f"{prefix} needs BF16 activations")
+            method = PqxLinearMethod(urtq1_stack_leaves(components), is_lm_head=head, prefix=prefix, config=self, **(stacked or {}))
+        elif native:
             if len(components) == 1 and stacked is None:
                 s = native[0]
                 d, n = s.plan.in_features, s.plan.out_features
@@ -1152,10 +1158,10 @@ class PqxConfig(QuantizationConfig):
         if any(s.is_ring_embedding for s in group.values()):
             raise NotImplementedError(f"{prefix} ring embedding cannot serve an expert")
         has_native = any(s.quant_format in NATIVE_FORMATS for s in group.values())
-        quantized = {s.quant_format in LEAF_TRELLIS_FORMATS for s in group.values()}
+        quantized = {s.quant_format in (QUANT_FORMAT_URTQ1, MXFP4) for s in group.values()}
         boundary = self.checkpoint.must_understand & MOE_BOUNDARY_TOKENS
         require(not boundary or not has_native and quantized == {True},
-                f"{prefix} {sorted(boundary)}: only URTQ1 experts have these BF16 boundaries, and this group has other formats")
+                f"{prefix} {sorted(boundary)}: apart from MXFP4, only URTQ1 experts have these BF16 boundaries")
         if has_native or len(quantized) > 1:
             from .moe_mixed import PqxMixedMoEMethod
             method = PqxMixedMoEMethod(layer.moe_config, group, prefix=prefix, config=self)

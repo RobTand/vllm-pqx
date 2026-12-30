@@ -51,10 +51,13 @@ URTQ1_ACTIVATION_PRECISION_TOKEN = "per_leaf_activation_precision_v2"
 MOE_REFERENCE_TOKEN = "moe_reference_boundaries"
 MOE_FP32_PARTIAL_TOKEN = "moe_tp_fp32_partial"
 MOE_BOUNDARY_TOKENS = frozenset({MOE_REFERENCE_TOKEN, MOE_FP32_PARTIAL_TOKEN})
+MX_TOKEN = "dsv41_native_mx_v1"
+MXFP4, MXFP8 = "mxfp4", "mxfp8_32x32"
+MX_FORMATS = (MXFP4, MXFP8)
 RESERVED_MUST_UNDERSTAND_TOKENS = frozenset({
     "per_expert_mixed_k", "split_gate_up_k", "custom_rotation", "native_fp8_fp4",
     "bf16_scales", "pad_tensors", "urtq1",
-    "per_leaf_activation_precision", URTQ1_ACTIVATION_PRECISION_TOKEN, *MOE_BOUNDARY_TOKENS,
+    "per_leaf_activation_precision", URTQ1_ACTIVATION_PRECISION_TOKEN, *MOE_BOUNDARY_TOKENS, MX_TOKEN,
 })
 SUPPORTED_TOKENS = RESERVED_MUST_UNDERSTAND_TOKENS | {QUARTER_TOKEN}
 ACTIVATION_PRECISION_BITS = (4, 8, 16)
@@ -80,9 +83,9 @@ MAX_METADATA_BYTES = 256 * 1024 * 1024
 TORCH_TO_WIRE_DTYPE = {
     "torch.int8": "I8", "torch.uint8": "U8", "torch.int16": "I16", "torch.int32": "I32",
     "torch.int64": "I64", "torch.float16": "F16", "torch.bfloat16": "BF16",
-    "torch.float32": "F32", "torch.float8_e4m3fn": "F8_E4M3", "torch.float8_e5m2": "F8_E5M2",
+    "torch.float32": "F32", "torch.float8_e4m3fn": "F8_E4M3", "torch.float8_e5m2": "F8_E5M2", "torch.float8_e8m0fnu": "F8_E8M0",
 }
-WIRE_WIDTH = dict(I8=1, U8=1, I16=2, I32=4, I64=8, F16=2, BF16=2, F32=4, F8_E4M3=1, F8_E5M2=1)
+WIRE_WIDTH = dict(I8=1, U8=1, I16=2, I32=4, I64=8, F16=2, BF16=2, F32=4, F8_E4M3=1, F8_E5M2=1, F8_E8M0=1)
 _MULTI_SUFFIX = re.compile(r"\.(ext\.(?:trellis|weight|weight_packed)|shard_[0-9]+\.trellis)\Z")
 _SHARD_TRELLIS = re.compile(r"(?:^|\.)shard_\d+\.trellis\Z")
 _TRELLIS_PARTS = {(tr, su, sv, bias): frozenset({tr, su, sv, "mul1"} | ({"bias"} if bias else set()))
@@ -595,6 +598,23 @@ def validate_trellis_layout(leaf, parts, logical):
         if not (d == "F16" and s in ([pads[1]], [(logical or pads)[1]])):
             raise ValueError(f"{name}.bias")
     return pads, words
+
+
+def mx_shape(name, fmt, parts):
+    """Return (K, N) from the unmodified DSV4.1 weight and scale planes."""
+    packed = fmt == MXFP4
+    tag, dims = parts.get("weight", (None, ()))
+    require(tag == ("I8" if packed else "F8_E4M3") and len(dims) == 2 and min(dims) > 0, f"{name} invalid {fmt} weight")
+    n, k = dims[0], dims[1] * (2 if packed else 1)
+    require(k % 32 == 0 and n % 32 == 0 and parts.keys() == {"weight", "scale"}
+            and parts["scale"] == ("F8_E8M0", [n if packed else n // 32, k // 32]), f"{name} invalid {fmt} scale grid")
+    return k, n
+
+
+def mx_layout(fmt, row):
+    """For each plane, give the physical TP axis and the logical elements in one stored unit."""
+    packed = fmt == MXFP4
+    return {"weight": (int(row), 2 if row and packed else 1), "scale": (int(row), 1 if not row and packed else 32)}
 
 
 def validate_native_layout(fmt, strategy, group, block, scale):

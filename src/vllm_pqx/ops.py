@@ -1290,6 +1290,67 @@ def pqx_urtq1_moe_fwd(x: Tensor, ids: Tensor, weights: Tensor, plan_id: str, out
     return out
 
 
+def _mx_linear_fake(x, weight, scale, out_fp32):
+    return x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.float32 if out_fp32 else x.dtype)
+
+
+def pqx_mx_linear_fwd(x: Tensor, weight: Tensor, scale: Tensor, out_fp32: bool) -> Tensor:
+    from .mx import project
+
+    require(x.ndim == weight.ndim == 2 and x.dtype == torch.bfloat16 and x.shape[1] == weight.shape[1]
+            and x.device == weight.device == scale.device and weight.dtype == scale.dtype == torch.uint8
+            and weight.is_contiguous() and scale.is_contiguous() and all(d > 0 and d % 32 == 0 for d in weight.shape)
+            and scale.shape == (weight.shape[0] // 32, weight.shape[1] // 32), "invalid MXFP8 operands")
+    out = _mx_linear_fake(x, weight, scale, out_fp32)
+    project(x, weight, scale, out)
+    return out
+
+
+def _mx_moe_fake(x, ids, weights, slab, offsets, width, round_expert, plan_id):
+    return torch.empty_like(x, dtype=torch.float32)
+
+
+def pqx_mxfp4_moe_fwd(x: Tensor, ids: Tensor, weights: Tensor, slab: Tensor, offsets: Tensor, width: int,
+                      round_expert: bool, plan_id: str) -> Tensor:
+    from .mx import project
+
+    require(x.device == ids.device == weights.device == slab.device == offsets.device
+            and x.ndim == ids.ndim == 2 and ids.shape == weights.shape and ids.shape[0] == x.shape[0]
+            and x.dtype == torch.bfloat16 and width > 0 and width % 32 == x.shape[1] % 32 == 0
+            and 0 < ids.shape[1] <= 32 and slab.dtype == torch.uint8 and offsets.dtype == torch.int64
+            and slab.ndim == offsets.ndim == 1 and slab.is_contiguous() and offsets.is_contiguous()
+            and ids.dtype in (torch.int32, torch.int64) and weights.dtype in (torch.half, torch.bfloat16, torch.float32),
+            "invalid MX routing inputs")
+    rows, h = x.shape
+    topk, slots = ids.shape[1], ids.numel()
+    if not rows:
+        return torch.empty_like(x, dtype=torch.float32)
+    if plan_id:
+        # One term per slot. Remote and MX slots start at zero in the URTQ1 plan.
+        terms = pqx_urtq1_moe_fwd(x.repeat_interleave(topk, 0), ids.reshape(-1, 1), weights.reshape(-1, 1), plan_id, True)
+    else:
+        terms = x.new_zeros((slots, h), dtype=torch.float32)
+    experts, order, count = ids.masked_fill(weights == 0, -1).contiguous(), None, None
+    if slots > offsets.numel():
+        from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
+
+        # Give padded IDs a separate block. The projection skips that block.
+        e = offsets.numel()
+        experts = torch.where((experts >= 0) & (experts < e), experts, e)
+        order, experts, count = moe_align_block_size(experts, 16, e + 1, pad_sorted_ids=True)
+    routes = offsets, experts, order, count
+    gu = x.new_zeros((slots, 2 * width))
+    project(x, slab, None, gu, routing=(*routes, topk), role=0)
+    gate, up = gu.float().chunk(2, 1)
+    act = torch.nn.functional.silu(gate.clamp_max(10)) * up.clamp(-10, 10)
+    mid = (act * weights.reshape(-1, 1).float()).to(torch.bfloat16)
+    project(mid, slab, None, terms, routing=(*routes, 1), role=1 if round_expert else 2)
+    total, *rest = terms.view(rows, topk, h).unbind(1)
+    for term in rest:
+        total = total + term
+    return total
+
+
 def _native_fp_linear_fake(x, weight, weight_scale, fmt, prefill, decode_rows, hw_rows):
     return x.new_empty((x.shape[0], weight.shape[0]))
 
@@ -1410,6 +1471,8 @@ def register_custom_ops():
         (pqx_urtq1_columns_fwd, _urtq1_columns_fake),
         (pqx_urtq1_tiles_fwd, _urtq1_tiles_fake),
         (pqx_urtq1_moe_fwd, _urtq1_moe_fake),
+        (pqx_mxfp4_moe_fwd, _mx_moe_fake),
+        (pqx_mx_linear_fwd, _mx_linear_fake),
         (pqx_native_fp_linear_fwd, _native_fp_linear_fake),
         (pqx_ring_embedding, embedding),
         (pqx_ple_decode, _ple_decode_fake),

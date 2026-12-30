@@ -184,6 +184,7 @@
         "custom_rotation",
         "bf16_scales",
         "native_fp8_fp4",
+        "dsv41_native_mx_v1",
         "pad_tensors",
         "per_leaf_activation_precision",
         "per_leaf_activation_precision_v2"
@@ -208,10 +209,10 @@
     "anyDtype": {
       "type": "string",
       "enum": [
-        "I8", "U8", "I16", "I32", "I64", "F16", "BF16", "F32", "F8_E4M3", "F8_E5M2",
+        "I8", "U8", "I16", "I32", "I64", "F16", "BF16", "F32", "F8_E4M3", "F8_E5M2", "F8_E8M0",
         "torch.int8", "torch.uint8", "torch.int16", "torch.int32", "torch.int64",
         "torch.float16", "torch.bfloat16", "torch.float32",
-        "torch.float8_e4m3fn", "torch.float8_e5m2"
+        "torch.float8_e4m3fn", "torch.float8_e5m2", "torch.float8_e8m0fnu"
       ]
     },
     "storedTensor": {
@@ -563,7 +564,7 @@
       }
     },
     "quantFormat": {
-      "enum": ["urtq1", "fp8_e4m3", "fp16", "bf16", "mul1_ring"]
+      "enum": ["urtq1", "fp8_e4m3", "mxfp4", "mxfp8_32x32", "fp16", "bf16", "mul1_ring"]
     },
     "leafDefaults": {
       "type": "object",
@@ -639,6 +640,21 @@
         {
           "if": { "properties": { "quant_format": { "const": "fp8_e4m3" } }, "required": ["quant_format"] },
           "then": { "$ref": "#/$defs/nativeFp8Leaf" }
+        },
+        {
+          "if": { "properties": { "quant_format": { "enum": ["mxfp4", "mxfp8_32x32"] } }, "required": ["quant_format"] },
+          "then": {
+            "additionalProperties": false,
+            "properties": {
+              "quant_format": {},
+              "logical_shape": { "$ref": "#/$defs/logicalShape" },
+              "stored_tensors": {
+                "type": "object", "minProperties": 2, "maxProperties": 2,
+                "propertyNames": { "pattern": "\\.(weight|scale)$" },
+                "additionalProperties": { "$ref": "#/$defs/storedTensor" }
+              }
+            }
+          }
         },
         {
           "if": {

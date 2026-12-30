@@ -17,11 +17,11 @@ from .delegate import DelegateKey
 from .spec_ext import (
     ALLOWED_HEADER_ALIGNS, ALLOWED_TENSOR_ALIGNS, CODEBOOKS, COMPAT_PQX, COMPAT_PQX_11, DEFAULT_ACTIVATION_BITS,
     DEFAULT_NATIVE_ROTATION, DEFAULT_TRELLIS_ROTATION, FLOAT_DTYPES, FORMAT_VERSION, LEAF_TRELLIS_FORMATS,
-    MAX_METADATA_BYTES, NATIVE_FORMATS, NONE_CODEBOOK, PAD_TO, QUANT_FORMAT_URTQ1, QUANT_METHOD,
+    MAX_METADATA_BYTES, MOE_BOUNDARY_TOKENS, MX_FORMATS, MX_TOKEN, MXFP4, NATIVE_FORMATS, NONE_CODEBOOK, PAD_TO, QUANT_FORMAT_URTQ1, QUANT_METHOD,
     PROFILES, QUARTER_RATES, QUARTER_SCHEDULES, QUARTER_TOKEN, RESERVED_MUST_UNDERSTAND_TOKENS, RING_CODEBOOK,
     SIDECAR_NGRAM, SUPPORTED_TOKENS, TORCH_TO_WIRE_DTYPE, bpw_to_k4,
     URTQ1_ACTIVATION_FORMATS, URTQ1_ACTIVATION_PRECISION_TOKEN, URTQ1_CODEBOOK, URTQ1_MARKER, URTQ1_WEIGHT,
-    WIRE_WIDTH, extract_leaf_suffix, is_pad_key, native_rotation_tokens, read_header, read_metadata,
+    WIRE_WIDTH, extract_leaf_suffix, is_pad_key, mx_shape, native_rotation_tokens, read_header, read_metadata,
     require, rotation_tokens, split_tensor_key, valid_shape, validate_extended_tokens,
     validate_leaf_activation_precision, validate_native_leaf, validate_pad_tensors, validate_urtq1_leaf,
 )
@@ -48,7 +48,7 @@ SIDECAR_PATH_PATTERN = (
 COMPONENT_PATTERN = r"^[^\s\x00-\x1f\x7f.*?\[\]]+(?:\.[^\s\x00-\x1f\x7f.*?\[\]]+)*$(?!\n)"
 
 _RESERVED_SUFFIXES = frozenset({
-    "weight", "bias", "trellis", "suh", "svh", "su", "sv", "mul1", "signs", "weight_packed",
+    "weight", "scale", "bias", "trellis", "suh", "svh", "su", "sv", "mul1", "signs", "weight_packed",
     "weight_scale", "weight_scale_inv", "input_scale", "input_global_scale", "weight_global_scale",
     "head_bias", "head_offsets", "head_vocab_sizes", "layer_multipliers", QUANT_FORMAT_URTQ1, URTQ1_WEIGHT,
 })
@@ -683,6 +683,18 @@ def _leaf(name, meta, q, tensors, sidecars, required, auxiliary, *, defaults=Non
         _ring_metadata(meta, name, "ple", table.k)
         leaf.is_ple_sidecar = True
         leaf.plan = table
+    elif fmt in MX_FORMATS:
+        require(meta.keys() <= {"quant_format", "logical_shape", "stored_tensors"} and rot == DEFAULT_NATIVE_ROTATION,
+                f"{name} quant_format {fmt} has invalid fields")
+        require(set(q.get("must_understand", ())) & MOE_BOUNDARY_TOKENS, f"{name} missing DSV4.1 MoE boundary")
+        role = (r"ffn\.experts\.\d+\.w[123]" if fmt == MXFP4 else
+                r"(?:attn\.(?:wq_a|wq_b|wkv|wo_a\.g[0-7]|wo_b)|ffn\.shared_experts\.w[123]|engram\.wkv)")
+        require(re.fullmatch(r"layers\.\d+\." + role, name), f"{name} invalid {fmt} role")
+        leaf.logical_shape = mx_shape(name, fmt, parts)
+        leaf.in_pad, leaf.out_pad = leaf.logical_shape
+        if "logical_shape" in meta:
+            require(valid_shape(meta["logical_shape"]) and meta["logical_shape"] == list(leaf.logical_shape), f"{name} logical_shape")
+        required.add(MX_TOKEN)
     elif fmt in NATIVE_FORMATS:
         layout = (meta.get("scale_strategy"), meta.get("group_size"), meta.get("block_structure"))
         plan = leaf.plan = validate_native_leaf(name, fmt, parts, *layout, rot)
@@ -716,6 +728,7 @@ def _leaf(name, meta, q, tensors, sidecars, required, auxiliary, *, defaults=Non
 
 def _cohorts(leaves, required):
     rates, pairs, cohorts = {}, {}, {}
+    packed = {}
     roles = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2", "w1": "w1", "w2": "w2", "w3": "w3"}
     for name, leaf in leaves.items():
         if "experts." not in name:
@@ -726,11 +739,15 @@ def _cohorts(leaves, required):
         group, number, proj = expert.groups()
         require(proj in roles, f"{name} unknown expert projection")
         proj = roles[proj]
-        if leaf.quant_format == QUANT_FORMAT_URTQ1:
+        if leaf.quant_format == MXFP4:
+            packed.setdefault((group, number), set()).add(proj)
+        if leaf.quant_format in (QUANT_FORMAT_URTQ1, MXFP4):
             cohorts[name] = (group, proj)
             rates.setdefault((group, proj), set()).add(leaf.bits_per_weight)
             if proj in ("w1", "w3"):
                 pairs.setdefault((group, int(number)), set()).add(leaf.bits_per_weight)
+    for owner, projections in packed.items():
+        require(projections == {"w1", "w3", "w2"}, f"{owner} MXFP4 needs a complete expert")
     for values in pairs.values():
         if len(values) > 1:
             required.add("split_gate_up_k")
@@ -810,6 +827,7 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
             "PQX 1.1 requires an effective quarter-rate URTQ1 leaf")
     _cohorts(leaves, required)
     tokens = validate_extended_tokens(q.get("must_understand", []), required, supported_tokens, profile)
+    require((MX_TOKEN in tokens) == (MX_TOKEN in required), f"{MX_TOKEN} requires a native MX leaf")
     tied = _tied(cfg, hf_config, leaves)
     if release is not None and profile == COMPAT_PQX_11:
         _verify_payloads(release, cfg, locations, tables)
