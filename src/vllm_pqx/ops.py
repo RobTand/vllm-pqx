@@ -906,7 +906,7 @@ def _urtq1_plan_key(
 
 
 class Urtq1WorkspacePool:
-    """Own eager scratch and fix graph workspace bounds before capture."""
+    """Keep one eager buffer per device. The first stream and host thread own it."""
 
     def __init__(self):
         self.bytes_by_device = {}
@@ -935,22 +935,24 @@ class Urtq1WorkspacePool:
     def reserve(self, device, capacity):
         self.bytes_by_device[device] = max(self.bytes_by_device.get(device, 0), capacity)
 
-    def workspace(self, x, need=0, *, capturing=None):
+    def workspace(self, x, need=0, *, capturing=None, size_for_rows=None, selected=-1):
         if _capturing(x) if capturing is None else capturing:
-            # PyTorch leases this address from the active graph pool. It also orders reuse within
-            # the graph. A graph cannot borrow an address from another stream's eager workspace.
             require(need <= self.bytes_by_device[x.device], "URTQ1 graph workspace exceeds the reserved bound")
-            return torch.empty(need, device=x.device, dtype=torch.uint8)
-        key = x.device, stream_id(x.device)
-        with self._lock:
-            reserved = self.bytes_by_device.get(x.device, 0)
-            target = max(need, reserved)
-            if target == 0:
-                return torch.empty(0, device=x.device, dtype=torch.uint8)
-            buf = self._eager.get(key)
-            if buf is None or buf.numel() < target:
-                buf = self._eager[key] = torch.empty(target, device=x.device, dtype=torch.uint8)
-            return buf
+        else:
+            owner = stream_id(x.device), threading.get_ident()
+            with self._lock:
+                reserved = self.bytes_by_device.get(x.device, 0)
+                key, buf = self._eager.get(x.device, (owner, None))
+                if key == owner and 0 < need <= reserved:
+                    if buf is None or buf.numel() < reserved:
+                        buf = torch.empty(reserved, device=x.device, dtype=torch.uint8)
+                        self._eager[x.device] = owner, buf
+                    return buf
+            # Warmup on the capture stream only needs this batch, even for a long prefill plan.
+            if key != owner and size_for_rows is not None:
+                need = size_for_rows(x.shape[0], selected)
+        # PyTorch orders transient reuse on the calling stream or in the active graph pool.
+        return torch.empty(need, device=x.device, dtype=torch.uint8)
 
     def record(self, codec, route):
         if getattr(self._suppress, "depth", 0) > 0:
@@ -968,7 +970,8 @@ class Urtq1WorkspacePool:
                 counts[route] += 1
 
     def workspace_bytes(self):
-        return sum(buf.untyped_storage().nbytes() for buf in self._eager.values())
+        with self._lock:
+            return sum(buf.untyped_storage().nbytes() for _, buf in self._eager.values())
 
 
 def urtq1_capture_bounds():
@@ -1040,17 +1043,15 @@ class _Urtq1Handle:
             in_bounds = m <= self._eager_rows and (
                 selected == -1 or (self.selected is not None and selected <= self.selected))
             if in_bounds:
-                if self._eager_cap == 0 and self.pool.bytes_by_device.get(self.device, 0) == 0:
-                    return self._empty_work
-                work = self.pool.workspace(x, self._eager_cap, capturing=False)
+                need = self._capacity if m <= self.rows else self._eager_cap
             else:
                 need = self.need(m, selected)
                 if selected == -1:
                     self._eager_cap = max(self._eager_cap, need)
                     self._eager_rows = m
-                if need == 0 and self.pool.bytes_by_device.get(self.device, 0) == 0:
-                    return self._empty_work
-                work = self.pool.workspace(x, need, capturing=False)
+            if need == 0:
+                return self._empty_work
+            work = self.pool.workspace(x, need, capturing=False, size_for_rows=self.need, selected=selected)
         require(work.numel() == 0 or self.device.type != "cuda" or work.data_ptr() % SLAB_ALIGNMENT == 0,
                 "URTQ1 workspace alignment")
         return work
