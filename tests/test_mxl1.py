@@ -20,6 +20,7 @@ from test_linear_and_ops import called, compile_apply, vllm_ops
 from test_universal_mixed_native import _make_fp8_channel, _make_fp8_rotated
 from vllm_pqx import mxl1, ops, spec, tp_spans
 from vllm_pqx.ledger import reconcile
+from vllm_pqx.mxl1 import plane_bytes
 from vllm_pqx.runtime_contract import dsv41_moe_table_bytes, mxl1_leaf_bytes, stacked_launch_structure
 from vllm_pqx.spec_ext import MX_TOKEN, MXFP4, MXFP8, MXL1, MXL1_TOKEN
 
@@ -271,7 +272,7 @@ def test_tp2_slices_ledger_and_fake_stride(cpu, tmp_path, row):
         ranks.append(((0, rank, 0), cfg.rank_ledger()))
         entry = ranks[-1][1][name+".mxl1_plane"]
         assert entry[:3] == ("held", h.planes[0].numel(), data[name+".mxl1_plane"].numel())
-        assert entry[3:5] == tuple(w.shape) and entry[-1] == 14
+        assert entry[3:5] == tuple(w.shape) and entry[7:10] == (14, 64, 64)
         assert sum(t.untyped_storage().nbytes() for t in ops.resident_tensors(layer)) == 2*sum(v[1] for v in ranks[-1][1].values())
     assert reconcile(ranks) == {place: sum(v[1] for v in ledger.values()) for place, ledger in ranks}
     ranks[0][1][name+".mxl1_plane"] = ("held", 0, data[name+".mxl1_plane"].numel())
@@ -289,24 +290,53 @@ def test_split_ledger_rejects_impossible_counts(cpu, tmp_path):
         cfg = config(cpu, tmp_path)
         linear(cfg, cpu.linear.ColumnParallelLinear(), NAME, data, 32, 32, size=2, rank=rank)
         ledger = json.loads(json.dumps(cfg.rank_ledger()))
-        assert ledger[key] == ["held", 46, 46, 32, 16, 1, 0, 10]
+        assert ledger[key] == ["held", 46, 46, 32, 16, 1, 0, 10, 32, 32, 1, 0]
         ranks.append(((0, rank, 0), ledger))
     assert reconcile(ranks) == {(0, 0, 0): 126, (0, 1, 0): 126}
-    for bad in (48, 1_000_000):
-        ranks[0][1][key][1] = bad
-        with pytest.raises(ValueError, match="MXL1 split"):
-            reconcile(ranks)
+    both = lambda **edit: (edit, edit)
+    for edits in (({"w": 48}, {}), ({"w": 1_000_000}, {}), ({"w": 46.}, {}),       # The local count alone.
+                  ({"w": 48, "span": 2}, {}), ({}, {"w": 48, "span": 2}),          # A slice of one exponent has no span of 2.
+                  both(stored=1_000_000), both(stored=48), both(stored=46.),       # No such source has this length.
+                  ({"q": 12}, {}), both(q=12), both(q=11), both(q=10.),            # The rate.
+                  ({"L": 2}, {}), both(L=2), both(R=1), both(stored=48, L=2, q=12),
+                  ({"K": 64}, {}), both(K=64), both(N=64), ({"n": 32}, {}), ({"k": 64, "n": 32}, {}), ({"k": 0}, {})):
+        changed = json.loads(json.dumps(ranks))
+        for (_, ledger), edit in zip(changed, edits):
+            for field, value in edit.items():
+                ledger[key]["how w stored k n span x q K N L R".split().index(field)] = value
+        with pytest.raises(ValueError, match="MXL1"):
+            reconcile([(tuple(place), ledger) for place, ledger in changed])
+    with pytest.raises(ValueError, match="MXL1 split"):  # An entry without the source inventory.
+        reconcile([(place, ledger | {key: ledger[key][:8]}) for place, ledger in ranks])
 
 
 def test_split_ledger_uses_each_ranks_exceptions(cpu, tmp_path):
     ranks = [((0, rank, 0), routed(cpu, tmp_path, 2, rank, mixed=False)[3].rank_ledger()) for rank in (0, 1)]
     key = FFN + ".0.w1.mxl1_plane"
     left, right = (ledger[key] for _, ledger in ranks)
-    assert left[3:] == (32, 32, 4, 1, 10) and right[3:] == (32, 32, 2, 0, 10)
+    assert left[3:] == (32, 32, 4, 1, 10, 32, 64, 5, 2) and right[3:] == (32, 32, 2, 0, 10, 32, 64, 5, 2)
     assert reconcile(ranks) == {(0, 0, 0): 608 + 3*60, (0, 1, 0): 608 + 48 + 48 + 58}
-    ranks[0][1][key] = (left[0], right[1], *left[2:])
-    with pytest.raises(ValueError, match="MXL1 split"):
-        reconcile(ranks)
+    # A source with span 9 and one exception has the same length as this source. Only its inventory refuses a slice of span 9.
+    assert plane_bytes(32, 64, 9, 1) == plane_bytes(32, 64, 5, 2) == 2*left[2]
+    for bad in (right[1], *left[2:]), (plane_bytes(32, 32, 9, 0)//2, left[2], 32, 32, 9, 0, *left[7:]):
+        ranks[0][1][key] = (left[0], *bad)
+        with pytest.raises(ValueError, match="MXL1 split"):
+            reconcile(ranks)
+
+
+@pytest.mark.parametrize("slices,q,ok", [(((8, 0), (8, 0)), 10, True), (((1, 0), (8, 0)), 10, True), (((1, 0), (1, 0)), 10, True),
+                                         (((3, 0), (8, 0)), 10, False), (((8, 0), (2, 0)), 10, False), (((8, 1), (8, 0)), 10, False),
+                                         (((8, 0), (8, 0)), 11, False)])
+def test_split_of_two_exponents(slices, q, ok):
+    """A source without exceptions has two exponents at most. A slice has one of them, or both with the full span. No kernel has q=11."""
+    stored, words = plane_bytes(64, 32, 8, 0)//2, [plane_bytes(32, 32, *s)//2 for s in slices]
+    ranks = [((0, r, 0), {"w2.mxl1_trellis": ("held", 16*q, 32*q),
+                          "w2.mxl1_plane": ("held", w, stored, 32, 32, *s, q, 64, 32, 8, 0)}) for r, (s, w) in enumerate(zip(slices, words))]
+    if ok:
+        assert reconcile(ranks) == {(0, r, 0): 16*q + w for r, w in enumerate(words)}
+    else:
+        with pytest.raises(ValueError, match="MXL1 split"):
+            reconcile(ranks)
 
 
 def routed(runtime, root, tp, rank, *, mixed=True, ep=1, token=None, extras=(), topk=None):

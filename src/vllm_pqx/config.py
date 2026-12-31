@@ -792,7 +792,8 @@ class PqxConfig(QuantizationConfig):
         return math.prod(self._raw_leaves[split_tensor_key(raw_key)[0]].stored_tensors[raw_key]["shape"])
 
     def rank_ledger(self):
-        """Each entry gives the action, kept and stored counts. Split MXL1 planes append K, N, span, exceptions and q."""
+        """Each entry gives the action, kept and stored counts. A split MXL1 plane appends the K, N, span and exceptions of its
+        slice, then q, then the K, N, span and exceptions of the validated source."""
         out = {}
         for key in self._require_checkpoint().physical_non_pad_keys:
             held = self.held_elements.get(key, 0)

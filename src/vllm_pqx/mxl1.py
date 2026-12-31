@@ -95,13 +95,13 @@ def inspect_plane(raw):
 
 
 def split_inventory(raw, source, rate):
-    """Read the local dimensions and final exception prefix from the repacked plane."""
+    """Read the local dimensions and final exception prefix from the repacked plane. Append the rate and the source inventory."""
     _, _, span, _, _, n, k = struct.unpack_from("<4s4BII", raw)
     if (k, n) == (source.k, source.n):
         return ()
     last = plane_bytes(k, n, span, 0) - 72
     prefix, mask = struct.unpack_from("<II", raw, last)
-    return k, n, span, prefix + mask.bit_count(), int(4 * rate)
+    return k, n, span, prefix + mask.bit_count(), int(4 * rate), source.k, source.n, source.span, source.exceptions
 
 
 def local_plane(raw, info, dim, ranges):

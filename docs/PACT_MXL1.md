@@ -37,9 +37,12 @@ The loader checks the entire canonical plane and binds its digest before it acce
 For TP, split N for w1 and w3. Split K for w2. Recompute the local pair, span, selectors, masks and exception rows.
 Keep every used source stretch bit for bit. Use `mxl1.local_plane` on a validated plane to price a split.
 A rank reads the full plane and keeps the local words. The rank ledger records both counts.
-For a split plane, the entry is `("held", local_words, source_words, K, N, L, R, q)`.
-The last five fields describe the local slice. Reconciliation checks both counts of local words
-against the inventory. All other entries keep the three original fields.
+For a split plane, the entry is `("held", local_words, source_words, K, N, L, R, q, K_s, N_s, L_s, R_s)`.
+K, N, L and R describe the local slice. The last four fields give the same inventory of the validated source.
+Reconciliation requires one source and one rate on all ranks, an exact partition of one source axis, and both word counts
+from the two inventories. A slice cannot have a larger span than its source. If R_s is 0, the source has at most two
+exponents, so each slice has a span of 1 or L_s and no exceptions. Otherwise the ranks can have different exception counts.
+All other entries keep the three original fields.
 Use `runtime_contract.mxl1_leaf_bytes(k, n, rate, span=L, exceptions=R, routed=True)` for each routed projection.
 Use `wire=True` with the full dimensions and inventory for disk bytes.
 
