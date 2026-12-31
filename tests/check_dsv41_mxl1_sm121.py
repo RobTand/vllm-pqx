@@ -52,7 +52,7 @@ def verify_layer(layer, before, tp=1, rank=0, rows=0, topk=0):
     workspace = 0
     if topk:
         handle, = layer._pqx_urtq1_plans
-        workspace = max(handle.plan.workspace_bytes(n) for n in (handle.rows, slots) if n)
+        workspace = handle.plan.workspace_bytes(handle.rows)  # A larger call must not keep more workspace.
         assert layer._pqx_urtq1_workspace.workspace_bytes() == workspace, "URTQ1 workspace"
     if before is None:
         return
@@ -171,6 +171,8 @@ def routed(root, tp, rank, device, rows=(1, 37, 2051)):
     assert not ops.urtq1_dispatch_counts(layer)
     for m in rows:
         x = torch.zeros(m, d, dtype=BF)
+        # CUDA expf can differ from the CPU by 2 ULP. That full error moves the BF16 midpoint for gates of -1/64
+        # and 1/128 by one step. An error of 1 ULP moves none. Keep the comparison exact.
         x[:, 0] = (torch.arange(m) % 4 + 1) * .125
         ids = torch.tensor([[2, 0, 1]]).repeat(m, 1)
         ids[1::3, 1] = -1

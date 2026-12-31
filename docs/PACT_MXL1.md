@@ -62,7 +62,7 @@ For the last pass use its actual row count. Each expert chunk has B ≤ 2048 sel
 | MoE | FP32 output 4MH. Each pass has FP32 terms 4SH and each reduction result takes 4PH |
 | Routing | Sorted slot indices 8S. Masked and sorted IDs each take S times the ID size. Edge keys take G times the ID size. Boundaries take 4G on the device and 4G in pinned host memory |
 | MXL1 chunk | Gathered BF16 rows 2BH, BF16 gate, up and midpoint 2BI each, FP32 gate or up buffer 4BI, each FP32 activation temporary 4BI, FP32 down result 4BH. Reference rounding uses 2BH for BF16 |
-| URTQ1 peer | Repeated BF16 input 2SH. Query the bound top-k=1 plan with `workspace_bytes(S)`. The shared pool reserves the maximum across plans per device and stream |
+| URTQ1 peer | Repeated BF16 input 2SH. Query the bound top-k=1 plan with `workspace_bytes(S)`. The shared pool keeps one buffer per device at the largest reserved bound. The first stream and host thread own it. Another stream or thread, or a call above the bound, leases `workspace_bytes(S)` for that call |
 | MXFP4 peer | BF16 gate and up 4SI together, BF16 midpoint 2SI, FP32 activation temporaries 4SI each, plus the existing vLLM alignment buffers |
 
 The router also sorts the M × top-k IDs within each token and gathers the weights.
@@ -84,7 +84,8 @@ Keep the release gate closed until the real SM121 checks pass.
 
 The device gate uses the native PyTorch allocator. It keeps the reference matrices on the CPU.
 At bind and after each call, the increase in allocated bytes must equal the sum of the unique
-resident storage sizes and the declared URTQ1 workspace. Round each allocation up to 512 bytes.
+resident storage sizes and the URTQ1 workspace at its reserved bound. A larger call must not keep more
+workspace. Round each allocation up to 512 bytes.
 For each test rank, limit peak allocated memory to 256 MiB and peak reserved memory to 384 MiB.
 Limit reserved bytes minus allocated bytes to 128 MiB at each sample and for the two peak values.
 These limits apply only to the synthetic gate. A full model needs its own device budget.

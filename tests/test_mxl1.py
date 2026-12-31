@@ -572,6 +572,9 @@ def sm121(cpu, reference_boundary_v2, vllm_ops, monkeypatch):
         return _mxl1.pack(scales.numpy(), {e: 3.53125*2.**(e-127) for e in scales.unique().tolist()})
 
     monkeypatch.setattr(reference_boundary_v2, "mxfp4_plane", zero_plane, raising=False)
+    # The device script has no vLLM config, so its bound is one row. Calls of 37 and 2,051 rows exceed that bound.
+    monkeypatch.setattr(ops, "urtq1_capture_bounds", lambda: ((), 1))
+    monkeypatch.setattr(reference_boundary_v2.Urtq1MoePlanV2, "workspace_bytes", lambda self, rows: 512*rows)
     return gate
 
 
