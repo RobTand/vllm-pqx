@@ -5,6 +5,7 @@ Set `quant_format` to `mxl1`. Set `bits_per_weight` to 2.5, 3, 3.25, 3.5 or 3.75
 An override can inherit the rate if it keeps the MXL1 format. A change to MXL1 requires an explicit rate.
 The optional `logical_shape` is [K, N]. Omit rotation, scale vectors, activation overrides and bias.
 The plan uses unrotated BF16 activations. It decodes weights inside the MMA kernel.
+No other leaf of the artifact may need a Hadamard transform. The loader refuses a rotated FP8 peer and a ring-coded token embedding.
 Commit `25c7e79071e073b0469419fa036249870319bbca` of pqx-ext has no q=11 kernel.
 Reject 2.75 bpw. The lattice rates do not require a URTQ1 quarter-rate token.
 

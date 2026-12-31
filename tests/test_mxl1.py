@@ -17,6 +17,7 @@ from _urtq1 import QUARTER, V11, payload, tensors
 from test_dsv41 import FFN, PARTIAL, REFERENCE, ROLES, WO_A, grouped_layer
 from test_dsv41_native import BF, SHARED, TAGS, abi2, dense, linear, native, packed, reference_boundary_v2, urtq_native
 from test_linear_and_ops import called, compile_apply, vllm_ops
+from test_universal_mixed_native import _make_fp8_channel, _make_fp8_rotated
 from vllm_pqx import mxl1, ops, spec, tp_spans
 from vllm_pqx.ledger import reconcile
 from vllm_pqx.runtime_contract import dsv41_moe_table_bytes, mxl1_leaf_bytes, stacked_launch_structure
@@ -26,9 +27,13 @@ NAME = "layers.0.attn.wq_a"
 SCHEMA = Draft202012Validator(json.loads((Path(__file__).parents[1]/"docs/pqx_config.schema.json").read_text()))
 
 
-def artifact(root, planes, formats, *, token=REFERENCE, urtq=None, extra=(), edit=None):
+def wire(planes):
     tags = TAGS | {torch.int16: "I16"}
-    data = {key: (tags[t.dtype], list(t.shape), t.view(torch.uint8).numpy().tobytes()) for key, t in planes.items()}
+    return {key: (tags[t.dtype], list(t.shape), t.view(torch.uint8).numpy().tobytes()) for key, t in planes.items()}
+
+
+def artifact(root, planes, formats, *, token=REFERENCE, urtq=None, extra=(), edit=None):
+    data = wire(planes)
     tokens = [token, MXL1_TOKEN, *extra]
     if MXFP4 in formats.values() or MXFP8 in formats.values():
         tokens.append(MX_TOKEN)
@@ -151,6 +156,60 @@ def test_token_profile_and_defaults(tmp_path):
     assert spec.load_and_validate_checkpoint(tmp_path).leaves[NAME].bits_per_weight == 3.75
     path.write_text(path.read_text().replace("3.75", "3.75000000000000001"))
     with pytest.raises(ValueError, match="bits_per_weight"):
+        spec.load_and_validate_checkpoint(tmp_path)
+
+
+WAVE_B = {  # The tokens, planes and descriptor that put an artifact with a URTQ1 leaf in the DSV4.1 scope.
+    MXL1: ([REFERENCE, MXL1_TOKEN], lambda: wire(_mxl1.source(NAME, 32, 32, 12)[0]), dict(quant_format=MXL1, bits_per_weight=3)),
+    MXFP8: ([PARTIAL, MX_TOKEN], lambda: wire(dense(NAME, torch.eye(32))), dict(quant_format=MXFP8)),
+    "urtq1": ([PARTIAL], dict, {}),
+    "legacy": ([], dict, {}),
+}
+
+
+def admission(root, refused, match):
+    """The schema and the loader must agree. Return the checkpoint if both accept it."""
+    assert SCHEMA.is_valid(json.loads((root/QCFG).read_text())) != refused
+    if not refused:
+        return spec.load_and_validate_checkpoint(root)
+    with pytest.raises(ValueError, match=match):
+        spec.load_and_validate_checkpoint(root)
+
+
+@pytest.mark.parametrize("sides", ["none", "in_only", "out_only", "in_out"])
+@pytest.mark.parametrize("scope", WAVE_B)
+def test_dsv41_refuses_a_rotated_fp8_peer(tmp_path, scope, sides):
+    peer, (tokens, planes, desc) = "layers.0.attn.wq_b", WAVE_B[scope]
+    data, meta, _ = _make_fp8_channel(peer, 128, 128) if sides == "none" else _make_fp8_rotated(peer, 128, 128, sides=sides)
+    write(tmp_path, data | payload("layers.0.attn.wkv", 32, 32, 2) | planes(), tokens=[*tokens, "native_fp8_fp4"],
+          edit=lambda storage: [storage[k].update(v) for k, v in ((peer, meta), (NAME, desc)) if v])
+    ck = admission(tmp_path, scope != "legacy" and sides != "none", r"no Hadamard transform.*attn\.wq_b")
+    assert ck is None or ck.leaves[peer].plan.is_rotated == (sides != "none")
+
+
+@pytest.mark.parametrize("boundary", [False, True])
+@pytest.mark.parametrize("case", ["inherited", "ring"])
+def test_dsv41_refuses_an_implicit_hadamard(tmp_path, case, boundary):
+    """The rotation can come from the defaults. The ring code of a token embedding has no rotation field."""
+    name, changes = "layers.0.attn.wq_b" if case == "inherited" else "embed", {}
+    if case == "inherited":
+        data, meta, _ = _make_fp8_rotated(name, 128, 128, sides="in_only")
+        changes["rotation_defaults"] = {"native": meta.pop("rotation")}
+    else:
+        data, meta = {"embed.trellis": ("I16", [8, 33], bytes(528)), "embed.signs": ("F16", [1, 256], bytes(512))}, {}
+    write(tmp_path, data | payload("layers.0.attn.wkv", 32, 32, 2), changes=changes, edit=lambda storage: storage[name].update(meta),
+          tokens=["native_fp8_fp4"]*(case == "inherited") + [REFERENCE]*boundary)
+    ck = admission(tmp_path, boundary, "no Hadamard transform.*" + name)
+    assert ck is None or ck.leaves[name].is_ring_embedding or ck.leaves[name].plan.is_rotated
+
+
+@pytest.mark.parametrize("scope,match", [(MXL1, "requires an MXL1 leaf"), (MXFP8, "requires a native MX leaf")])
+def test_capability_token_needs_its_leaf(tmp_path, scope, match):
+    (tokens, planes, desc), peer = WAVE_B[scope], payload("layers.0.attn.wkv", 32, 32, 2)
+    write(tmp_path, peer | planes(), tokens=tokens, edit=lambda storage: storage[NAME].update(desc))
+    assert spec.load_and_validate_checkpoint(tmp_path).leaves[NAME].quant_format == scope
+    write(tmp_path, peer, tokens=tokens)
+    with pytest.raises(ValueError, match=match):
         spec.load_and_validate_checkpoint(tmp_path)
 
 

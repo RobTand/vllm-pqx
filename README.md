@@ -58,7 +58,8 @@ The checkpoint declares `quant_method: "pqx"`, so no `--quantization` option is 
   an expert that has different formats in its roles.
 - The optional `dsv41_native_mx_v1` capability admits the DeepSeek V4.1 source weights below.
   NVFP4 (`nvfp4`) and `iu4` are activation formats of URTQ prefill.
-- Rotated native layers apply the Hadamard transforms on the specified sides.
+- Rotated native layers apply the Hadamard transforms on the specified sides. A DeepSeek V4.1 artifact
+  permits no such layer and no ring-coded token embedding, because both need a transform in each step.
 - Token embeddings support ring quantization. The reader validates n-gram (PLE)
   sidecars (`pqx_ngram_trellis`, with wire-reader compatibility for existing
   `exl3_ngram_trellis` sidecar files). `vllm_pqx:register` binds sidecars automatically for

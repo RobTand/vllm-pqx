@@ -271,6 +271,8 @@ When strict per-tensor `tensor_align_bytes` alignment (default `header_align_byt
 
 *Note on optional rotation of native leaves:* When a native `fp8_e4m3` leaf includes `rotation != DEFAULT_NATIVE_ROT`, it **MUST** use `.ext.weight`, enforce `in_f % block_size == 0` with `.suh` (`[in_f]`, `F16`\|`BF16`) iff `sides ∈ {"in_only", "in_out"}`, enforce `out_f % block_size == 0` with `.svh` (`[out_f]`, `F16`\|`BF16`) iff `sides ∈ {"out_only", "in_out"}`, and declare `"custom_rotation"` (plus `"bf16_scales"` if `BF16`) in `must_understand` (§6.2).
 
+*Note on DeepSeek V4.1:* A checkpoint that declares `"moe_reference_boundaries"` or `"moe_tp_fp32_partial"` **MUST NOT** contain a leaf with an effective `rotation.kind` other than `"none"` or a `mul1_ring` token embedding, and a reader **MUST** refuse it. Both need a Hadamard transform in each serving step.
+
 ### 5.2 URTQ1 Cubic Trellis
 
 URTQ1 is trellis-coded quantization (Marcellin and Fischer, IEEE Trans. Commun. 38(1), 1990)

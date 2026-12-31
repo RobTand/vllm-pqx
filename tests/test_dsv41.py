@@ -10,6 +10,7 @@ import torch
 import _native
 from _checkpoint import configured, ple_table, shard
 from _urtq1 import checkpoint, descriptor, payload, tensors, weight
+from test_universal_mixed_native import _make_fp8_channel, _make_fp8_rotated
 from test_urtq1_runtime import ReferenceLinear
 from vllm_pqx import dsv41, ops, spec
 
@@ -41,6 +42,19 @@ def artifact(root, data=None, leaves=None, *, text=TEXT, config=None, **kwargs):
     data = groups() | fixed() if data is None else data
     leaves = {f"{WO_A}.g{g}": descriptor(rate) for g, rate in enumerate(RATES)} if leaves is None else leaves
     return checkpoint(root, data, leaves, config=dict(model_type="deepseek_v41", text_config=text, tie_word_embeddings=False, **(config or {})), **kwargs)
+
+
+@pytest.mark.parametrize("make,rotated", [(_make_fp8_channel, False), (_make_fp8_rotated, True)])
+def test_the_model_type_alone_refuses_a_rotated_leaf(tmp_path, make, rotated):
+    peer = "layers.0.attn.wq_b"
+    data, meta, _ = make(peer, 128, 128)
+    leaves = {f"{WO_A}.g{g}": descriptor(rate) for g, rate in enumerate(RATES)} | {peer: meta}
+    artifact(tmp_path, groups() | fixed() | data, leaves, tokens=["native_fp8_fp4"])
+    if rotated:
+        with pytest.raises(ValueError, match="no Hadamard transform"):
+            spec.load_and_validate_checkpoint(tmp_path)
+    else:
+        assert not spec.load_and_validate_checkpoint(tmp_path).leaves[peer].plan.is_rotated
 
 
 class GroupedLinear(ReferenceLinear):

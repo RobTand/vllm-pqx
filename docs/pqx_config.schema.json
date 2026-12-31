@@ -627,6 +627,13 @@
       "if": { "required": ["bits_per_weight"], "properties": { "bits_per_weight": { "enum": [3.25, 3.75] } } },
       "then": { "$ref": "#/$defs/isMxl1" }
     },
+    "withoutHadamard": {
+      "properties": {
+        "rotation": { "properties": { "kind": { "const": "none" } } },
+        "ring_kind": { "const": "ple" },
+        "stored_tensors": { "propertyNames": { "not": { "pattern": "\\.signs$" } } }
+      }
+    },
     "mxConfig": {
       "properties": {
         "must_understand": {
@@ -638,6 +645,15 @@
         {
           "if": { "required": ["must_understand"], "properties": { "must_understand": { "contains": { "const": "dsv41_mxl1_v1" } } } },
           "then": { "not": { "required": ["rotation_defaults"] } }
+        },
+        {
+          "if": { "required": ["must_understand"], "properties": { "must_understand": { "contains": { "enum": ["moe_reference_boundaries", "moe_tp_fp32_partial"] } } } },
+          "then": { "properties": {
+            "rotation_defaults": { "properties": { "native": { "properties": { "kind": { "const": "none" } } } } },
+            "leaf_defaults": { "$ref": "#/$defs/withoutHadamard" },
+            "leaf_overrides": { "additionalProperties": { "$ref": "#/$defs/withoutHadamard" } },
+            "tensor_storage": { "additionalProperties": { "$ref": "#/$defs/withoutHadamard" } }
+          } }
         },
         {
           "if": { "anyOf": [

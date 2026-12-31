@@ -866,6 +866,10 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
     tokens = validate_extended_tokens(q.get("must_understand", []), required, supported_tokens, profile)
     require((MXL1_TOKEN in tokens) == (MXL1_TOKEN in required), f"{MXL1_TOKEN} requires an MXL1 leaf")
     require((MX_TOKEN in tokens) == (MX_TOKEN in required), f"{MX_TOKEN} requires a native MX leaf")
+    if tokens & MOE_BOUNDARY_TOKENS or cfg.get("model_type") == "deepseek_v41":
+        # A rotated FP8 peer transforms its input or output in each step. The ring code of an embedding contains H_256.
+        rotated = [n for n, leaf in leaves.items() if leaf.is_ring_embedding or leaf.rotation["kind"] != "none"]
+        require(not rotated, f"a DeepSeek V4.1 artifact permits no Hadamard transform, but these leaves need one: {rotated[:3]}")
     tied = _tied(cfg, hf_config, leaves)
     if release is not None and profile == COMPAT_PQX_11:
         _verify_payloads(release, cfg, locations, tables)
