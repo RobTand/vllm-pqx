@@ -10,7 +10,7 @@ from vllm.model_executor.layers.linear import LinearMethodBase
 from . import ops
 from .linear import PqxLinearMethod
 from .runtime_contract import MAX_URTQ1_PLAN_LEAVES as PLAN_LEAVES, URTQ1_RUNTIME_CONTRACT  # TP2 owns 4 groups: one launch
-from .spec_ext import MXFP8, QUANT_FORMAT_URTQ1, require
+from .spec_ext import MXFP8, MXL1, QUANT_FORMAT_URTQ1, require
 from .stacked_linear import urtq1_stack_leaves
 
 # vLLM module classes with one independent input per group. They call grouped_forward and never the flat apply.
@@ -28,8 +28,8 @@ def group_leaves(leaves, prefix):
     require(found and sorted(found) == list(range(len(found))), f"{prefix} missing group leaves, found {sorted(found)}")
     group = urtq1_stack_leaves([found[g] for g in range(len(found))])
     for leaf in group:
-        require(leaf.quant_format in (QUANT_FORMAT_URTQ1, MXFP8, "bf16") and not leaf.has_bias and not leaf.is_ring_embedding,
-                f"{leaf.name} needs URTQ1, MXFP8 or BF16 without bias")
+        require(leaf.quant_format in (QUANT_FORMAT_URTQ1, MXL1, MXFP8, "bf16") and not leaf.has_bias and not leaf.is_ring_embedding,
+                f"{leaf.name} needs URTQ1, MXL1, MXFP8 or BF16 without bias")
     require(len({leaf.logical_shape for leaf in group}) == 1, f"{prefix} group shapes differ")
     ops.require_a16_role(prefix, "grouped projections", group)
     return group

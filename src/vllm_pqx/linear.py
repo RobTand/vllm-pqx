@@ -5,13 +5,14 @@ from torch import nn
 from vllm.model_executor.layers.linear import LinearMethodBase, QKVParallelLinear, ReplicatedLinear, RowParallelLinear
 from vllm.model_executor.utils import set_weight_attrs
 
-from . import ops, tp_spans
+from . import mxl1, ops, tp_spans
 from .delegate import load_stacked_bf16
 from .native_dispatch import (
     build_native_slice_runner,
     check_native_partition,
     detect_hardware_profile,
     load_mx_shard,
+    load_mxl1_shard,
     load_native_shard,
     native_leaf_kinds,
     native_placeholder_dtype,
@@ -20,6 +21,7 @@ from .stacked_linear import stack_planes
 from .spec_ext import (
     DEFAULT_ACTIVATION_BITS,
     MXFP8,
+    MXL1,
     NATIVE_FORMATS,
     PAD_TO,
     QUANT_FORMAT_URTQ1,
@@ -42,7 +44,8 @@ class PqxLinearMethod(LinearMethodBase):
         self._abi2 = ops.uses_abi2(leaf_specs)
         require(not (is_lm_head and self._abi2), f"{prefix} output heads cannot use quarter rates")
         self._has_native = any(s.quant_format in NATIVE_FORMATS for s in leaf_specs)
-        counted = self._urtq1 or any(s.quant_format == MXFP8 for s in leaf_specs)
+        self._mxl1 = any(s.quant_format == MXL1 for s in leaf_specs)
+        counted = self._urtq1 or self._mxl1 or any(s.quant_format == MXFP8 for s in leaf_specs)
         self._urtq_pool = (config._urtq_pool if config else ops.Urtq1WorkspacePool()) if counted else None
         self._virtual_out = 0
         self.discard = False
@@ -84,13 +87,17 @@ class PqxLinearMethod(LinearMethodBase):
         segments = tp_spans.partition_segments(full_widths, modes, rank, size, num_kv_head_replicas=replicas)
         total = sum(full_widths)
         full = (self.d, total) if dim else (total, n)
-        require(spec.quant_format in (QUANT_FORMAT_URTQ1, "bf16", MXFP8) or spec.quant_format in NATIVE_FORMATS,
+        require(spec.quant_format in (QUANT_FORMAT_URTQ1, "bf16", MXFP8, MXL1) or spec.quant_format in NATIVE_FORMATS,
                 f"{spec.name} unsupported linear quant_format {spec.quant_format!r}")
         require(spec.logical_shape == full, f"{spec.name} shape does not match {full}")
         if spec.quant_format == QUANT_FORMAT_URTQ1:
             return dim, tp_spans.urtq1_ranges(segments)
         if spec.quant_format in NATIVE_FORMATS:
             check_native_partition(spec, dim, segments, full_widths, total, self.prefix)
+        if spec.quant_format == MXL1:
+            unit = 16 if dim else 32
+            require(self.params_dtype == torch.bfloat16 and all(a % unit == b % unit == 0 for a, b in segments),
+                    f"{spec.name} MXL1 requires BF16 and whole blocks")
         if spec.quant_format == MXFP8:
             require(self.params_dtype == torch.bfloat16 and all(a % 32 == b % 32 == 0 for a, b in segments),
                     f"{spec.name} MXFP8 requires BF16 and whole 32x32 blocks")
@@ -138,6 +145,9 @@ class PqxLinearMethod(LinearMethodBase):
         require(params_dtype in _INPUT_DTYPES, f"{self.prefix} expected FP16 or BF16 params_dtype")
         if getattr(self.config, "joins_moe_fp32", False):
             require(params_dtype == torch.bfloat16, f"{self.prefix} DSV4.1 requires BF16")
+        if self._mxl1:
+            require(not self.is_lm_head, "MXL1 cannot serve an output head")
+            ops.require_mxl1(torch.get_default_device())
         count = len(widths)
         leaves = len(self.leaf_specs)
         size, rank = getattr(layer, "tp_size", 1), getattr(layer, "tp_rank", 0)
@@ -160,7 +170,7 @@ class PqxLinearMethod(LinearMethodBase):
         full = tuple((self.d if mode == "row" else n) * tp_spans.partition_count(mode, size, replicas)
                      for n, mode in zip(widths, modes))
         groups = self.shard_groups
-        if groups is not None or leaves < count or (self._urtq1 or self._has_native) and count > 1:
+        if groups is not None or leaves < count or (self._urtq1 or self._mxl1 or self._has_native) and count > 1:
             self._check_outputs(layer, widths, full, modes, size, replicas)
         if groups is not None or leaves < count:
             require("row" not in modes, f"{self.prefix} row partition cannot split fused outputs")
@@ -177,6 +187,8 @@ class PqxLinearMethod(LinearMethodBase):
         for i, (s, n) in enumerate(zip(self.leaf_specs, self.ns)):
             if s.quant_format == "bf16":
                 kinds = {"weight": "weight"}
+            elif s.quant_format == MXL1:
+                kinds = mxl1.KINDS
             elif s.quant_format == MXFP8:
                 kinds = {"weight": "weight", "scale": "scale"}
             elif s.quant_format in NATIVE_FORMATS:
@@ -268,6 +280,8 @@ class PqxLinearMethod(LinearMethodBase):
             discard = self.discard or self.ns[i] == 0
             if spec.quant_format == "bf16":
                 t = load_stacked_bf16(param, loaded_weight, spec, *self.slices[i], self.params_dtype, discard=discard)
+            elif spec.quant_format == MXL1:
+                t = load_mxl1_shard(param, loaded_weight, spec, kind, *self.slices[i], discard=discard)
             elif spec.quant_format == MXFP8:
                 t = load_mx_shard(param, loaded_weight, spec, kind, *self.slices[i], discard=discard)
             elif spec.quant_format in NATIVE_FORMATS:
@@ -276,7 +290,9 @@ class PqxLinearMethod(LinearMethodBase):
                 t = ops.load_shard(param, loaded_weight, spec, kind, norm, *self.slices[i], discard=discard)
             if self.config:
                 self.config._record_shard(spec, kind, f"{self.prefix}.{kind}", raw, held=t, discard=self.discard)
-            if t is not None:
+            if kind == "mxl1_plane" and t is not None:
+                setattr(layer, f"_pqx_{norm}_{i}", t)
+            elif t is not None:
                 layer.register_buffer(f"_pqx_{norm}_{i}", t, persistent=False)
             layer._pqx_loaded_shards.add((norm, i))
             if hasattr(layer, "loaded_shard_ids"):
@@ -305,6 +321,11 @@ class PqxLinearMethod(LinearMethodBase):
                 if n:
                     planes.append(stack_planes(layer, i, s, ops.urtq1_activation_format(s)))
                     names.append(s.name)
+            elif s.quant_format == MXL1:
+                tr = getattr(layer, f"_pqx_mxl1_trellis_{i}")
+                plane = layer.__dict__.pop(f"_pqx_mxl1_plane_{i}")
+                h = ops.Mxl1Handle(layer, s.name, [(tr, plane)])
+                self._urtq_slots.append((MXL1, 0, n, h.plan_id))
             elif s.quant_format in ("bf16", MXFP8):
                 slot = (getattr(layer, f"_pqx_weight_{i}"), getattr(layer, f"_pqx_scale_{i}", None)) if n else None
                 if n and s.quant_format == MXFP8:
@@ -352,7 +373,7 @@ class PqxLinearMethod(LinearMethodBase):
         ops.register_custom_ops()
 
     def _layer_device(self, layer):
-        for kind in ("urtq1_trellis", "weight"):
+        for kind in ("urtq1_trellis", "mxl1_trellis", "weight"):
             if hasattr(layer, kind):
                 return getattr(layer, kind).device
         raise ValueError(f"{self.prefix} missing registered weight parameter")
@@ -368,15 +389,15 @@ class PqxLinearMethod(LinearMethodBase):
             self.config.verify_complete_consumption()
         device = self._device = self._layer_device(layer)
         self._is_cuda = device.type == "cuda"
-        if self._urtq1:
-            require(not getattr(layer, "_pqx_urtq1_plans", ()), f"{self.prefix} URTQ1 requires a fresh layer binding")
+        if self._urtq1 or self._mxl1:
+            require(not getattr(layer, "_pqx_urtq1_plans", ()) and not getattr(layer, "_pqx_mxl1_plans", ()), f"{self.prefix} URTQ1 requires a fresh layer binding")
         self._bind_mixed_slots(layer, device)
         routes = []
         native_iter = iter(self._native_runners)
         for s, n in zip(self.leaf_specs, self.ns):
             if not n:
                 continue
-            if s.quant_format in (QUANT_FORMAT_URTQ1, MXFP8):
+            if s.quant_format in (QUANT_FORMAT_URTQ1, MXFP8, MXL1):
                 routes.append((s.quant_format, "native"))
             elif s.quant_format == "bf16":
                 routes.append(("bf16", "plain"))
@@ -429,8 +450,9 @@ class PqxLinearMethod(LinearMethodBase):
                         slots.append(nn.functional.linear(x, w))
                     if not compiling and self._urtq_pool is not None:
                         self._urtq_pool.record(codec, "plain")
-                elif codec == MXFP8:
-                    slots.append(kernel.pqx_mx_linear_fwd(x, *extra, self.out_fp32))
+                elif codec in (MXFP8, MXL1):
+                    slots.append(kernel.pqx_mxl1_linear_fwd(x, extra, end, self.out_fp32) if codec == MXL1 else
+                                 kernel.pqx_mx_linear_fwd(x, *extra, self.out_fp32))
                     if not compiling and x.numel():
                         self._urtq_pool.record(codec, "native")
                 elif codec == "native":

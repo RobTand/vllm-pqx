@@ -19,7 +19,7 @@ from .dsv41_tables import FileRowSource, UvaEngramRowSource, open_tables, table_
 from .release import LOAD_FORMAT, RELEASE_ENV, VerifiedFile
 from .row_tables import OpenTable, table_source
 from .runtime_contract import require_mx_ep
-from .spec_ext import LEAF_TRELLIS_FORMATS, MOE_BOUNDARY_TOKENS, MOE_REFERENCE_TOKEN, MX_FORMATS, MXFP4, MXFP8, require, split_tensor_key
+from .spec_ext import LEAF_TRELLIS_FORMATS, MOE_BOUNDARY_TOKENS, MOE_REFERENCE_TOKEN, MX_FORMATS, MXFP4, MXFP8, MXL1, require, split_tensor_key
 from .tiering import (EMBED_MODE_ENV, ENGRAM_MODE_ENV, _pinned_alloc_bytes, detect_host_topology,
                       parse_embed_mode, parse_engram_mode, run_all)
 from .uva_gather import EngramUvaPolicy, require_discrete_uva_capability
@@ -75,8 +75,15 @@ def check_engine(vllm_config, topology):
     require(vllm_config.quant_config.release is not None and vllm_config.load_config.load_format == LOAD_FORMAT,
             f"DeepSeek V4.1 serves a pinned release: set {RELEASE_ENV} and --load-format {LOAD_FORMAT}")
     formats = {leaf.quant_format for leaf in vllm_config.quant_config.checkpoint.leaves.values()}
-    if MXFP4 in formats and parallel.enable_expert_parallel:
+    if (MXFP4 in formats or MXL1 in formats) and parallel.enable_expert_parallel:
         require_mx_ep(parallel.tensor_parallel_size * parallel.data_parallel_size)
+    if MXL1 in formats:
+        from .ops import require_mxl1
+        require_mxl1(torch.get_default_device())
+        if any(s.quant_format == MXL1 and ".experts." in s.name for s in vllm_config.quant_config.checkpoint.leaves.values()):
+            mode = vllm_config.compilation_config.cudagraph_mode
+            require(model.enforce_eager or mode is None or mode.name == "NONE",
+                    "MXL1 expert grouping requires --enforce-eager or cudagraph_mode NONE")
     if not formats.isdisjoint(MX_FORMATS):
         device = torch.get_default_device()
         require(device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 1), "DSV4.1 MX requires SM121")
@@ -270,7 +277,7 @@ def _fp32_output(layer, name):
     from .linear import PqxLinearMethod
 
     method = layer.quant_method
-    require(isinstance(method, PqxLinearMethod) and all(s.quant_format in ("urtq1", "bf16", MXFP8) for s in method.leaf_specs),
+    require(isinstance(method, PqxLinearMethod) and all(s.quant_format in ("urtq1", "bf16", MXFP8, MXL1) for s in method.leaf_specs),
             f"{name} requires a projection with FP32 output")
     method.out_fp32 = True
 
@@ -377,7 +384,7 @@ class _PqxDeepseekV41:
                 if key in cfg.checkpoint.pad_tensors or leaf is not None and (leaf.name in cfg.excluded_leaves or key in cfg._remote_keys):
                     continue
                 require(leaf is not None and key in leaf.stored_tensors, f"unexpected tensor {key}")
-                if leaf.quant_format not in LEAF_TRELLIS_FORMATS and leaf.quant_format not in MX_FORMATS:
+                if leaf.quant_format not in LEAF_TRELLIS_FORMATS and leaf.quant_format not in (*MX_FORMATS, MXL1):
                     name, shard = leaf.name + key[len(leaf.raw_name):], None
                     for part, (stack, index) in STACKED.items():
                         if part in name and name not in targets:

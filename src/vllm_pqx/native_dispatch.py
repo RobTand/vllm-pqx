@@ -332,6 +332,25 @@ def _slice_along(tensor: torch.Tensor, dim: int, ranges) -> torch.Tensor:
     return torch.cat(parts, dim=dim)
 
 
+def load_mxl1_shard(param, weight, leaf, kind, dim, ranges, *, slot=None, discard=False):
+    """Keep the validated plane on CPU until the native plan takes its device copy."""
+    from .mxl1 import local_plane
+
+    desc = leaf.stored_tensors[f"{leaf.raw_name}.{kind}"]
+    require(weight.dtype == torch.int16 and list(weight.shape) == desc["shape"]
+            and not weight.is_neg() and weight.is_contiguous(), f"{leaf.name}.{kind} invalid MXL1 storage")
+    if kind == "mxl1_plane":
+        raw = weight.cpu().numpy().tobytes()
+        data = local_plane(raw, leaf.plan, dim, ranges)
+        return None if discard else torch.frombuffer(bytearray(data), dtype=torch.int16)
+    if discard:
+        return None
+    data = _slice_along(weight, dim, [(a//16, b//16) for a, b in ranges])
+    if slot is not None:
+        return slot.copy_(data)
+    return data.to(param.device, copy=True, memory_format=torch.contiguous_format)
+
+
 def load_mx_shard(param, weight, leaf, kind, dim, ranges, *, slot=None, discard=False):
     """Copy source bytes. A row-parallel projection slices K in both planes."""
     packed = leaf.quant_format == MXFP4

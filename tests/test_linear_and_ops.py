@@ -194,6 +194,7 @@ def test_op_registration(runtime):
         "pqx_urtq1_tiles_fwd",
         "pqx_urtq1_moe_fwd",
         "pqx_mx_linear_fwd",
+        "pqx_mxl1_linear_fwd",
         "pqx_mxfp4_moe_fwd",
         "pqx_native_fp_linear_fwd",
         "pqx_ring_embedding",

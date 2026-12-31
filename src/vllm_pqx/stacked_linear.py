@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import Literal, get_args
 
-from .spec_ext import MXFP8, NATIVE_FORMATS, QUANT_FORMAT_URTQ1, TORCH_TO_WIRE_DTYPE, require
+from .spec_ext import MXFP8, MXL1, NATIVE_FORMATS, QUANT_FORMAT_URTQ1, TORCH_TO_WIRE_DTYPE, require
 from .tp_spans import validate_shard_groups
 
 PartitionMode = Literal["column", "kv", "replicated", "row"]
@@ -68,7 +68,7 @@ def urtq1_stack_leaves(leaves):
 
     result = []
     for leaf in leaves:
-        if leaf.quant_format in (QUANT_FORMAT_URTQ1, MXFP8):
+        if leaf.quant_format in (QUANT_FORMAT_URTQ1, MXL1, MXFP8):
             result.append(leaf)
         elif leaf.quant_format in NATIVE_FORMATS:
             require(leaf.plan is not None, f"{leaf.name} missing validated native leaf plan")

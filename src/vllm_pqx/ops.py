@@ -50,6 +50,8 @@ WIRE_DTYPES = dict(
     su=torch.half,
     sv=torch.half,
     urtq1_trellis=torch.int16,
+    mxl1_trellis=torch.int16,
+    mxl1_plane=torch.int16,
     urtq1=torch.int32,
 )
 URTQ1_KINDS = {URTQ1_WEIGHT: "trellis", "su": "suh", "sv": "svh", "urtq1": "urtq1"}
@@ -1290,6 +1292,118 @@ def pqx_urtq1_moe_fwd(x: Tensor, ids: Tensor, weights: Tensor, plan_id: str, out
     return out
 
 
+def require_mxl1(device):
+    require(device.type == "cuda" and not torch.version.hip and torch.cuda.get_device_capability(device) == (12, 1),
+            "MXL1 requires SM121")
+    ext = get_urtq_ext(device)
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    plan = getattr(ext, "Mxfp4LatticePlan", None)
+    require(ext.urtq1_target(index) == "sm_121a" and callable(plan)
+            and all(callable(getattr(plan, m, None)) for m in ("run_into", "decode_into")),
+            "MXL1 requires pqx_ext.Mxfp4LatticePlan for sm_121a")
+    return plan
+
+
+class _PlaneCopy(torch.utils._python_dispatch.TorchDispatchMode):
+    """pqx-ext #44 keeps its single CPU-to-device copy private. Retain that same storage for the census."""
+
+    def __init__(self):
+        super().__init__()
+        self.copies = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        result = func(*args, **(kwargs or {}))
+        if func == torch.ops.aten._to_copy.default:
+            self.copies.append(result)
+        return result
+
+
+_MXL1_PLANS = _Urtq1PlanRegistry()
+
+
+class Mxl1Handle:
+    """Bind one linear or a group of expert triples, all in producer order."""
+
+    def __init__(self, layer, name, pairs, experts=()):
+        self.device = pairs[0][0].device
+        self.k, self.n = (size * TILE for size in pairs[0][0].shape[:2])
+        self.experts = experts
+        ctor = require_mxl1(self.device)
+        self.plans, self.planes = [], []
+        for tr, cpu in pairs:
+            with torch.inference_mode(False), _PlaneCopy() as copy:
+                self.plans.append(ctor(tr, cpu))
+            require(len(copy.copies) == 1, "MXL1 expected one device plane copy")
+            plane, = copy.copies
+            require(plane.device == self.device and plane.dtype == torch.int16 and plane.shape == cpu.shape
+                    and plane.untyped_storage().nbytes() == cpu.nbytes, "MXL1 invalid resident plane")
+            self.planes.append(plane)
+        key = _urtq1_plan_key("moe" if experts else "linear", device=self.device, prefix=name, geometry=experts,
+                              tensors=itertools.chain(*zip(*pairs)))
+        self.plan_id = "mxl1:" + key.split(":")[1]
+        _MXL1_PLANS.register(self.plan_id, self)
+        layer._pqx_mxl1_plans = (*getattr(layer, "_pqx_mxl1_plans", ()), self)
+
+
+def _mxl1_mm(plan, x, n, fp32=True):
+    out = x.new_empty((len(x), n), dtype=torch.float32 if fp32 else x.dtype)
+    if not fp32:
+        scratch = out.new_empty((min(len(x), MX_MOE_PASS_ROWS), n), dtype=torch.float32)
+    for start in range(0, len(x), MX_MOE_PASS_ROWS):
+        part = slice(start, start + MX_MOE_PASS_ROWS)
+        dst = out[part]
+        plan.run_into(_urtq1_plain(x[part]), dst if fp32 else scratch[:len(dst)])
+        if not fp32:
+            dst.copy_(scratch[:len(dst)])
+    return out
+
+
+def _mxl1_linear_fake(x, plan_id, width, out_fp32):
+    return x.new_empty((x.shape[0], width), dtype=torch.float32 if out_fp32 else x.dtype)
+
+
+def pqx_mxl1_linear_fwd(x: Tensor, plan_id: str, width: int, out_fp32: bool) -> Tensor:
+    h = _MXL1_PLANS.get(plan_id)
+    require(h is not None and not h.experts and x.device == h.device and x.ndim == 2 and x.dtype == torch.bfloat16
+            and (x.shape[1], width) == (h.k, h.n), "invalid MXL1 linear inputs")
+    return _mxl1_mm(h.plans[0], x, width, out_fp32)
+
+
+def _expert_mid(gate, up, weights):
+    act = torch.nn.functional.silu(gate.float().clamp_max(10)) * up.float().clamp(-10, 10)
+    return (act * weights.reshape(-1, 1).float()).to(torch.bfloat16)
+
+
+def _group_mxl1(ids, weights, h):
+    """Start one small boundary transfer per pass before running the URTQ1 and MXFP4 peers."""
+    require(not _capturing(ids), "MXL1 expert grouping cannot run during CUDA graph capture")
+    ordered, slots = ids.masked_fill(weights == 0, -1).flatten().sort()
+    edges = torch.arange(max(h.experts) + 2, device=ids.device, dtype=ids.dtype)
+    bounds = torch.searchsorted(ordered, edges, out_int32=True)
+    if not ids.is_cuda:
+        return slots, bounds, None
+    host = torch.empty_like(bounds, device="cpu", pin_memory=True)
+    host.copy_(bounds, non_blocking=True)
+    return slots, host, torch.cuda.current_stream(ids.device).record_event()
+
+
+def _mxl1_terms(h, groups, x, weights, terms, round_expert):
+    order, bounds, ready = groups
+    if ready is not None:
+        ready.synchronize()
+    offsets = bounds.tolist()
+    for i, expert in enumerate(h.experts):
+        for start in range(offsets[expert], offsets[expert+1], MX_MOE_PASS_ROWS):
+            slots = order[start:min(start + MX_MOE_PASS_ROWS, offsets[expert+1])]
+            rows = x.index_select(0, slots // weights.shape[1])
+            w1, w3, w2 = h.plans[3*i:3*i+3]
+            gate = _mxl1_mm(w1, rows, h.n, False)
+            up = _mxl1_mm(w3, rows, h.n, False)
+            mid = _expert_mid(gate, up, weights.flatten().index_select(0, slots))
+            out = _mxl1_mm(w2, mid, h.k, not round_expert)
+            terms.index_copy_(0, slots, out.float())
+
+
 def _mx_linear_fake(x, weight, scale, out_fp32):
     return x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.float32 if out_fp32 else x.dtype)
 
@@ -1306,12 +1420,12 @@ def pqx_mx_linear_fwd(x: Tensor, weight: Tensor, scale: Tensor, out_fp32: bool) 
     return out
 
 
-def _mx_moe_fake(x, ids, weights, slab, offsets, width, round_expert, plan_id):
+def _mx_moe_fake(x, ids, weights, slab, offsets, width, round_expert, plan_id, mxl1_id=""):
     return x.new_empty(x.shape, dtype=torch.float32)
 
 
 def pqx_mxfp4_moe_fwd(x: Tensor, ids: Tensor, weights: Tensor, slab: Tensor, offsets: Tensor, width: int,
-                      round_expert: bool, plan_id: str) -> Tensor:
+                      round_expert: bool, plan_id: str, mxl1_id: str = "") -> Tensor:
     require(x.device == ids.device == weights.device == slab.device == offsets.device
             and x.ndim == ids.ndim == 2 and ids.shape == weights.shape and ids.shape[0] == x.shape[0]
             and x.dtype == torch.bfloat16 and width > 0 and width % 32 == x.shape[1] % 32 == 0
@@ -1319,18 +1433,22 @@ def pqx_mxfp4_moe_fwd(x: Tensor, ids: Tensor, weights: Tensor, slab: Tensor, off
             and slab.ndim == offsets.ndim == 1 and slab.is_contiguous() and offsets.is_contiguous()
             and ids.dtype in (torch.int32, torch.int64) and weights.dtype in (torch.half, torch.bfloat16, torch.float32),
             "invalid MX routing inputs")
+    lattice = _MXL1_PLANS.get(mxl1_id) if mxl1_id else None
+    require(not mxl1_id or lattice is not None and lattice.experts and lattice.device == x.device
+            and (lattice.k, lattice.n) == (x.shape[1], width), "invalid MXL1 group")
+    require(offsets.numel() or lattice is not None, "missing expert groups")
     if 0 < len(x) <= MX_MOE_PASS_ROWS:
-        return _mx_moe_pass(x, ids, weights, slab, offsets, width, round_expert, plan_id)
+        return _mx_moe_pass(x, ids, weights, slab, offsets, width, round_expert, plan_id, lattice)
     out = x.new_empty(x.shape, dtype=torch.float32)
     for start in range(0, len(x), MX_MOE_PASS_ROWS):
         part = slice(start, start + MX_MOE_PASS_ROWS)
-        out[part].copy_(_mx_moe_pass(x[part], ids[part], weights[part], slab, offsets, width, round_expert, plan_id))
+        out[part].copy_(_mx_moe_pass(x[part], ids[part], weights[part], slab, offsets, width, round_expert, plan_id, lattice))
     return out
 
 
-def _mx_moe_pass(x, ids, weights, slab, offsets, width, round_expert, plan_id):
-    from .mx import project
-
+def _mx_moe_pass(x, ids, weights, slab, offsets, width, round_expert, plan_id, lattice=None):
+    if lattice is not None:
+        groups = _group_mxl1(ids, weights, lattice)
     rows, h = x.shape
     topk, slots = ids.shape[1], ids.numel()
     if plan_id:
@@ -1338,6 +1456,20 @@ def _mx_moe_pass(x, ids, weights, slab, offsets, width, round_expert, plan_id):
         terms = pqx_urtq1_moe_fwd(x.repeat_interleave(topk, 0), ids.reshape(-1, 1), weights.reshape(-1, 1), plan_id, True)
     else:
         terms = x.new_zeros((slots, h), dtype=torch.float32)
+    if offsets.numel():
+        _mx_terms(x, ids, weights, slab, offsets, width, round_expert, terms)
+    if lattice is not None:
+        _mxl1_terms(lattice, groups, x, weights, terms, round_expert)
+    total, *rest = terms.view(rows, topk, h).unbind(1)
+    for term in rest:
+        total = total + term
+    return total.contiguous()
+
+
+def _mx_terms(x, ids, weights, slab, offsets, width, round_expert, terms):
+    from .mx import project
+
+    topk, slots = ids.shape[1], ids.numel()
     experts, order, count = ids.masked_fill(weights == 0, -1).contiguous(), None, None
     if slots > offsets.numel():
         from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
@@ -1349,14 +1481,8 @@ def _mx_moe_pass(x, ids, weights, slab, offsets, width, round_expert, plan_id):
     routes = offsets, experts, order, count
     gu = x.new_zeros((slots, 2 * width))
     project(x, slab, None, gu, routing=(*routes, topk), role=0)
-    gate, up = gu.float().chunk(2, 1)
-    act = torch.nn.functional.silu(gate.clamp_max(10)) * up.clamp(-10, 10)
-    mid = (act * weights.reshape(-1, 1).float()).to(torch.bfloat16)
+    mid = _expert_mid(*gu.chunk(2, 1), weights)
     project(mid, slab, None, terms, routing=(*routes, 1), role=1 if round_expert else 2)
-    total, *rest = terms.view(rows, topk, h).unbind(1)
-    for term in rest:
-        total = total + term
-    return total
 
 
 def _native_fp_linear_fake(x, weight, weight_scale, fmt, prefill, decode_rows, hw_rows):
@@ -1401,6 +1527,7 @@ def resident_tensors(mod, *, recurse=True, device=None):
         itertools.chain(
             sub.parameters(recurse=False),
             sub.buffers(recurse=False),
+            *(h.planes for h in getattr(sub, "_pqx_mxl1_plans", ())),
             *(h.plan.resident_tensors() for h in getattr(sub, "_pqx_urtq1_plans", ())),
             *(p.resident_tensors() for p in getattr(sub, "_pqx_native_fp_plans", ())),
         )
@@ -1481,6 +1608,7 @@ def register_custom_ops():
         (pqx_urtq1_moe_fwd, _urtq1_moe_fake),
         (pqx_mxfp4_moe_fwd, _mx_moe_fake),
         (pqx_mx_linear_fwd, _mx_linear_fake),
+        (pqx_mxl1_linear_fwd, _mxl1_linear_fake),
         (pqx_native_fp_linear_fwd, _native_fp_linear_fake),
         (pqx_ring_embedding, embedding),
         (pqx_ple_decode, _ple_decode_fake),

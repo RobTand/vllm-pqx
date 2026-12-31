@@ -1,4 +1,4 @@
-"""PQX URTQ1 and DSV4.1 MXFP4 experts. The router supplies global expert IDs."""
+"""PQX URTQ1 and DSV4.1 MXFP4 and MXL1 experts. The router supplies global expert IDs."""
 
 import math
 
@@ -7,10 +7,10 @@ from torch import nn
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import FusedMoEMethodBase
 from vllm.model_executor.utils import set_weight_attrs
 
-from . import ops
-from .native_dispatch import load_mx_shard
+from . import mxl1, ops
+from .native_dispatch import load_mx_shard, load_mxl1_shard
 from .runtime_contract import MOE_BOUNDARIES, MX_MOE_PASS_ROWS, SLAB_ALIGNMENT as _MOE_SLAB_ALIGN, aligned_slab_slot, require_mx_ep
-from .spec_ext import MOE_BOUNDARY_TOKENS, MOE_REFERENCE_TOKEN, MXFP4, QUANT_FORMAT_URTQ1, TILE, URTQ1_WEIGHT, require
+from .spec_ext import MOE_BOUNDARY_TOKENS, MOE_REFERENCE_TOKEN, MXFP4, MXL1, QUANT_FORMAT_URTQ1, TILE, URTQ1_WEIGHT, require
 from .tp_spans import require_tp
 
 # Native MoE kernels implement tanh-approximate GELU (not exact erf GELU).
@@ -145,7 +145,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
         require(sum(map(len, aliases.values())) == len(set().union(*aliases.values())),
                 f"{self.prefix} ambiguous expert role names")
         self._abi2 = ops.uses_abi2(self.leaves.values())
-        shards, rates, self._mx = {}, [], set()
+        shards, rates, self._mx, self._mxl1 = {}, [], set(), set()
         for e in range(self.global_num_experts):
             for role, proj in roles.items():
                 name = f"{self.prefix}.{e}.{proj}"
@@ -157,15 +157,23 @@ class PqxMoEMethod(FusedMoEMethodBase):
                 s, = hits
                 if s.has_bias:
                     raise NotImplementedError(f"{name} expert bias")
-                packed = s.quant_format == MXFP4
+                packed = s.quant_format in (MXFP4, MXL1)
                 require(not s.is_ring_embedding and (s.quant_format == QUANT_FORMAT_URTQ1 or packed and self.boundary),
                         f"{name} expected a urtq1 expert leaf")
-                shards[role, e] = s, _MX if packed else ops.wire_kinds(s)
+                shards[role, e] = s, mxl1.KINDS if s.quant_format == MXL1 else _MX if packed else ops.wire_kinds(s)
             formats = {shards[r, e][0].quant_format for r in roles}
             if MXFP4 in formats:
                 require(len(formats) == 1, f"{self.prefix}.{e} MXFP4 needs a complete expert")
                 self._mx.add(e)
                 rates.append((None, None))
+                continue
+            if MXL1 in formats:
+                require(len(formats) == 1, f"{self.prefix}.{e} MXL1 needs a complete expert")
+                self._mxl1.add(e)
+                gate, up, down = (shards[r, e][0].bits_per_weight for r in ("w1", "w3", "w2"))
+                if gate != up:
+                    require("split_gate_up_k" in self.config.checkpoint.must_understand, f"{self.prefix}.{e} undeclared split_gate_up_k")
+                rates.append((MXL1, gate, up, down))
                 continue
             gate, down = shards["w1", e][0].plan, shards["w2", e][0].plan
             if self.config and self.gated and gate.k4 != shards["w3", e][0].plan.k4:
@@ -174,10 +182,11 @@ class PqxMoEMethod(FusedMoEMethodBase):
             rates.append((gate.k4, down.k4) if self._abi2 else (gate.k2, down.k2))
         if len(shards) != len(self.leaves) or len(set(roles.values())) != len(roles):
             raise ValueError(f"{self.prefix} unexpected expert projections")
-        if self._mx:
+        self._packed = self._mx | self._mxl1
+        if self._packed:
             require_mx_ep(getattr(self.moe, "ep_size", 1), complete=self.local_num_experts == self.global_num_experts)
         self.is_mixed = len(set(rates)) > 1
-        mixed_up = self.gated and len({shards["w3", e][0].plan.k4 for e in range(self.global_num_experts) if e not in self._mx}) > 1
+        mixed_up = self.gated and len({shards["w3", e][0].plan.k4 for e in range(self.global_num_experts) if e not in self._packed}) > 1
         if self.config and (self.is_mixed or mixed_up):
             require("per_expert_mixed_k" in self.config.checkpoint.must_understand,
                     f"{self.prefix} undeclared per_expert_mixed_k")
@@ -192,7 +201,9 @@ class PqxMoEMethod(FusedMoEMethodBase):
         if not self.shards:
             self.bind(layer)
         require(params_dtype in ((torch.bfloat16,) if self.boundary else _INPUT_DTYPES), f"{self.prefix} expected FP16 or BF16 params_dtype")
-        if self.boundary and len(self._mx) < self.global_num_experts:
+        if self._mxl1:
+            ops.require_mxl1(torch.get_default_device())
+        if self.boundary and len(self._packed) < self.global_num_experts:
             name = "Urtq1MoePlanV2" if self._abi2 else "Urtq1MoePlan"
             ops.require_keywords(ops.get_urtq_ext(torch.get_default_device()), name)
         self._params_dtype = params_dtype
@@ -209,7 +220,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
             full = (width * size, hidden_size) if role == "w2" else (hidden_size, width * size)
             if (s.in_pad, s.out_pad) != full or (s.logical_shape and tuple(s.logical_shape) != full):
                 raise ValueError(f"{s.name} shape does not match {full}")
-            alignment = 32 if s.quant_format == MXFP4 else TILE
+            alignment = 32 if s.quant_format in (MXFP4, MXL1) else TILE
             require(all(n % alignment == 0 for n in (hidden_size, width, self.first)),
                     f"{s.name} {s.quant_format}_unaligned_shard")
             group = "w2" if role == "w2" else "w13"
@@ -253,7 +264,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
                 prefix = proj + "."
                 if rest.startswith(prefix):
                     suffix = rest[len(prefix):]
-                    if suffix in _PQX_EXPERT_SUFFIXES or self._mx and suffix in _MX:
+                    if suffix in _PQX_EXPERT_SUFFIXES or suffix in mxl1.KINDS or self._mx and suffix in _MX:
                         e = int(expert_str)
                         entry = self.shards.get((role, e))
                         tail = f"{e}.{proj}"
@@ -315,6 +326,8 @@ class PqxMoEMethod(FusedMoEMethodBase):
         """Local (TP-sliced) shape of one expert plane."""
         s = self.shards[role, expert][0]
         d, n = (self.inter_logical, self.hidden_size) if role == "w2" else (self.hidden_size, self.inter_logical)
+        if expert in self._mxl1:
+            return d // TILE, n // TILE, int(s.bits_per_weight * 16)
         if expert in self._mx:
             return n, d // (2 if plane == "weight" else 32)
         if plane == "trellis":
@@ -326,7 +339,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
         for role, e in self._ordered_roles:
             s, _ = self.shards[role, e]
             local = self._expert_map[e]
-            for plane in (_MX if e in self._mx else _PLANES):
+            for plane in (("mxl1_trellis",) if e in self._mxl1 else _MX if e in self._mx else _PLANES):
                 dtype = torch.uint8 if e in self._mx else ops.WIRE_DTYPES[plane]
                 if plane in ("suh", "svh") and s.rotation["scale_dtype"] == "bf16":
                     dtype = torch.bfloat16
@@ -357,7 +370,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
                 dim = 0 if group == "w2" else 1
                 if not self._plane_views:
                     self._plane_views = {k: self._arena(shape, dtype, param.device) for k, shape, dtype in self._planes()}
-                slot = self._plane_views[key]
+                slot = None if kind == "mxl1_plane" else self._plane_views[key]
 
                 def alloc(shape, dtype, device):
                     require(slot.shape == shape and slot.dtype == dtype and slot.device == device,
@@ -365,14 +378,16 @@ class PqxMoEMethod(FusedMoEMethodBase):
                     return slot
 
                 ranges = ((self.first, self.first + self.inter_logical),)
-                t = (load_mx_shard(param, loaded_weight, s, kind, dim, ranges, slot=slot) if kind in _MX else
+                t = (load_mxl1_shard(param, loaded_weight, s, kind, dim, ranges, slot=slot) if kind in mxl1.KINDS else
+                     load_mx_shard(param, loaded_weight, s, kind, dim, ranges, slot=slot) if kind in _MX else
                      ops.load_shard(param, loaded_weight, s, kind, norm, dim, ranges, alloc=alloc))
             if self.config:
                 self.config._record_shard(s, kind, f"{self.prefix}.{group}_{kind}", shard_id, held=None if kind == "urtq1" else t)
             if kind != "urtq1":
                 # A plain attribute: the slab buffer owns the storage, so state_dict and named_buffers skip it.
                 self._plane_views[key] = t
-                setattr(layer, f"_pqx_moe_{shard_id}_{norm}_{local}", t)
+                if kind != "mxl1_plane":
+                    setattr(layer, f"_pqx_moe_{shard_id}_{norm}_{local}", t)
             self.loaded.add(key)
             return True if return_success else None
         return weight_loader
@@ -393,18 +408,26 @@ class PqxMoEMethod(FusedMoEMethodBase):
 
     def _bind_plans(self, layer, g2l):
         require(not getattr(layer, "_pqx_urtq1_plans", ())
-                and not hasattr(layer, "_pqx_moe_mx_offsets"), f"{self.prefix} URTQ1 requires a fresh layer binding")
+                and not getattr(layer, "_pqx_mxl1_plans", ()) and not hasattr(layer, "_pqx_moe_mx_offsets"), f"{self.prefix} URTQ1 requires a fresh layer binding")
         ops.require_a16_role(self.prefix, "routed experts", (self.shards[key][0] for key in self._ordered_roles))
         _outside_capture()
-        param = getattr(layer, f"w2_{'weight' if self._mx else URTQ1_WEIGHT}")
+        kind = "mxl1_trellis" if self._mxl1 else "weight" if self._mx else URTQ1_WEIGHT
+        param = getattr(layer, f"w2_{kind}")
         device = self._device = param.device
         self._urtq_handle = self._mx_offsets = None
+        self._mxl1_id = ""
         layer._pqx_urtq1_workspace = self._urtq_pool
         layer._pqx_urtq1_plans = ()
         if not self.local_num_experts:
             return
-        urtq = {e: i for i, e in enumerate(e for e in self._active_experts if e not in self._mx)}
-        if len(urtq) < self.local_num_experts:
+        urtq = {e: i for i, e in enumerate(e for e in self._active_experts if e not in self._packed)}
+        if self._mxl1:
+            experts = tuple(e for e in self._active_experts if e in self._mxl1)
+            pairs = [(self._plane_views[r, "mxl1_trellis", g2l[e]], self._plane_views.pop((r, "mxl1_plane", g2l[e])))
+                     for r, e in self._ordered_roles if e in self._mxl1]
+            self._mxl1_id = ops.Mxl1Handle(layer, self.prefix, pairs, experts).plan_id
+            self._mx_offsets = param.new_empty(0, dtype=torch.long)
+        if self._mx:
             offsets = [self._plane_views["w1", "weight", local].storage_offset() if local >= 0 and e in self._mx else -1
                        for e, local in enumerate(g2l)]
             self._mx_offsets = _keep(layer, "mx_offsets", torch.tensor(offsets, dtype=torch.long, device=device))
@@ -413,7 +436,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
             self._bind_urtq1_plan(layer, urtq, rows)
         ops.register_custom_ops()
         key = ("moe", self.hidden_size, self.inter_logical, self.local_num_experts, self.topk,
-               self._native_activation, self.act_limit, self.boundary, self._params_dtype, len(urtq),
+               self._native_activation, self.act_limit, self.boundary, self._params_dtype, len(urtq), len(self._mxl1),
                device, ops.stream_id(device), tuple(self.rates) if self._abi2 else ())
         seen = self.config._warm_moe_keys if self.config else None
         if seen is None or key not in seen:
@@ -431,7 +454,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
         g2l_tensor = _keep(layer, "g2l", torch.tensor(g2l, dtype=torch.long, device=self._device))
         trellises, su, sv, codecs, rates, rotations, names = [], [], [], [], [], [], []
         for role, e in self._ordered_roles:
-            if e in self._mx:
+            if e in self._packed:
                 continue
             leaf, _ = self.shards[role, e]
             local = self._expert_map[e]
@@ -468,7 +491,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
             raise ValueError(f"{self.prefix} weights are not ready")
         if x.ndim != 2 or x.shape[1] != self.hidden_size or x.dtype not in _INPUT_DTYPES or self.boundary and x.dtype != torch.bfloat16:
             raise ValueError(f"{self.prefix} expected {'BF16' if self.boundary else 'FP16 or BF16'} input of width {self.hidden_size}")
-        if self._mx:
+        if self._packed:
             require(topk_ids.shape == topk_weights.shape == (x.shape[0], self.topk), f"{self.prefix} invalid MX routing inputs")
         if not self.local_num_experts:
             require(x.device == self._device and topk_ids.device == topk_weights.device == x.device
@@ -485,8 +508,9 @@ class PqxMoEMethod(FusedMoEMethodBase):
         if self._mx_offsets is None:
             return kernel.pqx_urtq1_moe_fwd(x, ids, weights, self._urtq_handle.plan_id, bool(self.boundary))
         out = kernel.pqx_mxfp4_moe_fwd(x, ids, weights, layer._pqx_moe_slab_0, self._mx_offsets, self.inter_logical,
-                                       self.boundary == MOE_REFERENCE_TOKEN, self._urtq_handle.plan_id if self._urtq_handle else "")
+                                       self.boundary == MOE_REFERENCE_TOKEN, self._urtq_handle.plan_id if self._urtq_handle else "", self._mxl1_id)
         if not torch.compiler.is_compiling():
             passes = len(range(0, len(x), MX_MOE_PASS_ROWS))
-            self._urtq_pool.record_many((MXFP4,) * passes, "native")
+            codecs = tuple(fmt for fmt, group in ((MXFP4, self._mx), (MXL1, self._mxl1)) if group)
+            self._urtq_pool.record_many(codecs * passes, "native")
         return out

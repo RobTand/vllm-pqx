@@ -199,6 +199,14 @@ MXFP4 requires EP=1. A rank-local sum before an expert-parallel reduction change
 Each pass handles at most 2,048 tokens. The mixed URTQ plan reserves one row per top-k slot in a pass.
 Declare `quant_format: bf16` on each selected BF16 leaf. A default alone leaves ordinary BF16 layers with vLLM.
 
+### DeepSeek V4.1 MXL1 on SM121
+
+Add `dsv41_mxl1_v1` for unrotated MXFP4 lattice weights. Each projection has an I16 trellis
+and a plane with E8M0 selectors, exceptions and one FP32 stretch per exponent.
+Use 2.5, 3, 3.25, 3.5 or 3.75 bpw. The frozen extension has no 2.75 bpw kernel.
+Use EP=1. For routed MXL1 use eager execution or disable CUDA graphs.
+See the [MXL1 contract](docs/PACT_MXL1.md) for TP, memory and serving limits.
+
 ## Stacked linear layers
 
 Set `layer.pqx_stacked_spec` or use `register_stacked_linear` from

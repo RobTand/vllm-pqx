@@ -52,12 +52,14 @@ MOE_REFERENCE_TOKEN = "moe_reference_boundaries"
 MOE_FP32_PARTIAL_TOKEN = "moe_tp_fp32_partial"
 MOE_BOUNDARY_TOKENS = frozenset({MOE_REFERENCE_TOKEN, MOE_FP32_PARTIAL_TOKEN})
 MX_TOKEN = "dsv41_native_mx_v1"
+MXL1, MXL1_TOKEN = "mxl1", "dsv41_mxl1_v1"
+MXL1_RATES = (2.5, 3, 3.25, 3.5, 3.75)
 MXFP4, MXFP8 = "mxfp4", "mxfp8_32x32"
 MX_FORMATS = (MXFP4, MXFP8)
 RESERVED_MUST_UNDERSTAND_TOKENS = frozenset({
     "per_expert_mixed_k", "split_gate_up_k", "custom_rotation", "native_fp8_fp4",
     "bf16_scales", "pad_tensors", "urtq1",
-    "per_leaf_activation_precision", URTQ1_ACTIVATION_PRECISION_TOKEN, *MOE_BOUNDARY_TOKENS, MX_TOKEN,
+    "per_leaf_activation_precision", URTQ1_ACTIVATION_PRECISION_TOKEN, *MOE_BOUNDARY_TOKENS, MX_TOKEN, MXL1_TOKEN,
 })
 SUPPORTED_TOKENS = RESERVED_MUST_UNDERSTAND_TOKENS | {QUARTER_TOKEN}
 ACTIVATION_PRECISION_BITS = (4, 8, 16)
@@ -277,7 +279,7 @@ def _rate_json(data):
         obj = _unique(pairs)
         rate = obj.get("bits_per_weight")
         if type(rate) is Decimal:
-            require(rate in _BPW_TO_K4, "invalid urtq1 bits_per_weight")
+            require(rate in _BPW_TO_K4 or rate in MXL1_RATES, "invalid urtq1 bits_per_weight")
         for key, value in pairs:
             if type(value) in (list, Decimal):
                 obj[key] = numbers(value)
@@ -448,6 +450,7 @@ def validate_extended_tokens(must_understand, required_tokens, supported_tokens,
     require(not missing, f"undeclared must_understand {sorted(missing)}")
     require(not unsupported, f"unsupported must_understand {sorted(unsupported)}")
     require(not MOE_BOUNDARY_TOKENS <= tokens, f"{sorted(MOE_BOUNDARY_TOKENS)} are two functions; an artifact declares one")
+    require(MXL1_TOKEN not in tokens or MOE_BOUNDARY_TOKENS & tokens, f"{MXL1_TOKEN} needs a DSV4.1 MoE boundary")
     require(MX_TOKEN not in tokens or MOE_BOUNDARY_TOKENS & tokens, f"{MX_TOKEN} needs a DSV4.1 MoE boundary")
     return tokens
 

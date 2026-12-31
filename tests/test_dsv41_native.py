@@ -603,10 +603,9 @@ def test_refuse_nan_before_binding(native, tmp_path, kind):
     assert ops.urtq1_route_census(layer) == {}
 
 
-def test_sm121_gate_artifacts_on_cpu(native, abi2, tmp_path, monkeypatch):
-    # Use the ABI 2 tile decoder with the reference boundary arithmetic. Load the actual safetensors.
-    import check_dsv41_sm121 as gate
-
+@pytest.fixture
+def reference_boundary_v2(native, abi2, monkeypatch):
+    # Use the ABI 2 tile decoder with the reference boundary arithmetic.
     class ReferenceV2(abi2.Urtq1MoePlanV2):
         expert = _native.MoePlan.expert
         run_into = _native.MoePlan.run_into
@@ -616,6 +615,12 @@ def test_sm121_gate_artifacts_on_cpu(native, abi2, tmp_path, monkeypatch):
             self.reference, self.rounds = reference, round_expert_bf16
 
     monkeypatch.setattr(abi2, "Urtq1MoePlanV2", ReferenceV2)
+    return abi2
+
+
+def test_sm121_gate_artifacts_on_cpu(reference_boundary_v2, tmp_path):
+    import check_dsv41_sm121 as gate
+
     for tp, rank in ((1, 0), (2, 0), (2, 1)):
         gate.routed(tmp_path, tp, rank, "cpu")
     gate.projections(tmp_path, "cpu")

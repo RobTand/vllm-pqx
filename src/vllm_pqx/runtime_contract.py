@@ -5,7 +5,7 @@ from copy import deepcopy
 from .spec_ext import (
     ACTIVATION_FORMAT_BITS, MOE_FP32_PARTIAL_TOKEN, MOE_REFERENCE_TOKEN, NATIVE_FORMATS, QUANT_FORMAT_URTQ1, TILE,
     QUARTER_SCHEDULES, QUARTER_TOKEN, URTQ1_ACTIVATION_PRECISION_TOKEN, URTQ1_K2, URTQ1_K4, URTQ1_MARKER,
-    MX_TOKEN, MXFP4, MXFP8, check_plan_words, require,
+    MX_TOKEN, MXFP4, MXFP8, MXL1, MXL1_RATES, MXL1_TOKEN, check_plan_words, require,
 )
 
 URTQ1_CUDA_TARGETS = frozenset(("sm_80", "sm_86", "sm_89", "sm_90", "sm_120", "sm_121a"))
@@ -299,6 +299,27 @@ DSV41_NATIVE_CONTRACT = {
 }
 
 
+MXL1_RUNTIME_CONTRACT = {
+    "schema": "vllm_pqx.mxl1.v1", "capability_token": MXL1_TOKEN, "targets": ("sm_121a",),
+    "quant_format": MXL1, "rates": MXL1_RATES, "activation": "bf16", "rotation": "none",
+    "plan": "Mxfp4LatticePlan", "planes": ("mxl1_trellis", "mxl1_plane"), "exponents": (114, 140),
+    "leaf_bytes": "mxl1_leaf_bytes", "table_bytes": "dsv41_moe_table_bytes", "workspace_bytes": 0,
+    "moe": {"unit": ("w1", "w3", "w2"), "ep_size": 1, "pass_rows": MX_MOE_PASS_ROWS,
+            "trellis_alignment": SLAB_ALIGNMENT, "boundaries": tuple(MOE_BOUNDARIES), "cuda_graph": False},
+}
+
+
+def mxl1_leaf_bytes(k, n, rate, *, span, exceptions, routed=False, wire=False):
+    """Price a full wire image or the actual rank-local plane and trellis."""
+    from .mxl1 import plane_bytes
+
+    require(type(rate) in (int, float) and rate in MXL1_RATES and type(routed) is type(wire) is bool,
+            "invalid MXL1 rate or scope")
+    plane = plane_bytes(k, n, span, exceptions)
+    trellis = k*n*int(4*rate)//32
+    return plane + (aligned_slab_slot(trellis) if routed and not wire else trellis)
+
+
 def _schedule(q):
     if q in QUARTER_SCHEDULES:
         return QUARTER_SCHEDULES[q].copy()
@@ -374,18 +395,19 @@ def dsv41_native_bytes(fmt, k, n, *, wire=False):
 
 
 def require_mx_ep(ep_size, *, complete=True):
-    require(ep_size == 1 and complete, "MXFP4 needs EP=1 to sum in global expert ID order")
+    require(ep_size == 1 and complete, "MXFP4 or MXL1 needs EP=1 to sum in global expert ID order")
 
 
-def dsv41_moe_table_bytes(urtq, mx, global_e, *, ep_size=1):
-    """Each codec with local experts uses its own global ID map."""
-    require(type(mx) is type(urtq) is type(global_e) is int and mx >= 0 and mx + urtq <= global_e, "invalid MX expert counts")
-    if mx:
-        require_mx_ep(ep_size, complete=mx + urtq == global_e)
+def dsv41_moe_table_bytes(urtq, mx, global_e, *, mxl1=0, ep_size=1):
+    """Only MXFP4 and URTQ1 keep a device map. MXL1 groups use host plan handles."""
+    require(type(mx) is type(urtq) is type(mxl1) is type(global_e) is int and min(mx, mxl1) >= 0
+            and mx + urtq + mxl1 <= global_e, "invalid MX expert counts")
+    if mx or mxl1:
+        require_mx_ep(ep_size, complete=mx + urtq + mxl1 == global_e)
     return urtq1_moe_table_bytes(urtq, 3, global_e) + (8 * global_e if mx else 0)
 
 
-_NATIVE_CODEC_ALIASES = frozenset((*NATIVE_FORMATS, "fp8_e4m3_channel", "fp8_e4m3_block", MXFP8))
+_NATIVE_CODEC_ALIASES = frozenset((*NATIVE_FORMATS, "fp8_e4m3_channel", "fp8_e4m3_block", MXFP8, MXL1))
 
 
 def stacked_launch_structure(codecs):
@@ -403,7 +425,7 @@ def stacked_launch_structure(codecs):
     if unknown:
         return {"admitted": False, "reason": f"unknown_codecs:{','.join(sorted(set(unknown)))}",
                 "urtq_plans": 0, "plain_slots": 0, "native_leaves": 0}
-    if MXFP8 in native and len(set(native)) > 1:
+    if set(native) & {MXFP8, MXL1} and set(native) - {MXFP8, MXL1}:
         return {"admitted": False, "reason": "mixed_fp8_layouts", "urtq_plans": 0, "plain_slots": 0, "native_leaves": 0}
     if len(urtq) > MAX_URTQ1_PLAN_LEAVES:
         return {"admitted": False, "reason": "urtq_leaves_exceed_plan_max",
