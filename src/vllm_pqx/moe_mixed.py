@@ -869,6 +869,8 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         if self._urtq_handle is not None:
             kernel = torch.ops.vllm if torch.compiler.is_compiling() else ops
             partials.append(kernel.pqx_urtq1_moe_fwd(x, topk_ids, topk_weights, self._urtq_handle.plan_id))
+            if not torch.compiler.is_compiling():
+                self._urtq_pool.record_many(self._urtq_handle.codecs, "native")
         if self._native_fp_plan is not None:
             partials.append(self._apply_native_fp_plan(x, topk_ids, topk_weights))
         if self._general_experts:

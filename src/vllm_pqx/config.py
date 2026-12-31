@@ -18,7 +18,7 @@ from vllm.model_executor.layers import linear
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 
-from . import ops, ring
+from . import mxl1, ops, ring
 from ._runtime import require_abi2
 from .delegate import NativeDelegationRegistry, _stock_config, declared_activation_bits
 from .grouped_linear import PqxGroupedLinearMethod, group_leaves, is_grouped_linear
@@ -434,6 +434,7 @@ class PqxConfig(QuantizationConfig):
         # write for every key that is not remote, discarded or excluded.
         self.written_keys = {}  # key -> (destination, shard): bytes that stay on this rank, whole or as its slice
         self.held_elements = {}  # key -> how many elements of it stay here, 0 for a marker
+        self._mxl1_splits = {}
         self.discarded_keys = {}  # key -> destination: checked here and dropped, because another tensor rank keeps it
         self._expected_discards = set()
         self._remote_keys = {}  # key -> who keeps it: another pipeline stage or expert rank. This rank never writes it.
@@ -791,7 +792,7 @@ class PqxConfig(QuantizationConfig):
         return math.prod(self._raw_leaves[split_tensor_key(raw_key)[0]].stored_tensors[raw_key]["shape"])
 
     def rank_ledger(self):
-        """raw key -> (what this rank does with it, elements that it keeps, elements stored). ledger.reconcile compares ranks."""
+        """Each entry gives the action, kept and stored counts. Split MXL1 planes append K, N, span, exceptions and q."""
         out = {}
         for key in self._require_checkpoint().physical_non_pad_keys:
             held = self.held_elements.get(key, 0)
@@ -799,7 +800,7 @@ class PqxConfig(QuantizationConfig):
             how = ("excluded" if key in self._excluded_keys else "remote" if key in self._remote_keys else
                    "discarded" if key in self.discarded_keys else "missing" if key not in self.written_keys else
                    "external" if external or key in self._streamed_keys else "held")
-            out[key] = how, held, self._elements(key)
+            out[key] = (how, held, self._elements(key), *self._mxl1_splits.get(key, ()))
         return out
 
     def _record_shard(self, leaf, kind, destination, shard_id=None, *, held=None, discard=False):
@@ -813,6 +814,8 @@ class PqxConfig(QuantizationConfig):
         raw = f"{leaf.raw_name}.{suffix}"
         if raw in leaf.stored_tensors:
             self.record_write(raw, destination, shard_id, held=0 if held is None else held.numel(), discard=discard)
+            if kind == "mxl1_plane" and held is not None:
+                self._mxl1_splits[raw] = mxl1.split_inventory(held.numpy(), leaf.plan, leaf.bits_per_weight)
 
     def _require_checkpoint(self):
         require(self.checkpoint is not None,

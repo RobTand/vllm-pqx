@@ -2,6 +2,7 @@
 
 Use the experimental plugin contract `MXL1_RUNTIME_CONTRACT` and token `dsv41_mxl1_v1`.
 Set `quant_format` to `mxl1`. Set `bits_per_weight` to 2.5, 3, 3.25, 3.5 or 3.75.
+An override can inherit the rate if it keeps the MXL1 format. A change to MXL1 requires an explicit rate.
 The optional `logical_shape` is [K, N]. Omit rotation, scale vectors, activation overrides and bias.
 The plan uses unrotated BF16 activations. It decodes weights inside the MMA kernel.
 Commit `25c7e79071e073b0469419fa036249870319bbca` of pqx-ext has no q=11 kernel.
@@ -35,6 +36,9 @@ The loader checks the entire canonical plane and binds its digest before it acce
 For TP, split N for w1 and w3. Split K for w2. Recompute the local pair, span, selectors, masks and exception rows.
 Keep every used source stretch bit for bit. Use `mxl1.local_plane` on a validated plane to price a split.
 A rank reads the full plane and keeps the local words. The rank ledger records both counts.
+For a split plane, the entry is `("held", local_words, source_words, K, N, L, R, q)`.
+The last five fields describe the local slice. Reconciliation checks both counts of local words
+against the inventory. All other entries keep the three original fields.
 Use `runtime_contract.mxl1_leaf_bytes(k, n, rate, span=L, exceptions=R, routed=True)` for each routed projection.
 Use `wire=True` with the full dimensions and inventory for disk bytes.
 
@@ -70,7 +74,17 @@ For the offline encoder only, reserve `min(K*N//256, 64) * 256 * (65536 >> (q//4
 Use the SM121 extension with target `sm_121a`. The frozen ABI takes one matrix per call.
 The plugin groups active slots on the device and starts one copy of the boundaries per pass before the peer projections.
 It waits for those counts before it calls the three plans of each active expert.
-For routed MXL1 use eager mode or `torch.compile` with CUDA graphs disabled. Reject capture before loading.
+For routed MXL1 use eager mode or `torch.compile` with CUDA graphs disabled.
+Check the graph mode after checkpoint validation and before model construction and device binding.
 Check the static `urtq1_route_census` for zero fallback routes. Keep eager `urtq1_dispatch_counts` separate.
 A routed count records a codec pass. A linear count records a call. Warmup is excluded.
 Keep the release gate closed until the real SM121 checks pass.
+
+## SM121 fixture limits
+
+The device gate uses the native PyTorch allocator. It keeps the reference matrices on the CPU.
+At bind and after each call, the increase in allocated bytes must equal the sum of the unique
+resident storage sizes and the declared URTQ1 workspace. Round each allocation up to 512 bytes.
+For each test rank, limit peak allocated memory to 256 MiB and peak reserved memory to 384 MiB.
+Limit reserved bytes minus allocated bytes to 128 MiB at each sample and for the two peak values.
+These limits apply only to the synthetic gate. A full model needs its own device budget.

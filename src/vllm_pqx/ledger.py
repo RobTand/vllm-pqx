@@ -1,6 +1,7 @@
 """Compare what the ranks of one engine did with every stored tensor. Input: PqxConfig.rank_ledger() of each rank."""
 
-from .spec_ext import require
+from .mxl1 import plane_bytes
+from .spec_ext import MXL1_RATES, require
 
 
 def reconcile(ranks):
@@ -10,8 +11,8 @@ def reconcile(ranks):
     require(len(keys) == 1 and len({place for place, _ in ranks}) == len(ranks), "the ranks do not describe one checkpoint")
     for key in next(iter(keys)):
         cells = {place: ledger[key] for place, ledger in ranks}
-        size, = {stored for _, _, stored in cells.values()}
-        how = {place: h for place, (h, _, _) in cells.items()}
+        size, = {cell[2] for cell in cells.values()}
+        how = {place: cell[0] for place, cell in cells.items()}
         require("missing" not in how.values(), f"{key} is missing on {sorted(p for p, h in how.items() if h == 'missing')}")
         if set(how.values()) == {"excluded"}:
             continue
@@ -25,13 +26,19 @@ def reconcile(ranks):
             peer = key.removesuffix("plane") + "trellis"
             require(all(peer in ledger and ledger[peer][0] == how[p] for p, ledger in ranks),
                     f"{key} and {peer} must have the same owners")
-            shards = [ledger[peer][1:] for p, ledger in ranks if how[p] == "held"]
-            if any(kept != total for kept, total in shards):
-                require(users == stage and len(parts) == len(shards) and all(0 < kept < total for kept, total in shards)
-                        and all(n >= 46 and n % 2 == 0 for n in (*parts, size)), f"{key} invalid MXL1 split")
+            shards = {p: ledger[peer][1:] for p, ledger in ranks if how[p] == "held"}
+            if any(kept != total for kept, total in shards.values()):
+                error = f"{key} invalid MXL1 split"
+                require(users == stage and len(parts) == len(shards) and size >= 46 and size % 2 == 0, error)
+                for p, (kept, total) in shards.items():
+                    require(len(cells[p]) == 8 and 0 < kept < total, error)
+                    _, words, _, k, n, span, exceptions, q = cells[p]
+                    require(type(q) is int and q / 4 in MXL1_RATES and type(words) is int
+                            and 2 * words == plane_bytes(k, n, span, exceptions) and kept * 64 == k * n * q, error)
                 continue
+        require(all(len(cell) == 3 for cell in cells.values()), f"{key} unexpected inventory")
         marker = key.endswith(".urtq1") and size == 1 and set(parts) == {0}
         ok = (set(how[p] for p in users) == {"external"} and users == stage or how[users[0]] == "held" and whole
               and (set(parts) == {size} or marker or users == stage and sum(parts) == size))
         require(ok, f"{key}: {parts} of {size} elements on {users} is not one complete tensor for stage {users[0][0]}")
-    return {place: sum(held for _, held, _ in ledger.values()) for place, ledger in ranks}
+    return {place: sum(cell[1] for cell in ledger.values()) for place, ledger in ranks}

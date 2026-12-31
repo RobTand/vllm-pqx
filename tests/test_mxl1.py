@@ -5,6 +5,7 @@ import struct
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from jsonschema import Draft202012Validator
@@ -123,8 +124,6 @@ def test_preflight_tamper_before_model(tmp_path, offset, fmt, value):
 
 
 def test_noncanonical_exception_and_equal_selectors():
-    import numpy as np
-
     raw = _mxl1.pack(np.full((16, 1), 127, "u1"), {127: 4}).numpy().tobytes()
     mxl1.inspect_plane(raw)
     for bad in (raw[:-2], raw+b"\0\0", raw[:28]+b"\x01"+raw[29:],
@@ -146,6 +145,10 @@ def test_token_profile_and_defaults(tmp_path):
             path.write_text(json.dumps(q))
         SCHEMA.validate(q)
         spec.load_and_validate_checkpoint(tmp_path)
+    q["leaf_overrides"][NAME] = {"quant_format": MXL1}
+    SCHEMA.validate(q)
+    path.write_text(json.dumps(q))
+    assert spec.load_and_validate_checkpoint(tmp_path).leaves[NAME].bits_per_weight == 3.75
     path.write_text(path.read_text().replace("3.75", "3.75000000000000001"))
     with pytest.raises(ValueError, match="bits_per_weight"):
         spec.load_and_validate_checkpoint(tmp_path)
@@ -207,10 +210,42 @@ def test_tp2_slices_ledger_and_fake_stride(cpu, tmp_path, row):
         assert raw[name+".mxl1_trellis"] == h.plans[0].tr.numpy().tobytes()
         assert raw[name+".mxl1_plane"] == data[name+".mxl1_plane"].numpy().tobytes()
         ranks.append(((0, rank, 0), cfg.rank_ledger()))
-        assert ranks[-1][1][name+".mxl1_plane"] == ("held", h.planes[0].numel(), data[name+".mxl1_plane"].numel())
+        entry = ranks[-1][1][name+".mxl1_plane"]
+        assert entry[:3] == ("held", h.planes[0].numel(), data[name+".mxl1_plane"].numel())
+        assert entry[3:5] == tuple(w.shape) and entry[-1] == 14
         assert sum(t.untyped_storage().nbytes() for t in ops.resident_tensors(layer)) == 2*sum(v[1] for v in ranks[-1][1].values())
     assert reconcile(ranks) == {place: sum(v[1] for v in ledger.values()) for place, ledger in ranks}
     ranks[0][1][name+".mxl1_plane"] = ("held", 0, data[name+".mxl1_plane"].numel())
+    with pytest.raises(ValueError, match="MXL1 split"):
+        reconcile(ranks)
+
+
+def test_split_ledger_rejects_impossible_counts(cpu, tmp_path):
+    key = NAME + ".mxl1_plane"
+    data = {key: _mxl1.pack(np.full((32, 1), 127, "u1"), {127: 4}),
+            NAME+".mxl1_trellis": torch.zeros(2, 2, 40, dtype=torch.int16)}
+    artifact(tmp_path, data, {NAME: 2.5}, token=PARTIAL)
+    ranks = []
+    for rank in (0, 1):
+        cfg = config(cpu, tmp_path)
+        linear(cfg, cpu.linear.ColumnParallelLinear(), NAME, data, 32, 32, size=2, rank=rank)
+        ledger = json.loads(json.dumps(cfg.rank_ledger()))
+        assert ledger[key] == ["held", 46, 46, 32, 16, 1, 0, 10]
+        ranks.append(((0, rank, 0), ledger))
+    assert reconcile(ranks) == {(0, 0, 0): 126, (0, 1, 0): 126}
+    for bad in (48, 1_000_000):
+        ranks[0][1][key][1] = bad
+        with pytest.raises(ValueError, match="MXL1 split"):
+            reconcile(ranks)
+
+
+def test_split_ledger_uses_each_ranks_exceptions(cpu, tmp_path):
+    ranks = [((0, rank, 0), routed(cpu, tmp_path, 2, rank, mixed=False)[3].rank_ledger()) for rank in (0, 1)]
+    key = FFN + ".0.w1.mxl1_plane"
+    left, right = (ledger[key] for _, ledger in ranks)
+    assert left[3:] == (32, 32, 4, 1, 10) and right[3:] == (32, 32, 2, 0, 10)
+    assert reconcile(ranks) == {(0, 0, 0): 608 + 3*60, (0, 1, 0): 608 + 48 + 48 + 58}
+    ranks[0][1][key] = (left[0], right[1], *left[2:])
     with pytest.raises(ValueError, match="MXL1 split"):
         reconcile(ranks)
 
@@ -337,6 +372,47 @@ def test_ep_boundary_and_engine(cpu, tmp_path):
         check_engine(cfg, UMA)
 
 
+@pytest.mark.parametrize("mode", ["NONE", "PIECEWISE", "FULL", "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"])
+@pytest.mark.parametrize("breakable", [False, True, None])
+@pytest.mark.parametrize("eager", [False, True])
+def test_graph_refusal_matrix(cpu, mode, breakable, eager):
+    from test_dsv41_model import UMA, engine
+    from vllm_pqx.dsv41_model import check_engine
+
+    cfg = engine(eager=eager, breakable=breakable)
+    cfg.compilation_config.cudagraph_mode = SimpleNamespace(name=mode, has_full_cudagraphs=lambda: mode.startswith("FULL"))
+    for name in (NAME, SHARED, FFN+".0.w1"):
+        cfg.quant_config.checkpoint.leaves = {name: SimpleNamespace(name=name, quant_format=MXL1)}
+        if eager or mode == "NONE":
+            check_engine(cfg, UMA)
+        elif name.startswith(FFN):
+            with pytest.raises(ValueError, match="MXL1 expert grouping"):
+                check_engine(cfg, UMA)
+        elif mode == "PIECEWISE" and breakable:
+            check_engine(cfg, UMA)
+        else:
+            with pytest.raises(ValueError, match="reads rows from files"):
+                check_engine(cfg, UMA)
+
+
+def test_engine_requires_sm121_before_binding(native, monkeypatch):
+    from test_dsv41_model import UMA, engine
+    from vllm_pqx.dsv41_model import check_engine
+
+    cfg = engine()
+    cfg.quant_config.checkpoint.leaves = {NAME: SimpleNamespace(name=NAME, quant_format=MXL1)}
+    monkeypatch.setattr(torch, "get_default_device", lambda: torch.device("cuda:0"))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (12, 0))
+    with pytest.raises(ValueError, match="MXL1 requires SM121"):
+        check_engine(cfg, UMA)
+
+
+def test_capture_guard_at_run_time(monkeypatch):
+    monkeypatch.setattr(ops, "_capturing", lambda x: True)
+    with pytest.raises(ValueError, match="CUDA graph capture"):
+        ops._group_mxl1(torch.zeros(2, 1, dtype=torch.int64), torch.ones(2, 1), SimpleNamespace(experts=(0,)))
+
+
 @pytest.mark.parametrize("rank", [0, 1])
 def test_grouped_linear_mixed(cpu, tmp_path, rank):
     planes, formats, urtq, refs = {}, {}, {}, []
@@ -397,18 +473,29 @@ def test_compiled_linear_and_experts(cpu, tmp_path, vllm_ops):
         ids = torch.tensor([row]).expand(7, 3)
         result = fn(x, weights, ids)
         assert result.stride() == (32, 1) and torch.equal(result, reference(x, weights, ids, matrices, False))
-    assert MXL1 not in ops.urtq1_dispatch_counts(moe)
+    assert ops.urtq1_dispatch_counts(moe) == {}
     assert ops.urtq1_route_census(moe)[MXL1] == dict(native=3, fallback=0, plain=0)
+    assert torch.equal(method.apply(moe, x, weights, ids), result)
+    assert ops.urtq1_dispatch_counts(moe) == {c: dict(native=1, fallback=0, plain=0) for c in (MXL1, MXFP4, "urtq1")}
 
 
 def test_solver_inventory_and_slab_rounding():
-    # N=16, K=32, q=10 has a 160-byte trellis. A routed slab holds a 256-byte slot.
+    # Dense leaves admit N=16. The smallest routed q=10 trellis takes 320 bytes in a 512-byte slot.
     assert mxl1_leaf_bytes(32, 16, 2.5, span=1, exceptions=0, wire=True) == 252
-    assert mxl1_leaf_bytes(32, 16, 2.5, span=1, exceptions=0, routed=True) == 348
+    assert mxl1_leaf_bytes(32, 32, 2.5, span=1, exceptions=0, routed=True) == 604
+    with pytest.raises(ValueError, match="routed widths"):
+        mxl1_leaf_bytes(32, 16, 2.5, span=1, exceptions=0, routed=True)
     for args in ((32, 16, 2.75, 1, 0), (16, 16, 3, 1, 0), (32, 16, 3, 2, 1), (32, 16, 3, 28, 0)):
         k, n, rate, span, exceptions = args
         with pytest.raises(ValueError):
             mxl1_leaf_bytes(k, n, rate, span=span, exceptions=exceptions)
+
+
+def test_routed_span_alignment(cpu, tmp_path):
+    _, _, _, cfg = routed(cpu, tmp_path, 1, 0, mixed=False)
+    header, length = tp_spans.read_safetensors_header(tmp_path/MODEL)
+    with pytest.raises(ValueError, match="align=32"):
+        tp_spans.plan_leaf_spans(cfg.checkpoint.leaves[FFN+".0.w1"], header, length, axis="col", tp_rank=0, tp_size=2)
 
 
 def test_incomplete_expert_and_rotation_defaults(tmp_path):
@@ -438,7 +525,13 @@ def test_compact_inherited_rate_and_boundaries(tmp_path):
     SCHEMA.validate(q)
     path.write_text(json.dumps(q))
     assert spec.load_and_validate_checkpoint(tmp_path).leaves[NAME].bits_per_weight == 3.25
+    inherited = q | dict(leaf_defaults=dict(quant_format=MXL1, bits_per_weight=3.25),
+                         leaf_overrides={NAME: dict(quant_format=MXL1)})
+    SCHEMA.validate(inherited)
+    path.write_text(json.dumps(inherited))
+    assert spec.load_and_validate_checkpoint(tmp_path).leaves[NAME].bits_per_weight == 3.25
     for invalid in [
+        dict(leaf_defaults=dict(quant_format="bf16"), leaf_overrides={NAME: dict(quant_format=MXL1)}),
         dict(leaf_defaults=dict(quant_format=MXL1)),
         dict(leaf_defaults=dict(quant_format="bf16", bits_per_weight=3.25)),
         dict(leaf_defaults=dict(quant_format="bf16")),
@@ -470,7 +563,8 @@ def test_grouping_caps_duplicate_routes(cpu, tmp_path):
         assert plan.calls[-2:] == [2048, 64]
 
 
-def test_mxl1_sm121_artifacts_on_cpu(cpu, reference_boundary_v2, vllm_ops, tmp_path, monkeypatch):
+@pytest.fixture
+def sm121(cpu, reference_boundary_v2, vllm_ops, monkeypatch):
     import check_dsv41_mxl1_sm121 as gate
 
     def zero_plane(scales, weights):
@@ -478,8 +572,63 @@ def test_mxl1_sm121_artifacts_on_cpu(cpu, reference_boundary_v2, vllm_ops, tmp_p
         return _mxl1.pack(scales.numpy(), {e: 3.53125*2.**(e-127) for e in scales.unique().tolist()})
 
     monkeypatch.setattr(reference_boundary_v2, "mxfp4_plane", zero_plane, raising=False)
+    return gate
+
+
+def test_mxl1_sm121_artifacts_on_cpu(sm121, tmp_path):
     with torch.inference_mode():
         for q in _mxl1.WIDTHS:
-            gate.dense_gate(tmp_path, q, "cpu")
+            sm121.dense_gate(tmp_path, q, "cpu")
         for tp, rank in ((1, 0), (2, 0), (2, 1)):
-            gate.routed(tmp_path, tp, rank, "cpu", rows=(1, 37))
+            sm121.routed(tmp_path, tp, rank, "cpu")
+
+
+def test_sm121_detects_role_swap(sm121, tmp_path, monkeypatch):
+    terms = ops._mxl1_terms
+
+    def swapped(h, *args):
+        h.plans[0], h.plans[1] = h.plans[1], h.plans[0]
+        try:
+            return terms(h, *args)
+        finally:
+            h.plans[0], h.plans[1] = h.plans[1], h.plans[0]
+
+    monkeypatch.setattr(ops, "_mxl1_terms", swapped)
+    with torch.inference_mode(), pytest.raises(AssertionError, match="mixed MXL1 output"):
+        sm121.routed(tmp_path, 1, 0, "cpu", rows=(1,))
+
+
+@pytest.mark.parametrize("role", ["w1", "w2"])
+def test_sm121_detects_wrong_tp_trellis(sm121, tmp_path, monkeypatch, role):
+    load = sm121.artifact
+
+    def wrong_rank(*args, **kwargs):
+        cfg, tensors = load(*args, **kwargs)
+        key = f"{FFN}.0.{role}.mxl1_trellis"
+        axis = int(role != "w2")
+        first, second = tensors[key].chunk(2, axis)
+        assert not torch.equal(first, second)
+        tensors[key] = torch.cat((second, first), axis)
+        return cfg, tensors
+
+    monkeypatch.setattr(sm121, "artifact", wrong_rank)
+    with torch.inference_mode(), pytest.raises(AssertionError, match="mixed MXL1 output"):
+        sm121.routed(tmp_path, 2, 1, "cpu", rows=(1,))
+
+
+def test_sm121_allocator_and_activation_rejections(cpu, tmp_path, monkeypatch):
+    import check_dsv41_mxl1_sm121 as gate
+
+    # Two live storages round separately to 512 and 1024 bytes. Workspace takes another 1024.
+    sample = dict(before=512, sizes=[46, 960], workspace=513, allocated=3072, reserved=4096,
+                  peak_allocated=4096, peak_reserved=8192)
+    gate.verify_memory(**sample)
+    for change in (dict(allocated=3584), dict(workspace=0), dict(reserved=gate.CACHE_LIMIT+3584),
+                   dict(peak_allocated=gate.ALLOCATED_LIMIT+512), dict(peak_reserved=gate.CACHE_LIMIT+8192)):
+        with pytest.raises(AssertionError):
+            gate.verify_memory(**(sample | change))
+    layer, _, _, _ = routed(cpu, tmp_path, 2, 1)
+    for bad in ({}, {f"{FFN}.1.{r}": ("bf16", "int8" if r == "w2" else "bf16") for r in ROLES}):
+        monkeypatch.setattr(ops, "urtq1_activation_census", lambda *a, **kw: bad)
+        with pytest.raises(AssertionError, match="activation census"):
+            gate.verify_layer(layer, None, 2, 1, 2051, 3)

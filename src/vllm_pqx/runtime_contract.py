@@ -316,6 +316,7 @@ def mxl1_leaf_bytes(k, n, rate, *, span, exceptions, routed=False, wire=False):
     require(type(rate) in (int, float) and rate in MXL1_RATES and type(routed) is type(wire) is bool,
             "invalid MXL1 rate or scope")
     plane = plane_bytes(k, n, span, exceptions)
+    require(not routed or n % 32 == 0, "MXL1 routed widths must be multiples of 32")
     trellis = k*n*int(4*rate)//32
     return plane + (aligned_slab_slot(trellis) if routed and not wire else trellis)
 

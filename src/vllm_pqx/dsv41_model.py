@@ -66,7 +66,7 @@ def names_mapper():
 
 
 def check_engine(vllm_config, topology):
-    """Refuse an engine that cannot serve the release, before a weight is read. A load takes minutes."""
+    """Check the engine after checkpoint validation and before model construction and device binding."""
     from .config import host_steps_can_run
 
     model, parallel, cache_config = vllm_config.model_config, vllm_config.parallel_config, vllm_config.cache_config

@@ -94,6 +94,16 @@ def inspect_plane(raw):
     return info
 
 
+def split_inventory(raw, source, rate):
+    """Read the local dimensions and final exception prefix from the repacked plane."""
+    _, _, span, _, _, n, k = struct.unpack_from("<4s4BII", raw)
+    if (k, n) == (source.k, source.n):
+        return ()
+    last = plane_bytes(k, n, span, 0) - 72
+    prefix, mask = struct.unpack_from("<II", raw, last)
+    return k, n, span, prefix + mask.bit_count(), int(4 * rate)
+
+
 def local_plane(raw, info, dim, ranges):
     """Slice the input groups (dim 0) or output groups (dim 1) of a verified plane."""
     import numpy as np

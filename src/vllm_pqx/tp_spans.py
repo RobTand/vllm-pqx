@@ -214,7 +214,9 @@ def plan_leaf_spans(leaf, header, header_len, *, axis="replicated", offset=None,
         rotation = leaf.rotation
         require(rotation == DEFAULT_NATIVE_ROTATION and leaf.logical_shape == (leaf.plan.k, leaf.plan.n),
                 f"{prefix} invalid MXL1 layout")
-        dim, align = (leaf.plan.k, 32) if row else (leaf.plan.n, 16)
+        routed = ".experts." in leaf.name
+        require(not routed or leaf.plan.n % 32 == 0, f"{prefix} invalid MXL1 routed width")
+        dim, align = (leaf.plan.k, 32) if row else (leaf.plan.n, 32 if routed else 16)
         layout = {"mxl1_trellis": (int(not row), 16)}
     elif fmt in MX_FORMATS:
         k, n = mx_shape(prefix, fmt, parts)

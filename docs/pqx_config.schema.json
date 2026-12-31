@@ -650,12 +650,15 @@
         {
           "if": { "required": ["leaf_defaults"], "properties": { "leaf_defaults": { "$ref": "#/$defs/isMxl1" } } },
           "then": { "properties": { "leaf_overrides": { "additionalProperties": {
-            "if": { "not": { "required": ["quant_format"] } }, "then": { "$ref": "#/$defs/mxl1Fields" },
+            "if": { "properties": { "quant_format": { "const": "mxl1" } } }, "then": { "$ref": "#/$defs/mxl1Fields" },
             "else": { "$ref": "#/$defs/latticeRate" }
           } } } },
           "else": { "properties": {
             "leaf_defaults": { "$ref": "#/$defs/latticeRate" },
-            "leaf_overrides": { "additionalProperties": { "$ref": "#/$defs/latticeRate" } }
+            "leaf_overrides": { "additionalProperties": {
+              "if": { "$ref": "#/$defs/isMxl1" }, "then": { "$ref": "#/$defs/mxLeaf" },
+              "else": { "$ref": "#/$defs/latticeRate" }
+            } }
           } }
         }
       ],
@@ -690,7 +693,7 @@
       }
     },
     "leafOverride": {
-      "$ref": "#/$defs/mxLeaf",
+      "if": { "$ref": "#/$defs/isMx" }, "then": { "$ref": "#/$defs/mxFields" },
       "type": "object",
       "additionalProperties": false,
       "properties": {

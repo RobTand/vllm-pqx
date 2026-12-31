@@ -504,13 +504,19 @@ class PqxMoEMethod(FusedMoEMethodBase):
         return self._run(layer, x, topk_ids, topk_weights)
 
     def _run(self, layer, x, ids, weights):
-        kernel = torch.ops.vllm if torch.compiler.is_compiling() else ops
+        compiling = torch.compiler.is_compiling()
+        kernel = torch.ops.vllm if compiling else ops
         if self._mx_offsets is None:
-            return kernel.pqx_urtq1_moe_fwd(x, ids, weights, self._urtq_handle.plan_id, bool(self.boundary))
+            out = kernel.pqx_urtq1_moe_fwd(x, ids, weights, self._urtq_handle.plan_id, bool(self.boundary))
+            if not compiling and x.numel():
+                self._urtq_pool.record_many(self._urtq_handle.codecs, "native")
+            return out
         out = kernel.pqx_mxfp4_moe_fwd(x, ids, weights, layer._pqx_moe_slab_0, self._mx_offsets, self.inter_logical,
                                        self.boundary == MOE_REFERENCE_TOKEN, self._urtq_handle.plan_id if self._urtq_handle else "", self._mxl1_id)
-        if not torch.compiler.is_compiling():
+        if not compiling:
             passes = len(range(0, len(x), MX_MOE_PASS_ROWS))
             codecs = tuple(fmt for fmt, group in ((MXFP4, self._mx), (MXL1, self._mxl1)) if group)
+            if self._urtq_handle:
+                codecs += self._urtq_handle.codecs
             self._urtq_pool.record_many(codecs * passes, "native")
         return out

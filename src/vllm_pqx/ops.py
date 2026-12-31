@@ -1288,7 +1288,6 @@ def pqx_urtq1_moe_fwd(x: Tensor, ids: Tensor, weights: Tensor, plan_id: str, out
     out = _urtq1_moe_fake(x, ids, weights, plan_id, out_fp32)
     if out.numel():
         h.plan.run_into(x, _urtq1_plain(ids), _urtq1_plain(weights), out, h.work(x))
-        h.pool.record_many(h.codecs, "native")
     return out
 
 
