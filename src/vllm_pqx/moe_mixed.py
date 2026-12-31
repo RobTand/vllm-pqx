@@ -173,7 +173,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         self.leaves, self.shards = expert_leaves, {}
         self._has_urtq1 = any(s.quant_format == QUANT_FORMAT_URTQ1 for s in expert_leaves.values())
         self._has_native = any(s.quant_format in NATIVE_FORMATS for s in expert_leaves.values())
-        self._urtq_pool = config._urtq_pool if config else ops.Urtq1WorkspacePool()  # one scratch per (device, stream) for every layer and bucket
+        self._urtq_pool = config._urtq_pool if config else ops.Urtq1WorkspacePool()
         self.global_num_experts = moe.num_experts
         self.local_num_experts = moe.num_local_experts
         self.topk = moe.experts_per_token
@@ -687,7 +687,6 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
                 g2l=g2l_b_t,
             )
             layer._pqx_native_fp_plans = (self._native_fp_plan,)
-            # P0-3: reserve capture-bound workspace on the shared stream-keyed workspace pool before capture.
             _, max_rows = ops.urtq1_capture_bounds()
             cap_bytes = max(int(self._native_fp_plan.workspace_bytes(max_rows, self.topk)), 512)
             self._urtq_pool.reserve(device, cap_bytes)
@@ -869,6 +868,8 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         if self._urtq_handle is not None:
             kernel = torch.ops.vllm if torch.compiler.is_compiling() else ops
             partials.append(kernel.pqx_urtq1_moe_fwd(x, topk_ids, topk_weights, self._urtq_handle.plan_id))
+            if not torch.compiler.is_compiling():
+                self._urtq_pool.record_many(self._urtq_handle.codecs, "native")
         if self._native_fp_plan is not None:
             partials.append(self._apply_native_fp_plan(x, topk_ids, topk_weights))
         if self._general_experts:

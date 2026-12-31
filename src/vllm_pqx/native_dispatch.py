@@ -14,6 +14,7 @@ from torch import nn
 
 from .delegate import DelegateKey, declared_activation_bits, fwht_128
 from .runtime_contract import (
+    DSV41_NATIVE_CONTRACT,
     DECODE_M_THRESHOLD,
     HW_FP8_M_THRESHOLD,
     NATIVE_FP_ABI_VERSION,
@@ -22,6 +23,8 @@ from .runtime_contract import (
 )
 from .spec_ext import (
     DEFAULT_NATIVE_ROTATION,
+    MXFP4,
+    mx_layout,
     NATIVE_FORMATS,
     PAD_TO,
     require,
@@ -327,6 +330,49 @@ def _slice_along(tensor: torch.Tensor, dim: int, ranges) -> torch.Tensor:
         return tensor[start:end] if dim == 0 else tensor[:, start:end]
     parts = [tensor[s:e] if dim == 0 else tensor[:, s:e] for s, e in ranges]
     return torch.cat(parts, dim=dim)
+
+
+def load_mxl1_shard(param, weight, leaf, kind, dim, ranges, *, slot=None, discard=False):
+    """Keep the validated plane on CPU until the native plan takes its device copy."""
+    from .mxl1 import local_plane
+
+    desc = leaf.stored_tensors[f"{leaf.raw_name}.{kind}"]
+    require(weight.dtype == torch.int16 and list(weight.shape) == desc["shape"]
+            and not weight.is_neg() and weight.is_contiguous(), f"{leaf.name}.{kind} invalid MXL1 storage")
+    if kind == "mxl1_plane":
+        raw = weight.cpu().numpy().tobytes()
+        data = local_plane(raw, leaf.plan, dim, ranges)
+        return None if discard else torch.frombuffer(bytearray(data), dtype=torch.int16)
+    if discard:
+        return None
+    data = _slice_along(weight, dim, [(a//16, b//16) for a, b in ranges])
+    if slot is not None:
+        return slot.copy_(data)
+    return data.to(param.device, copy=True, memory_format=torch.contiguous_format)
+
+
+def load_mx_shard(param, weight, leaf, kind, dim, ranges, *, slot=None, discard=False):
+    """Copy source bytes. A row-parallel projection slices K in both planes."""
+    packed = leaf.quant_format == MXFP4
+    scale = kind == "scale"
+    dtype = torch.float8_e8m0fnu if scale else torch.int8 if packed else torch.float8_e4m3fn
+    desc = leaf.stored_tensors[f"{leaf.raw_name}.{kind}"]
+    require(weight.dtype == dtype and list(weight.shape) == desc["shape"] and not weight.is_neg(),
+            f"{leaf.name}.{kind} invalid MX storage")
+    data = weight.view(torch.uint8)
+    if scale:
+        # dot_scaled converts UE8M0 by shifting the exponent into BF16. Refuse overflow and inexact subnormals.
+        lo, hi = DSV41_NATIVE_CONTRACT["scale_codes"][leaf.quant_format]
+        require(bool(((data >= lo) & (data <= hi)).all()), f"{leaf.name} unsafe UE8M0 exponent")
+    elif not packed:
+        require(not bool(((data & 127) == 127).any()), f"{leaf.name} non-finite E4M3")
+    if discard:
+        return None
+    axis, unit = mx_layout(leaf.quant_format, not dim)[kind]
+    data = _slice_along(data, axis, [(a // unit, b // unit) for a, b in ranges])
+    if slot is None:
+        return data.to(param.device, copy=True, memory_format=torch.contiguous_format)
+    return slot.copy_(data)
 
 
 def load_native_shard(

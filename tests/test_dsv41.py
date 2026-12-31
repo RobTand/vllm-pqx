@@ -10,6 +10,7 @@ import torch
 import _native
 from _checkpoint import configured, ple_table, shard
 from _urtq1 import checkpoint, descriptor, payload, tensors, weight
+from test_universal_mixed_native import _make_fp8_channel, _make_fp8_rotated
 from test_urtq1_runtime import ReferenceLinear
 from vllm_pqx import dsv41, ops, spec
 
@@ -41,6 +42,19 @@ def artifact(root, data=None, leaves=None, *, text=TEXT, config=None, **kwargs):
     data = groups() | fixed() if data is None else data
     leaves = {f"{WO_A}.g{g}": descriptor(rate) for g, rate in enumerate(RATES)} if leaves is None else leaves
     return checkpoint(root, data, leaves, config=dict(model_type="deepseek_v41", text_config=text, tie_word_embeddings=False, **(config or {})), **kwargs)
+
+
+@pytest.mark.parametrize("make,rotated", [(_make_fp8_channel, False), (_make_fp8_rotated, True)])
+def test_the_model_type_alone_refuses_a_rotated_leaf(tmp_path, make, rotated):
+    peer = "layers.0.attn.wq_b"
+    data, meta, _ = make(peer, 128, 128)
+    leaves = {f"{WO_A}.g{g}": descriptor(rate) for g, rate in enumerate(RATES)} | {peer: meta}
+    artifact(tmp_path, groups() | fixed() | data, leaves, tokens=["native_fp8_fp4"])
+    if rotated:
+        with pytest.raises(ValueError, match="no Hadamard transform"):
+            spec.load_and_validate_checkpoint(tmp_path)
+    else:
+        assert not spec.load_and_validate_checkpoint(tmp_path).leaves[peer].plan.is_rotated
 
 
 class GroupedLinear(ReferenceLinear):
@@ -190,13 +204,22 @@ def test_two_engram_tables_and_components(runtime, tmp_path):
         cfg.maybe_update_config(str(root))
 
 
-def test_head_needs_an_explicit_untied_config(tmp_path):  # The artifact names the head lm_head.
-    data = groups() | fixed() | payload("lm_head", 16, 32, 6) | floats("embed.weight", 32, 16)
-    leaves = {f"{WO_A}.g{g}": descriptor(rate) for g, rate in enumerate(RATES)} | {"lm_head": descriptor(6)}
-    spec.load_and_validate_checkpoint(artifact(tmp_path, data, leaves))
+@pytest.mark.parametrize("bf16", [True, False])
+@pytest.mark.parametrize("nested", [True, False])
+@pytest.mark.parametrize("missing", [True, False])
+def test_head_needs_an_explicit_untied_config(tmp_path, bf16, nested, missing):
+    data = groups() | fixed() | floats("embed.weight", 32, 16)
+    data |= floats("lm_head.weight", 32, 16) if bf16 else payload("lm_head", 16, 32, 6)
+    leaves = {f"{WO_A}.g{g}": descriptor(rate) for g, rate in enumerate(RATES)}
+    leaves["lm_head"] = dict(quant_format="bf16") if bf16 else descriptor(6)
     root = artifact(tmp_path, data, leaves)
+    spec.load_and_validate_checkpoint(root)
     cfg = json.loads((root / "config.json").read_text())
-    del cfg["tie_word_embeddings"]
+    scope = cfg["text_config"] if nested else cfg
+    if missing:
+        del scope["tie_word_embeddings"]
+    else:
+        scope["tie_word_embeddings"] = True
     (root / "config.json").write_text(json.dumps(cfg))
     with pytest.raises(ValueError, match="explicitly false"):
         spec.load_and_validate_checkpoint(root)

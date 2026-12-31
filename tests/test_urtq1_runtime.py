@@ -476,7 +476,7 @@ def test_urtq_workspace_isolated_by_stream_and_graph(monkeypatch):
     one.fill_(13)
     state.stream = 2
     two = pool.workspace(x, 64)
-    assert two.numel() == 128
+    assert two.numel() == 64  # The second stream leases only its request.
     two.fill_(29)
     assert one.untyped_storage().data_ptr() != two.untyped_storage().data_ptr()
     state.stream = 1
@@ -486,9 +486,57 @@ def test_urtq_workspace_isolated_by_stream_and_graph(monkeypatch):
     assert graph.numel() == 64  # Graph capture still leases exact need.
     graph.fill_(41)
     assert torch.equal(one, torch.full_like(one, 13)) and torch.equal(two, torch.full_like(two, 29))
-    assert pool.workspace_bytes() == 256
+    assert pool.workspace_bytes() == 128
     with pytest.raises(ValueError, match="reserved bound"):
         pool.workspace(x, 129)
+
+
+def test_workspace_keeps_only_the_owner_and_does_not_pin_oversize(monkeypatch):
+    import weakref
+    from concurrent.futures import ThreadPoolExecutor
+
+    pool = ops.Urtq1WorkspacePool()
+    x = torch.ones(1)
+    pool.reserve(x.device, 128)
+    owner = pool.workspace(x, 64).fill_(13)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        other = worker.submit(pool.workspace, x, 64).result()
+        other.fill_(99)
+    assert other.data_ptr() != owner.data_ptr()
+    big = pool.workspace(x, 512).fill_(17)
+    assert big.numel() == 512
+    assert pool.workspace(x, 64) is owner and torch.all(owner == 13)
+    refs = [weakref.ref(t) for t in (big, other)]
+    del big, other
+    for stream in range(1, 9):
+        monkeypatch.setattr(ops, "stream_id", lambda device: stream)
+        refs.append(weakref.ref(pool.workspace(x, 64)))
+    gc.collect()
+    assert all(ref() is None for ref in refs)
+    assert pool.workspace_bytes() == 128
+
+
+def test_workspace_sizes_short_warmup_and_capture_from_the_actual_call(monkeypatch):
+    state = SimpleNamespace(stream=1, capture=False)
+    monkeypatch.setattr(ops, "stream_id", lambda device: state.stream)
+    monkeypatch.setattr(ops, "_capturing", lambda x: state.capture)
+    pool = ops.Urtq1WorkspacePool()
+    plan = SimpleNamespace(workspace_bytes=lambda m, selected: m * (16 if selected < 0 else selected))
+    x = torch.ones(300, 16)
+    handle = ops._Urtq1Handle(plan, pool, x.device, 16, 16, plan_id="urtq1:scratch", rows=128, selected=16)
+    main = handle.work(x[:1]).fill_(5)
+    assert handle.work(x).numel() == 4800
+    assert handle.work(x[:160]).numel() == 2560
+    assert handle.work(x[:1]) is main
+    state.stream = 2
+    warmup = handle.work(x[:8]).fill_(7)
+    assert warmup.numel() == 128 and handle.work(x[:8], 3).numel() == 24
+    state.capture = True
+    graph = handle.work(x[:8]).fill_(9)
+    assert graph.numel() == 128 and torch.all(warmup == 7) and torch.all(main == 5)
+    assert pool.workspace_bytes() == 2048
+    with pytest.raises(ValueError, match="capture bounds"):
+        handle.work(x)
 
 
 def test_urtq_loader_refuses_invalid_bound_data(runtime, urtq_native, tmp_path):

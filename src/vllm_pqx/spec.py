@@ -12,16 +12,16 @@ from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
 
-from . import ring
+from . import mxl1, ring
 from .delegate import DelegateKey
 from .spec_ext import (
     ALLOWED_HEADER_ALIGNS, ALLOWED_TENSOR_ALIGNS, CODEBOOKS, COMPAT_PQX, COMPAT_PQX_11, DEFAULT_ACTIVATION_BITS,
     DEFAULT_NATIVE_ROTATION, DEFAULT_TRELLIS_ROTATION, FLOAT_DTYPES, FORMAT_VERSION, LEAF_TRELLIS_FORMATS,
-    MAX_METADATA_BYTES, NATIVE_FORMATS, NONE_CODEBOOK, PAD_TO, QUANT_FORMAT_URTQ1, QUANT_METHOD,
+    MAX_METADATA_BYTES, MOE_BOUNDARY_TOKENS, MX_FORMATS, MX_TOKEN, MXFP4, MXL1, MXL1_RATES, MXL1_TOKEN, NATIVE_FORMATS, NONE_CODEBOOK, PAD_TO, QUANT_FORMAT_URTQ1, QUANT_METHOD,
     PROFILES, QUARTER_RATES, QUARTER_SCHEDULES, QUARTER_TOKEN, RESERVED_MUST_UNDERSTAND_TOKENS, RING_CODEBOOK,
     SIDECAR_NGRAM, SUPPORTED_TOKENS, TORCH_TO_WIRE_DTYPE, bpw_to_k4,
     URTQ1_ACTIVATION_FORMATS, URTQ1_ACTIVATION_PRECISION_TOKEN, URTQ1_CODEBOOK, URTQ1_MARKER, URTQ1_WEIGHT,
-    WIRE_WIDTH, extract_leaf_suffix, is_pad_key, native_rotation_tokens, read_header, read_metadata,
+    WIRE_WIDTH, extract_leaf_suffix, is_pad_key, mx_shape, native_rotation_tokens, read_header, read_metadata,
     require, rotation_tokens, split_tensor_key, valid_shape, validate_extended_tokens,
     validate_leaf_activation_precision, validate_native_leaf, validate_pad_tensors, validate_urtq1_leaf,
 )
@@ -48,9 +48,9 @@ SIDECAR_PATH_PATTERN = (
 COMPONENT_PATTERN = r"^[^\s\x00-\x1f\x7f.*?\[\]]+(?:\.[^\s\x00-\x1f\x7f.*?\[\]]+)*$(?!\n)"
 
 _RESERVED_SUFFIXES = frozenset({
-    "weight", "bias", "trellis", "suh", "svh", "su", "sv", "mul1", "signs", "weight_packed",
+    "weight", "scale", "bias", "trellis", "suh", "svh", "su", "sv", "mul1", "signs", "weight_packed",
     "weight_scale", "weight_scale_inv", "input_scale", "input_global_scale", "weight_global_scale",
-    "head_bias", "head_offsets", "head_vocab_sizes", "layer_multipliers", QUANT_FORMAT_URTQ1, URTQ1_WEIGHT,
+    "head_bias", "head_offsets", "head_vocab_sizes", "layer_multipliers", QUANT_FORMAT_URTQ1, URTQ1_WEIGHT, *mxl1.KINDS,
 })
 
 
@@ -165,6 +165,11 @@ class CheckpointSpec:
         require(self.sidecar_spec is None or specs == (self.sidecar_spec,), "sidecar_spec is not the only sidecar")
         self.sidecar_specs, self.sidecar_spec = specs, specs[0] if len(specs) == 1 else None
 
+    def declares_bf16(self, leaf):
+        """An inherited default does not select a projection for PQX execution."""
+        entries = self.raw_qcfg.get("tensor_storage", self.raw_qcfg.get("leaf_overrides", {}))
+        return entries.get(leaf.raw_name, {}).get("quant_format") == "bf16"
+
     def apply_rename_mapper(self, mapper):
         mapped = {}
         new_mapped_keys = {}
@@ -257,7 +262,10 @@ def validate_raw_quant_config(cfg_qcfg, *, supported_tokens=SUPPORTED_TOKENS):
         for key in ("head_bits", "mtp_bits"):
             require(key not in q or type(q[key]) in (int, float) and 1 <= q[key] <= 16, f"invalid {key}")
     required = {"urtq1", "custom_rotation"} if codebook == URTQ1_CODEBOOK else set()
-    require("split_gate_up_k" not in tokens or "urtq1" in tokens, "unsupported split_gate_up_k without urtq1")
+    require("split_gate_up_k" not in tokens or "urtq1" in tokens or MXL1_TOKEN in tokens, "unsupported split_gate_up_k without urtq1")
+    if MXL1_TOKEN in tokens:
+        require("rotation_defaults" not in q and ("custom_rotation" in tokens) == (codebook == URTQ1_CODEBOOK),
+                "invalid MXL1 rotation declaration")
     if "urtq1" in tokens:
         require(q.keys() <= _URTQ1_SUMMARY_KEYS, f"invalid URTQ1 metadata fields {q.keys() - _URTQ1_SUMMARY_KEYS}")
     if "leaf_defaults" in q:
@@ -310,12 +318,17 @@ def _check_declared_rates(q):
     for name, desc in chain(((None, default),), entries.items()):
         if not isinstance(desc, dict):
             raise ValueError(f"invalid {field} entry {name!r}")
+        fmt = desc.get("quant_format", default.get("quant_format"))
+        if fmt == MXL1:
+            require(MXL1_TOKEN in q.get("must_understand", ()), f"{name} undeclared {MXL1_TOKEN}")
+            rate = desc.get("bits_per_weight", default.get("bits_per_weight") if default.get("quant_format") == fmt else None)
+            require(type(rate) in (int, float) and rate in MXL1_RATES, f"{name} invalid MXL1 bits_per_weight")
+            continue
         if "bits_per_weight" not in desc:
             continue
-        fmt = desc.get("quant_format", default.get("quant_format"))
         rate = desc["bits_per_weight"]
         if not v11:
-            require(rate not in QUARTER_RATES, f"{name} invalid bits_per_weight")
+            require(rate not in QUARTER_RATES and rate not in (3.25, 3.75), f"{name} invalid bits_per_weight")
         elif fmt == QUANT_FORMAT_URTQ1:
             found |= bpw_to_k4(rate) in QUARTER_SCHEDULES
         else:
@@ -352,7 +365,8 @@ def _config(root, cfg, supported_tokens, release=None):
             raw = release.read(path.name)
         sidecar_sha256 = hashlib.sha256(raw).hexdigest()
         v11 = summary is not None and summary["compat_profile"] == COMPAT_PQX_11
-        q = validate_raw_quant_config(read_metadata(path, raw, exact_rates=v11), supported_tokens=supported_tokens)
+        exact = v11 or MXL1_TOKEN in (summary or {}).get("must_understand", ())
+        q = validate_raw_quant_config(read_metadata(path, raw, exact_rates=exact), supported_tokens=supported_tokens)
         if summary is not None:
             check_parity(summary, q)
     require(q is not None, "missing quantization_config")
@@ -433,6 +447,15 @@ def _read_shard(path, *, parallel_markers=True, release=None):
                 if not (tensor["dtype"] == "U8" and len(tensor["shape"]) == 1):
                     raise ValueError(f"invalid pad {key}")
                 pads.append((cursor, key, tensor["n_bytes"]))
+            if key.endswith(".mxl1_plane"):
+                require(tensor["dtype"] == "I16" and len(tensor["shape"]) == 1, f"{key} invalid MXL1 plane")
+                size = tensor["n_bytes"]
+                require(size >= 16, f"{key} short MXL1 header")
+                head = _read_at(file, 16, cursor)
+                require(len(head) == 16, f"{key} short MXL1 header")
+                n, k = struct.unpack_from("<II", head, 8)
+                require(size <= mxl1.plane_bytes(k, n, 27, mxl1.blocks(k, n)), f"{key} invalid MXL1 length")
+                tensor["mxl1"] = mxl1.inspect_plane(head + _read_at(file, size-16, cursor+16))
             if key.endswith(".urtq1"):
                 if tensor != _MARKER_DESC:
                     raise ValueError(f"{key} invalid marker descriptor")
@@ -683,6 +706,29 @@ def _leaf(name, meta, q, tensors, sidecars, required, auxiliary, *, defaults=Non
         _ring_metadata(meta, name, "ple", table.k)
         leaf.is_ple_sidecar = True
         leaf.plan = table
+    elif fmt in (*MX_FORMATS, MXL1):
+        allowed = {"quant_format", "logical_shape", "stored_tensors"}
+        if fmt == MXL1:
+            allowed.add("bits_per_weight")
+        require(meta.keys() <= allowed and rot == DEFAULT_NATIVE_ROTATION,
+                f"{name} quant_format {fmt} has invalid fields")
+        require(set(q.get("must_understand", ())) & MOE_BOUNDARY_TOKENS, f"{name} missing DSV4.1 MoE boundary")
+        routed = r"ffn\.experts\.\d+\.w[123]"
+        linear = r"(?:attn\.(?:wq_a|wq_b|wkv|wo_a\.g[0-7]|wo_b)|ffn\.shared_experts\.w[123]|engram\.wkv)"
+        role = f"(?:{routed}|{linear})" if fmt == MXL1 else routed if fmt == MXFP4 else linear
+        require(re.fullmatch(r"layers\.\d+\." + role, name), f"{name} invalid {fmt} role")
+        if fmt == MXL1:
+            leaf.plan = tensors.get(name + ".mxl1_plane", {}).pop("mxl1", None)
+            require(leaf.plan is not None, f"{name} missing MXL1 plane")
+            leaf.plan.check(name, parts, leaf.bits_per_weight)
+            leaf.logical_shape = leaf.plan.k, leaf.plan.n
+            required.add(MXL1_TOKEN)
+        else:
+            leaf.logical_shape = mx_shape(name, fmt, parts)
+            required.add(MX_TOKEN)
+        leaf.in_pad, leaf.out_pad = leaf.logical_shape
+        if "logical_shape" in meta:
+            require(valid_shape(meta["logical_shape"]) and meta["logical_shape"] == list(leaf.logical_shape), f"{name} logical_shape")
     elif fmt in NATIVE_FORMATS:
         layout = (meta.get("scale_strategy"), meta.get("group_size"), meta.get("block_structure"))
         plan = leaf.plan = validate_native_leaf(name, fmt, parts, *layout, rot)
@@ -716,6 +762,7 @@ def _leaf(name, meta, q, tensors, sidecars, required, auxiliary, *, defaults=Non
 
 def _cohorts(leaves, required):
     rates, pairs, cohorts = {}, {}, {}
+    packed, other = {}, set()
     roles = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2", "w1": "w1", "w2": "w2", "w3": "w3"}
     for name, leaf in leaves.items():
         if "experts." not in name:
@@ -726,11 +773,18 @@ def _cohorts(leaves, required):
         group, number, proj = expert.groups()
         require(proj in roles, f"{name} unknown expert projection")
         proj = roles[proj]
-        if leaf.quant_format == QUANT_FORMAT_URTQ1:
+        if leaf.quant_format in (MXFP4, MXL1):
+            packed.setdefault((group, number, leaf.quant_format), set()).add(proj)
+        if leaf.quant_format in (QUANT_FORMAT_URTQ1, MXFP4, MXL1):
             cohorts[name] = (group, proj)
-            rates.setdefault((group, proj), set()).add(leaf.bits_per_weight)
+            rates.setdefault((group, proj), set()).add((leaf.quant_format, leaf.bits_per_weight))
             if proj in ("w1", "w3"):
                 pairs.setdefault((group, int(number)), set()).add(leaf.bits_per_weight)
+        else:
+            other.add(group)
+    for owner, projections in packed.items():
+        require(projections == {"w1", "w3", "w2"}, f"{owner} {owner[2].upper()} needs a complete expert")
+        require(owner[0] not in other and owner[0] not in leaves, f"{owner[0]} {owner[2].upper()} permits only URTQ1 peers or complete MXFP4 and MXL1 experts")
     for values in pairs.values():
         if len(values) > 1:
             required.add("split_gate_up_k")
@@ -748,7 +802,7 @@ def _tied(cfg, hf_config, leaves):
     heads = [s for n, s in leaves.items() if n.rsplit(".", 1)[-1] == "lm_head"]
     if heads and (any(s.quant_format in LEAF_TRELLIS_FORMATS or s.quant_format in NATIVE_FORMATS
                       or s.is_ring_embedding for s in heads) or
-                  any(n.rsplit(".", 1)[-1] == "embed_tokens" for n in leaves)):
+                  any(n.rsplit(".", 1)[-1] in ("embed", "embed_tokens") for n in leaves)):
         require(values[0] is False and (not isinstance(nested, dict) or values[1] is False)
                 and not any(v is True for v in values[2:]),
                 "tie_word_embeddings must be explicitly false with a separate lm_head")
@@ -810,6 +864,12 @@ def load_and_validate_checkpoint(model_dir, hf_config=None, *, supported_tokens=
             "PQX 1.1 requires an effective quarter-rate URTQ1 leaf")
     _cohorts(leaves, required)
     tokens = validate_extended_tokens(q.get("must_understand", []), required, supported_tokens, profile)
+    require((MXL1_TOKEN in tokens) == (MXL1_TOKEN in required), f"{MXL1_TOKEN} requires an MXL1 leaf")
+    require((MX_TOKEN in tokens) == (MX_TOKEN in required), f"{MX_TOKEN} requires a native MX leaf")
+    if tokens & MOE_BOUNDARY_TOKENS or cfg.get("model_type") == "deepseek_v41":
+        # A rotated FP8 peer transforms its input or output in each step. The ring code of an embedding contains H_256.
+        rotated = [n for n, leaf in leaves.items() if leaf.is_ring_embedding or leaf.rotation["kind"] != "none"]
+        require(not rotated, f"a DeepSeek V4.1 artifact permits no Hadamard transform, but these leaves need one: {rotated[:3]}")
     tied = _tied(cfg, hf_config, leaves)
     if release is not None and profile == COMPAT_PQX_11:
         _verify_payloads(release, cfg, locations, tables)

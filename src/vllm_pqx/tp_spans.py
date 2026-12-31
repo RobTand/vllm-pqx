@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from .spec_ext import (
     COMPAT_PQX, COMPAT_PQX_11, DEFAULT_NATIVE_ROTATION, MAX_SAFETENSORS_HEADER_BYTES, NATIVE_FORMATS, PAD_TO,
     QUANT_FORMAT_URTQ1, TILE, URTQ1_SUFFIXES, Urtq1LeafPlanV2, WIRE_WIDTH, _read_header, _tensor_bounds,
-    require, split_tensor_key, validate_native_leaf, validate_urtq1_leaf,
+    MX_FORMATS, MXL1, mx_layout, mx_shape, require, split_tensor_key, validate_native_leaf, validate_urtq1_leaf,
 )
 
 
@@ -178,12 +178,12 @@ def _ranges(shape, itemsize, axis, unit, segments):
 
 def plan_leaf_spans(leaf, header, header_len, *, axis="replicated", offset=None, width=None,
                     tp_rank=None, tp_size=None, segments=None) -> tuple[ByteSpan, ...]:
-    """Plan absolute byte reads for a URTQ1 or native FP8 leaf."""
+    """Plan absolute byte reads for a URTQ1, native FP8 or DSV4.1 MX leaf."""
     require(isinstance(header, dict) and type(header_len) is int and
             0 < header_len <= MAX_SAFETENSORS_HEADER_BYTES, "invalid header or header length")
     require(axis in ("row", "col", "replicated"), f"invalid axis {axis}")
     prefix, fmt = leaf.raw_name or leaf.name, leaf.quant_format
-    native, urtq1 = fmt in NATIVE_FORMATS, fmt == QUANT_FORMAT_URTQ1
+    native, urtq1 = fmt in NATIVE_FORMATS + MX_FORMATS + (MXL1,), fmt == QUANT_FORMAT_URTQ1
     require(not leaf.is_ring_embedding, f"{prefix} unsupported ring embedding")
     require(native or urtq1, f"{prefix} unsupported quant_format {fmt}")
     keys = leaf.stored_tensors
@@ -209,6 +209,21 @@ def plan_leaf_spans(leaf, header, header_len, *, axis="replicated", offset=None,
     if urtq1:
         dim, align, layout = _urtq1(leaf, parts, row)
         rotation = leaf.rotation
+    elif fmt == MXL1:
+        leaf.plan.check(prefix, parts, leaf.bits_per_weight)
+        rotation = leaf.rotation
+        require(rotation == DEFAULT_NATIVE_ROTATION and leaf.logical_shape == (leaf.plan.k, leaf.plan.n),
+                f"{prefix} invalid MXL1 layout")
+        routed = ".experts." in leaf.name
+        require(not routed or leaf.plan.n % 32 == 0, f"{prefix} invalid MXL1 routed width")
+        dim, align = (leaf.plan.k, 32) if row else (leaf.plan.n, 32 if routed else 16)
+        layout = {"mxl1_trellis": (int(not row), 16)}
+    elif fmt in MX_FORMATS:
+        k, n = mx_shape(prefix, fmt, parts)
+        rotation = leaf.rotation
+        require(rotation == DEFAULT_NATIVE_ROTATION and leaf.logical_shape == (k, n), f"{prefix} invalid {fmt} layout")
+        dim, align = (k if row else n), 32
+        layout = mx_layout(fmt, row)
     else:
         rotation = DEFAULT_NATIVE_ROTATION | leaf.rotation
         dim, align, layout = _native(leaf, parts, row, rotation)

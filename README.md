@@ -56,9 +56,10 @@ The checkpoint declares `quant_method: "pqx"`, so no `--quantization` option is 
 - One MoE layer can mix URTQ, native FP8 and BF16 experts. The layers of a model share
   one workspace. CUDA/HIP graph capture cannot hold the prefill of native experts or
   an expert that has different formats in its roles.
-- PQX v1.0 has no FP4 or MX weight format. NVFP4 (`nvfp4`) and `iu4` are activation
-  formats of URTQ prefill.
-- Rotated native layers apply the Hadamard transforms on the specified sides.
+- The optional `dsv41_native_mx_v1` capability admits the DeepSeek V4.1 source weights below.
+  NVFP4 (`nvfp4`) and `iu4` are activation formats of URTQ prefill.
+- Rotated native layers apply the Hadamard transforms on the specified sides. A DeepSeek V4.1 artifact
+  permits no such layer and no ring-coded token embedding, because both need a transform in each step.
 - Token embeddings support ring quantization. The reader validates n-gram (PLE)
   sidecars (`pqx_ngram_trellis`, with wire-reader compatibility for existing
   `exl3_ngram_trellis` sidecar files). `vllm_pqx:register` binds sidecars automatically for
@@ -160,7 +161,7 @@ Expandable segments reduce CUDA allocator fragmentation on unified memory.
 At 128K, PyTorch held 3.14 GB with this setting and 18.00 GB by default, excluding the KV cache.
 
 - The artifact uses the names of the released checkpoint, with `lm_head` for the head, `wo_a.g0` to `wo_a.g7` for the grouped
-  projection and `ffn.gate.e_score_correction_bias` for the router bias. `lm_head` is a URTQ leaf, and its logits are FP32.
+  projection and `ffn.gate.e_score_correction_bias` for the router bias. The untied URTQ or BF16 head returns FP32 logits.
 - The two Engram tables stay in files of the release: a ring sidecar in `ngram_sidecars`, or `engram/L<layer>.safetensors`
   with the planes of the source checkpoint. `SHA256SUMS` must list them. `PQX_ENGRAM_MODE` selects `nvme` (default) or
   `rdma`, and `PQX_NVME_ROOT` or `PQX_RDMA_ROOT` can name another copy of the release. The tables are never resident.
@@ -170,11 +171,45 @@ At 128K, PyTorch held 3.14 GB with this setting and 18.00 GB by default, excludi
 - On unified memory, `--gpu-memory-utilization` below 1.0 is required, because vLLM's KV cache can grow to all of the memory.
   `--kv-cache-memory-bytes` also sets a fixed size for the KV cache.
 - `must_understand` names the function of the routed experts. `moe_reference_boundaries` is the reference model. It runs on
-  one rank, with pipeline parallelism, and with `--enable-expert-parallel`. It is refused when tensor parallelism splits an
+  one rank, with pipeline parallelism, and with expert parallelism for URTQ-only experts. It is refused when tensor parallelism splits an
   expert. `moe_tp_fp32_partial` is another function, without a cast of each expert output, and also runs with split experts.
 - ROCm has no adapter for this model, so the class refuses a PQX release there.
 
 `tests/check_stock_vllm.py` loads and runs the class on the real vLLM on a CPU, with one rank, PP2, EP2 and TP2.
+
+### DeepSeek V4.1 source weights on SM121
+
+This experimental path needs GPU parity and performance checks before production use.
+For MX weights, add `dsv41_native_mx_v1` to `must_understand` and keep one MoE boundary.
+Use the following `quant_format` values. Each shape uses the local output width N and input width K.
+The full checkpoint uses the full widths. Both MX dimensions must be multiples of 32 before and after a split.
+
+| Format | `.weight` | `.scale` | Roles |
+| --- | --- | --- | --- |
+| `mxfp4` | I8 [N, K/2], low nibble first | F8_E8M0 [N, K/32] | All three projections of one routed expert |
+| `mxfp8_32x32` | F8_E4M3 [N, K] | F8_E8M0 [N/32, K/32] | Attention, each `wo_a.g0` to `wo_a.g7`, shared experts, `engram.wkv` |
+| `bf16` | BF16 [N, K] | None | Dense and grouped projections, shared experts, untied head |
+
+The MX loader keeps the source bytes. It rejects NaNs, bias, rotation and unsafe scale codes.
+See `DSV41_NATIVE_CONTRACT` in `vllm_pqx.runtime_contract` for the scale ranges and byte functions.
+Triton expands each tile for BF16 multiplication with FP32 accumulation. Activations use BF16.
+Lossless weight storage does not imply identical logits to a model with quantized activations.
+Mixed URTQ and MXFP4 experts need `per_expert_mixed_k`. The layer applies the route weight before
+the BF16 input to the down projection and sums the terms in global expert ID order.
+MXFP4 requires EP=1. A rank-local sum before an expert-parallel reduction changes this order.
+Each pass handles at most 2,048 tokens. The mixed URTQ plan reserves one row per top-k slot in a pass.
+PQX serves a BF16 head and BF16 shared experts, because the model adds or returns their output in FP32.
+Declare `quant_format: bf16` on each of these leaves. A default alone leaves them with vLLM.
+Every other dense BF16 projection, such as `attn.wq_b` and `engram.wkv`, stays with vLLM with or without a declaration.
+PQX always serves the grouped `wo_a`.
+
+### DeepSeek V4.1 MXL1 on SM121
+
+Add `dsv41_mxl1_v1` for unrotated MXFP4 lattice weights. Each projection has an I16 trellis
+and a plane with E8M0 selectors, exceptions and one FP32 stretch per exponent.
+Use 2.5, 3, 3.25, 3.5 or 3.75 bpw. The frozen extension has no 2.75 bpw kernel.
+Use EP=1. For routed MXL1 use eager execution or disable CUDA graphs.
+See the [MXL1 contract](docs/PACT_MXL1.md) for TP, memory and serving limits.
 
 ## Stacked linear layers
 

@@ -16,10 +16,11 @@ The PQX v1.0 formats are:
 
 - **`urtq1`** (§5.2) — a cubic trellis codec with fourteen rates from 1 to 8 bits per weight.
 - **`fp8_e4m3`** (§5.4) — native FP8 E4M3 with channel or `128×128` block scales, with optional Hadamard rotation.
+- **`mxfp4` / `mxfp8_32x32`** — optional DeepSeek V4.1 source weights with UE8M0 scales.
 - **`bf16` / `fp16`** — unquantized native passthrough.
 - **`mul1_ring`** (§5.1, §5.3) — ring-coded token embeddings and n-gram (PLE) sidecar tables.
 
-PQX v1.0 has no FP4 or MX weight format. `nvfp4` and `iu4` are runtime activation formats for URTQ1 prefill.
+`nvfp4` and `iu4` are runtime activation formats for URTQ1 prefill.
 
 PQX v1.0 uses a single profile: **`"pqx-1.0"`** (`quant_method: "pqx"`, `format_version: "1.0"`), with the fail-closed `must_understand` capability registry and **`.ext.trellis`** / **`.ext.weight`** suffix isolation so generic loaders cannot misread quantized payloads as plain tensors.
 
@@ -190,7 +191,8 @@ Every compliant PQX reader **MUST** perform a `must_understand` preflight **befo
 | `"urtq1"` | Any leaf has `quant_format: "urtq1"`. See §5.2 for rates, storage, and required tokens. |
 | `"custom_rotation"` | Any leaf's effective `rotation` differs from its group default (`DEFAULT_TRELLIS_ROT` for trellis, including every `urtq1` leaf whose `kind` is `"none"`; `DEFAULT_NATIVE_ROT` for native). |
 | `"bf16_scales"` | Any leaf sets `scale_dtype == "bf16"` or stores `su`/`sv`/`suh`/`svh` in `BF16`. |
-| `"native_fp8_fp4"` | Any leaf has `quant_format: "fp8_e4m3"`. The token keeps its published name; v1.0 has no FP4 or MX weight format. |
+| `"native_fp8_fp4"` | Any leaf has `quant_format: "fp8_e4m3"`. |
+| `"dsv41_native_mx_v1"` | An effective leaf uses `mxfp4` or `mxfp8_32x32`. This token requires exactly one MoE boundary token. |
 | `"moe_reference_boundaries"` | Routed experts keep the BF16 boundaries of the reference model. The input, gate and up outputs are BF16. The down role reads `BF16(w * (silu(min(gate, 10)) * clamp(up, -10, 10)))`, and `w` is not applied again. Each **complete** expert output is cast to BF16. The outputs of a token are added in FP32 in the order of the expert IDs, then the BF16 output of the shared expert is added, and the sum is cast to BF16 one time. A reader **MUST** refuse this token when a rank holds only a part of an expert. |
 | `"moe_tp_fp32_partial"` | Another function than `"moe_reference_boundaries"`, for experts that are split over tensor-parallel ranks. The down role reads the same BF16 input. No expert output is cast to BF16: all partial sums, also of the shared expert, stay in FP32 through one all-reduce, and the sum is cast to BF16 one time. A checkpoint **MUST NOT** declare both tokens, and a reader **MUST NOT** use one for the other. |
 | `"per_expert_mixed_k"` | Experts in any MoE `(layer, projection)` cohort do not all share the same `bits_per_weight`. |
@@ -261,11 +263,15 @@ When strict per-tensor `tensor_align_bytes` alignment (default `header_align_byt
 |---|---|---|---|
 | `urtq1` | 1 to 7 bpw in half steps, and 8 bpw (§5.2) | `.ext.trellis` `I16` `[K/16, N/16, 8*k2]`, `.urtq1` `I32` `[]`, `.su` `F16`\|`BF16` `[K]`, `.sv` `F16`\|`BF16` `[N]`, optional `.bias` | Cubic codebook and 16-aligned dimensions (§5.2). |
 | `fp8_e4m3` | 8 bpw | `.weight` *(or **`.ext.weight`** if rotated)* `F8_E4M3` `[out_f, in_f]`; **channel:** `.weight_scale` `F32` `[out_f, 1]`; **block (`128×128`):** **`.weight_scale_inv` ONLY** `F32` `[ceil(out_f/128), ceil(in_f/128)]`; opt `.bias` | **MULTIPLY:** `w = w_fp8 * scale` (§5.4). `.weight_scale` is **FORBIDDEN** for block scales. Set `scale_strategy`: `"channel"` or `"block"` (+ `block_structure: [128, 128]`). |
+| `mxfp4` | 4.25 bpw | `.weight` I8 [out_f, in_f/2] and `.scale` F8_E8M0 [out_f, in_f/32] | Use the low E2M1 nibble first. Multiply each group of 32 by its scale. |
+| `mxfp8_32x32` | 8.0078125 bpw | `.weight` F8_E4M3 [out_f, in_f] and `.scale` F8_E8M0 [out_f/32, in_f/32] | Multiply each 32 by 32 block by its scale. |
 | `fp16` / `bf16` *(or omitted)* | 16 bpw *(or 32 bpw for retained `F32` norms/routers)* | `.weight` `F16`\|`BF16`\|`F32` `[out_f, in_f]` *(or `[d]`, etc.)*, optional `.bias` / `.e_score_correction_bias` / standalone `.expert_bias` | Unquantized native passthrough with no scale tensor. Omit `quant_format` for retained `F32` tensors. |
 | `mul1_ring` *(embed)* | `K ∈ {1..8}` int | `.trellis` `I16` `[vocab, G * (1 + 16 * K)]` where `G = ceil(H / 256)`; `.signs` `F16` `[G, 256]` | Per 256-dim group `g`: first `I16` is the `F16` group scale; `group = signs[g] * H_256(ring_decode(states) * scale)`. |
 | `mul1_ring` *(PLE / n-gram)* | `K ∈ {1..8}` int; `0 < dim <= 256`, `dim % 16 == 0` | `.trellis` *(or physically adjacent `.shard_N.trellis`)* `I16` `[rows, 1 + dim * K / 16]`; `.head_bias` `F16` `[H_n, dim]`; `.head_offsets` `I64` `[H_n]`; `.head_vocab_sizes` `I64` `[H_n]`; `.layer_multipliers` `I64` `[L_n]` | Stored in n-gram sidecar(s) (§2.1; selected by `.trellis` suffix — plain `BF16` PLE uses `.weight`). Word 0 of each row is the `F16` row scale. Sidecar `__metadata__` (§5.3). |
 
 *Note on optional rotation of native leaves:* When a native `fp8_e4m3` leaf includes `rotation != DEFAULT_NATIVE_ROT`, it **MUST** use `.ext.weight`, enforce `in_f % block_size == 0` with `.suh` (`[in_f]`, `F16`\|`BF16`) iff `sides ∈ {"in_only", "in_out"}`, enforce `out_f % block_size == 0` with `.svh` (`[out_f]`, `F16`\|`BF16`) iff `sides ∈ {"out_only", "in_out"}`, and declare `"custom_rotation"` (plus `"bf16_scales"` if `BF16`) in `must_understand` (§6.2).
+
+*Note on DeepSeek V4.1:* A checkpoint that declares `"moe_reference_boundaries"` or `"moe_tp_fp32_partial"` **MUST NOT** contain a leaf with an effective `rotation.kind` other than `"none"` or a `mul1_ring` token embedding, and a reader **MUST** refuse it. Both need a Hadamard transform in each serving step.
 
 ### 5.2 URTQ1 Cubic Trellis
 
@@ -415,6 +421,15 @@ Advisory per-leaf (or top-level default) object inside `quantization_config.json
   - Mixed `K` across experts in a `(layer, projection)` cohort requires `"per_expert_mixed_k"`.
   - `K_gate != K_up` within any gated URTQ1 expert requires `"split_gate_up_k"`.
   - One MoE layer can mix `urtq1`, `fp8_e4m3`, and `bf16` experts.
+  - With `dsv41_native_mx_v1`, an MXFP4 expert MUST own all of `w1`, `w3` and `w2`.
+    Each other routed expert in the layer MUST use MXFP4 or URTQ1. A mix requires `per_expert_mixed_k`.
+    The SM121 reader MUST refuse EP greater than one for MXFP4. Each rank must have all expert IDs
+    to sum the terms in ID order. Tensor splits still require `moe_tp_fp32_partial`.
+    MXFP8 accepts attention `wq_a`, `wq_b`, `wkv`, `wo_a.g0` through `wo_a.g7`, `wo_b`,
+    shared expert projections and `engram.wkv`. Use whole 32-element blocks on both axes.
+    MX metadata permits only `quant_format`, optional `logical_shape` and `stored_tensors`.
+    BF16 inputs are required. The reader rejects non-finite values. The SM121 implementation
+    accepts exponent bytes 1 through 252 for MXFP4 and 3 through 246 for MXFP8.
 - **Offload & parallelism safety:**
   - Expert-parallel (EP) placement **SHOULD** balance memory by exact summed tensor bytes per expert.
   - Tensor-parallel (TP) splits must preserve 16-element alignment for URTQ1 and 128-element alignment for rotated/block-FP8 axes.

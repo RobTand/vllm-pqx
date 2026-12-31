@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import Literal, get_args
 
-from .spec_ext import NATIVE_FORMATS, QUANT_FORMAT_URTQ1, TORCH_TO_WIRE_DTYPE, require
+from .spec_ext import MXFP8, MXL1, NATIVE_FORMATS, QUANT_FORMAT_URTQ1, TORCH_TO_WIRE_DTYPE, require
 from .tp_spans import validate_shard_groups
 
 PartitionMode = Literal["column", "kv", "replicated", "row"]
@@ -63,14 +63,12 @@ def stack_planes(layer, index, leaf, activation):
 
 def urtq1_stack_leaves(leaves):
     """Normalize stacked leaves when URTQ1 or native 8-bit formats participate in the projection."""
-    if not any(leaf.quant_format == QUANT_FORMAT_URTQ1 or leaf.quant_format in NATIVE_FORMATS for leaf in leaves):
-        return leaves
     # The partition planner needs each plain BF16 and native slot's exact physical dimensions.
     from dataclasses import replace
 
     result = []
     for leaf in leaves:
-        if leaf.quant_format == QUANT_FORMAT_URTQ1:
+        if leaf.quant_format in (QUANT_FORMAT_URTQ1, MXL1, MXFP8):
             result.append(leaf)
         elif leaf.quant_format in NATIVE_FORMATS:
             require(leaf.plan is not None, f"{leaf.name} missing validated native leaf plan")

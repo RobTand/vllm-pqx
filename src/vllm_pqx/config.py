@@ -18,7 +18,7 @@ from vllm.model_executor.layers import linear
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 
-from . import ops, ring
+from . import mxl1, ops, ring
 from ._runtime import require_abi2
 from .delegate import NativeDelegationRegistry, _stock_config, declared_activation_bits
 from .grouped_linear import PqxGroupedLinearMethod, group_leaves, is_grouped_linear
@@ -29,7 +29,7 @@ from .tiering import (EMBED_MODE_ENV, NVME_ROOT_ENV, EmbedPlacementDecision, det
                       parse_embed_mode, select_embed_placement, storage_of)
 from .spec import (component_names, in_component, load_and_validate_checkpoint, mapped_tensor_key,
                    register_auxiliary_group, validate_raw_quant_config)
-from .spec_ext import (URTQ1_WEIGHT, DEFAULT_ACTIVATION_BITS, LEAF_TRELLIS_FORMATS, MOE_BOUNDARY_TOKENS, NATIVE_FORMATS,
+from .spec_ext import (URTQ1_WEIGHT, DEFAULT_ACTIVATION_BITS, LEAF_TRELLIS_FORMATS, MOE_BOUNDARY_TOKENS, MX_FORMATS, MXFP4, MXFP8, MXL1, NATIVE_FORMATS,
                        PAD_TENSOR_PREFIXES, PLE_SIDECAR_OWNER, QUANT_FORMAT_URTQ1, QUANT_METHOD, TORCH_TO_WIRE_DTYPE,
                        extract_leaf_suffix, is_pad_key, require, split_tensor_key)
 from .stacked_linear import urtq1_stack_leaves, lookup_stacked_linear
@@ -434,6 +434,7 @@ class PqxConfig(QuantizationConfig):
         # write for every key that is not remote, discarded or excluded.
         self.written_keys = {}  # key -> (destination, shard): bytes that stay on this rank, whole or as its slice
         self.held_elements = {}  # key -> how many elements of it stay here, 0 for a marker
+        self._mxl1_splits = {}
         self.discarded_keys = {}  # key -> destination: checked here and dropped, because another tensor rank keeps it
         self._expected_discards = set()
         self._remote_keys = {}  # key -> who keeps it: another pipeline stage or expert rank. This rank never writes it.
@@ -791,7 +792,8 @@ class PqxConfig(QuantizationConfig):
         return math.prod(self._raw_leaves[split_tensor_key(raw_key)[0]].stored_tensors[raw_key]["shape"])
 
     def rank_ledger(self):
-        """raw key -> (what this rank does with it, elements that it keeps, elements stored). ledger.reconcile compares ranks."""
+        """Each entry gives the action, kept and stored counts. A split MXL1 plane appends the K, N, span and exceptions of its
+        slice, then q, then the K, N, span and exceptions of the validated source."""
         out = {}
         for key in self._require_checkpoint().physical_non_pad_keys:
             held = self.held_elements.get(key, 0)
@@ -799,7 +801,7 @@ class PqxConfig(QuantizationConfig):
             how = ("excluded" if key in self._excluded_keys else "remote" if key in self._remote_keys else
                    "discarded" if key in self.discarded_keys else "missing" if key not in self.written_keys else
                    "external" if external or key in self._streamed_keys else "held")
-            out[key] = how, held, self._elements(key)
+            out[key] = (how, held, self._elements(key), *self._mxl1_splits.get(key, ()))
         return out
 
     def _record_shard(self, leaf, kind, destination, shard_id=None, *, held=None, discard=False):
@@ -813,6 +815,8 @@ class PqxConfig(QuantizationConfig):
         raw = f"{leaf.raw_name}.{suffix}"
         if raw in leaf.stored_tensors:
             self.record_write(raw, destination, shard_id, held=0 if held is None else held.numel(), discard=discard)
+            if kind == "mxl1_plane" and held is not None:
+                self._mxl1_splits[raw] = mxl1.split_inventory(held.numpy(), leaf.plan, leaf.bits_per_weight)
 
     def _require_checkpoint(self):
         require(self.checkpoint is not None,
@@ -905,7 +909,7 @@ class PqxConfig(QuantizationConfig):
             missing = [n for n, leaf in leaves.items()
                        if n not in self._claimed_leaves and n not in self._excluded_leaves
                        and n not in bindings and n not in self._stage_leaves
-                       and (leaf.quant_format in LEAF_TRELLIS_FORMATS or leaf.quant_format in NATIVE_FORMATS
+                       and (leaf.quant_format in LEAF_TRELLIS_FORMATS or leaf.quant_format in NATIVE_FORMATS + MX_FORMATS + (MXL1,)
                             or leaf.is_ring_embedding)
                        and not (leaf.stored_tensors and leaf.stored_tensors.keys() <= declared)]
             require(not missing, f"unclaimed checkpoint leaves {missing}")
@@ -1003,7 +1007,7 @@ class PqxConfig(QuantizationConfig):
                 if self._is_stripped_excluded(prefix):
                     return None
                 raise ValueError(f"{prefix} missing checkpoint embedding leaf")
-            if leaf.quant_format in LEAF_TRELLIS_FORMATS or leaf.quant_format in NATIVE_FORMATS:
+            if leaf.quant_format in LEAF_TRELLIS_FORMATS or leaf.quant_format in NATIVE_FORMATS + MX_FORMATS + (MXL1,):
                 raise NotImplementedError(f"{prefix} unsupported quantized input embedding")
             embed_mode = parse_embed_mode(os.environ.get(EMBED_MODE_ENV))
             if leaf.is_ring_embedding:
@@ -1098,7 +1102,15 @@ class PqxConfig(QuantizationConfig):
         trellis = [s for s in components if s.quant_format in LEAF_TRELLIS_FORMATS]
         if head and self._tied and (trellis or native):
             raise ValueError("quantized lm_head requires tie_word_embeddings=false")
-        if native:
+        # A compact URTQ1 release must name bf16 on each plain leaf. Own only the ones whose output the model reads in FP32.
+        if any(s.quant_format in (MXL1, MXFP8) for s in components) or (
+                self.joins_moe_fp32 and (head or ".shared_experts." in prefix)
+                and all(self.checkpoint.declares_bf16(s) for s in components)):
+            require(not self._tied or not head, "a native output head must be untied")
+            require(not native and all(s.activation_bits == 16 and s.activation_format in (None, "bf16") for s in components
+                                       if s.quant_format != QUANT_FORMAT_URTQ1), f"{prefix} needs BF16 activations")
+            method = PqxLinearMethod(urtq1_stack_leaves(components), is_lm_head=head, prefix=prefix, config=self, **(stacked or {}))
+        elif native:
             if len(components) == 1 and stacked is None:
                 s = native[0]
                 d, n = s.plan.in_features, s.plan.out_features
@@ -1152,10 +1164,10 @@ class PqxConfig(QuantizationConfig):
         if any(s.is_ring_embedding for s in group.values()):
             raise NotImplementedError(f"{prefix} ring embedding cannot serve an expert")
         has_native = any(s.quant_format in NATIVE_FORMATS for s in group.values())
-        quantized = {s.quant_format in LEAF_TRELLIS_FORMATS for s in group.values()}
+        quantized = {s.quant_format in (QUANT_FORMAT_URTQ1, MXFP4, MXL1) for s in group.values()}
         boundary = self.checkpoint.must_understand & MOE_BOUNDARY_TOKENS
         require(not boundary or not has_native and quantized == {True},
-                f"{prefix} {sorted(boundary)}: only URTQ1 experts have these BF16 boundaries, and this group has other formats")
+                f"{prefix} {sorted(boundary)}: apart from MXFP4 and MXL1, only URTQ1 experts have these BF16 boundaries")
         if has_native or len(quantized) > 1:
             from .moe_mixed import PqxMixedMoEMethod
             method = PqxMixedMoEMethod(layer.moe_config, group, prefix=prefix, config=self)

@@ -18,7 +18,8 @@ from .dsv41 import Steps, TieredTable, step_state, tiered_engram
 from .dsv41_tables import FileRowSource, UvaEngramRowSource, open_tables, table_specs
 from .release import LOAD_FORMAT, RELEASE_ENV, VerifiedFile
 from .row_tables import OpenTable, table_source
-from .spec_ext import LEAF_TRELLIS_FORMATS, MOE_BOUNDARY_TOKENS, MOE_REFERENCE_TOKEN, require, split_tensor_key
+from .runtime_contract import require_mx_ep
+from .spec_ext import LEAF_TRELLIS_FORMATS, MOE_BOUNDARY_TOKENS, MOE_REFERENCE_TOKEN, MX_FORMATS, MXFP4, MXFP8, MXL1, require, split_tensor_key
 from .tiering import (EMBED_MODE_ENV, ENGRAM_MODE_ENV, _pinned_alloc_bytes, detect_host_topology,
                       parse_embed_mode, parse_engram_mode, run_all)
 from .uva_gather import EngramUvaPolicy, require_discrete_uva_capability
@@ -65,7 +66,7 @@ def names_mapper():
 
 
 def check_engine(vllm_config, topology):
-    """Refuse an engine that cannot serve the release, before a weight is read. A load takes minutes."""
+    """Check the engine after checkpoint validation and before model construction and device binding."""
     from .config import host_steps_can_run
 
     model, parallel, cache_config = vllm_config.model_config, vllm_config.parallel_config, vllm_config.cache_config
@@ -73,6 +74,19 @@ def check_engine(vllm_config, topology):
             f"vLLM keys the Engram, KV and graph settings of DeepSeek V4.1 on its architecture name: config.json must have [{ARCHITECTURE!r}]")
     require(vllm_config.quant_config.release is not None and vllm_config.load_config.load_format == LOAD_FORMAT,
             f"DeepSeek V4.1 serves a pinned release: set {RELEASE_ENV} and --load-format {LOAD_FORMAT}")
+    formats = {leaf.quant_format for leaf in vllm_config.quant_config.checkpoint.leaves.values()}
+    if (MXFP4 in formats or MXL1 in formats) and parallel.enable_expert_parallel:
+        require_mx_ep(parallel.tensor_parallel_size * parallel.data_parallel_size)
+    if MXL1 in formats:
+        from .ops import require_mxl1
+        require_mxl1(torch.get_default_device())
+        if any(s.quant_format == MXL1 and ".experts." in s.name for s in vllm_config.quant_config.checkpoint.leaves.values()):
+            mode = vllm_config.compilation_config.cudagraph_mode
+            require(model.enforce_eager or mode is None or mode.name == "NONE",
+                    "MXL1 expert grouping requires --enforce-eager or cudagraph_mode NONE")
+    if not formats.isdisjoint(MX_FORMATS):
+        device = torch.get_default_device()
+        require(device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 1), "DSV4.1 MX requires SM121")
     require(model.multimodal_config is None or model.multimodal_config.get_limit_per_prompt("image") == 0,
             "a PQX DeepSeek V4.1 artifact holds the text model only; pass --language-model-only")
     use_uva = EngramUvaPolicy.from_env().mode == "pinned_host_uva"
@@ -263,8 +277,8 @@ def _fp32_output(layer, name):
     from .linear import PqxLinearMethod
 
     method = layer.quant_method
-    require(isinstance(method, PqxLinearMethod) and all(s.quant_format in LEAF_TRELLIS_FORMATS for s in method.leaf_specs),
-            f"{name} must be a URTQ1 leaf: its output is needed in FP32")
+    require(isinstance(method, PqxLinearMethod) and all(s.quant_format in ("urtq1", "bf16", MXFP8, MXL1) for s in method.leaf_specs),
+            f"{name} requires a projection with FP32 output")
     method.out_fp32 = True
 
 
@@ -338,7 +352,9 @@ class _PqxDeepseekV41:
         text = self.language_model
         if isinstance(text.lm_head, self._model_module.PPMissingLayer):
             return
-        if self._pqx_config.checkpoint.leaves["language_model.lm_head"].quant_format in LEAF_TRELLIS_FORMATS:
+        ck = self._pqx_config.checkpoint
+        head = ck.leaves["language_model.lm_head"]
+        if head.quant_format == "urtq1" or ck.declares_bf16(head):
             _fp32_output(text.lm_head, "lm_head")
             text.logits_processor.head_dtype = None  # The head method returns FP32 by itself.
         else:
@@ -368,7 +384,7 @@ class _PqxDeepseekV41:
                 if key in cfg.checkpoint.pad_tensors or leaf is not None and (leaf.name in cfg.excluded_leaves or key in cfg._remote_keys):
                     continue
                 require(leaf is not None and key in leaf.stored_tensors, f"unexpected tensor {key}")
-                if leaf.quant_format not in LEAF_TRELLIS_FORMATS:
+                if leaf.quant_format not in LEAF_TRELLIS_FORMATS and leaf.quant_format not in (*MX_FORMATS, MXL1):
                     name, shard = leaf.name + key[len(leaf.raw_name):], None
                     for part, (stack, index) in STACKED.items():
                         if part in name and name not in targets:
@@ -380,6 +396,8 @@ class _PqxDeepseekV41:
 
         loaded = super().load_weights(cfg.get_checkpoint_weight_mapper().apply(active()))
         for key, (name, shard) in raw.items():
+            if key in cfg.written_keys or key in cfg.discarded_keys:
+                continue
             require(name in loaded and name in targets, f"{key} was not loaded into {name}")
             shared = sum(cfg._elements(k) for k, (n, _) in raw.items() if n == name)
             cfg.record_write(key, name, shard, held=targets[name].numel() * cfg._elements(key) // shared)

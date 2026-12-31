@@ -123,6 +123,7 @@
       "allOf": [
         { "$ref": "#/$defs/quantizationConfigBase/allOf/0" },
         { "$ref": "#/$defs/quantizationConfigBase/allOf/2" },
+        { "$ref": "#/$defs/mxConfig" },
         {
           "properties": {
             "must_understand": {
@@ -184,6 +185,8 @@
         "custom_rotation",
         "bf16_scales",
         "native_fp8_fp4",
+        "dsv41_native_mx_v1",
+        "dsv41_mxl1_v1",
         "pad_tensors",
         "per_leaf_activation_precision",
         "per_leaf_activation_precision_v2"
@@ -208,10 +211,10 @@
     "anyDtype": {
       "type": "string",
       "enum": [
-        "I8", "U8", "I16", "I32", "I64", "F16", "BF16", "F32", "F8_E4M3", "F8_E5M2",
+        "I8", "U8", "I16", "I32", "I64", "F16", "BF16", "F32", "F8_E4M3", "F8_E5M2", "F8_E8M0",
         "torch.int8", "torch.uint8", "torch.int16", "torch.int32", "torch.int64",
         "torch.float16", "torch.bfloat16", "torch.float32",
-        "torch.float8_e4m3fn", "torch.float8_e5m2"
+        "torch.float8_e4m3fn", "torch.float8_e5m2", "torch.float8_e8m0fnu"
       ]
     },
     "storedTensor": {
@@ -563,14 +566,137 @@
       }
     },
     "quantFormat": {
-      "enum": ["urtq1", "fp8_e4m3", "fp16", "bf16", "mul1_ring"]
+      "enum": ["urtq1", "fp8_e4m3", "mxl1", "mxfp4", "mxfp8_32x32", "fp16", "bf16", "mul1_ring"]
+    },
+    "isMx": {
+      "properties": { "quant_format": { "enum": ["mxfp4", "mxfp8_32x32"] } },
+      "required": ["quant_format"]
+    },
+    "mxFields": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "quant_format": {},
+        "logical_shape": { "$ref": "#/$defs/logicalShape" },
+        "stored_tensors": {
+          "type": "object", "minProperties": 2, "maxProperties": 2,
+          "propertyNames": { "pattern": "\\.(weight|scale)$" },
+          "additionalProperties": { "$ref": "#/$defs/storedTensor" }
+        }
+      }
+    },
+    "isMxl1": {
+      "required": ["quant_format"], "properties": { "quant_format": { "const": "mxl1" } }
+    },
+    "mxl1Fields": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "quant_format": { "const": "mxl1" },
+        "bits_per_weight": { "enum": [2.5, 3, 3.25, 3.5, 3.75] },
+        "logical_shape": {
+          "$ref": "#/$defs/logicalShape",
+          "prefixItems": [{ "multipleOf": 32 }, { "multipleOf": 16 }]
+        },
+        "stored_tensors": {
+          "type": "object", "minProperties": 2, "maxProperties": 2, "additionalProperties": false,
+          "allOf": [
+            { "not": { "propertyNames": { "pattern": "\\.mxl1_trellis$" } } },
+            { "not": { "propertyNames": { "pattern": "\\.mxl1_plane$" } } }
+          ],
+          "patternProperties": {
+            "\\.mxl1_trellis$": { "$ref": "#/$defs/mxl1Tensor", "properties": { "shape": {
+              "minItems": 3, "maxItems": 3, "prefixItems": [{ "multipleOf": 2 }, {}, { "enum": [40, 48, 52, 56, 60] }]
+            } } },
+            "\\.mxl1_plane$": { "$ref": "#/$defs/mxl1Tensor", "properties": { "shape": { "minItems": 1, "maxItems": 1 } } }
+          }
+        }
+      }
+    },
+    "mxl1Tensor": {
+      "$ref": "#/$defs/storedTensor",
+      "properties": { "dtype": { "enum": ["I16", "torch.int16"] }, "shape": { "items": { "minimum": 1 } } }
+    },
+    "mxLeaf": {
+      "if": { "$ref": "#/$defs/isMx" }, "then": { "$ref": "#/$defs/mxFields" },
+      "else": {
+        "if": { "$ref": "#/$defs/isMxl1" },
+        "then": { "$ref": "#/$defs/mxl1Fields", "required": ["bits_per_weight"] }
+      }
+    },
+    "latticeRate": {
+      "if": { "required": ["bits_per_weight"], "properties": { "bits_per_weight": { "enum": [3.25, 3.75] } } },
+      "then": { "$ref": "#/$defs/isMxl1" }
+    },
+    "withoutHadamard": {
+      "properties": {
+        "rotation": { "properties": { "kind": { "const": "none" } } },
+        "ring_kind": { "const": "ple" },
+        "stored_tensors": { "propertyNames": { "not": { "pattern": "\\.signs$" } } }
+      }
+    },
+    "mxConfig": {
+      "properties": {
+        "must_understand": {
+          "if": { "contains": { "enum": ["dsv41_native_mx_v1", "dsv41_mxl1_v1"] } },
+          "then": { "contains": { "enum": ["moe_reference_boundaries", "moe_tp_fp32_partial"] } }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "required": ["must_understand"], "properties": { "must_understand": { "contains": { "const": "dsv41_mxl1_v1" } } } },
+          "then": { "not": { "required": ["rotation_defaults"] } }
+        },
+        {
+          "if": { "required": ["must_understand"], "properties": { "must_understand": { "contains": { "enum": ["moe_reference_boundaries", "moe_tp_fp32_partial"] } } } },
+          "then": { "properties": {
+            "rotation_defaults": { "properties": { "native": { "properties": { "kind": { "const": "none" } } } } },
+            "leaf_defaults": { "$ref": "#/$defs/withoutHadamard" },
+            "leaf_overrides": { "additionalProperties": { "$ref": "#/$defs/withoutHadamard" } },
+            "tensor_storage": { "additionalProperties": { "$ref": "#/$defs/withoutHadamard" } }
+          } }
+        },
+        {
+          "if": { "anyOf": [
+            { "required": ["leaf_defaults"], "properties": { "leaf_defaults": { "$ref": "#/$defs/isMxl1" } } },
+            { "required": ["tensor_storage"], "properties": { "tensor_storage": { "not": { "additionalProperties": { "not": { "$ref": "#/$defs/isMxl1" } } } } } },
+            { "required": ["leaf_overrides"], "properties": { "leaf_overrides": { "not": { "additionalProperties": { "not": { "$ref": "#/$defs/isMxl1" } } } } } }
+          ] },
+          "then": { "properties": { "must_understand": { "contains": { "const": "dsv41_mxl1_v1" } } } }
+        },
+        {
+          "if": { "required": ["leaf_defaults"], "properties": { "leaf_defaults": { "$ref": "#/$defs/isMxl1" } } },
+          "then": { "properties": { "leaf_overrides": { "additionalProperties": {
+            "if": { "properties": { "quant_format": { "const": "mxl1" } } }, "then": { "$ref": "#/$defs/mxl1Fields" },
+            "else": { "$ref": "#/$defs/latticeRate" }
+          } } } },
+          "else": { "properties": {
+            "leaf_defaults": { "$ref": "#/$defs/latticeRate" },
+            "leaf_overrides": { "additionalProperties": {
+              "if": { "$ref": "#/$defs/isMxl1" }, "then": { "$ref": "#/$defs/mxLeaf" },
+              "else": { "$ref": "#/$defs/latticeRate" }
+            } }
+          } }
+        }
+      ],
+      "if": { "required": ["leaf_defaults"], "properties": { "leaf_defaults": { "$ref": "#/$defs/isMx" } } },
+      "then": {
+        "properties": {
+          "leaf_overrides": {
+            "additionalProperties": {
+              "if": { "not": { "required": ["quant_format"] } },
+              "then": { "$ref": "#/$defs/mxFields" }
+            }
+          }
+        }
+      }
     },
     "leafDefaults": {
+      "$ref": "#/$defs/mxLeaf",
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "quant_format": { "$ref": "#/$defs/quantFormat" },
-        "bits_per_weight": { "type": "number", "minimum": 1, "maximum": 32, "multipleOf": 0.5 },
+        "bits_per_weight": { "anyOf": [{ "type": "number", "minimum": 1, "maximum": 32, "multipleOf": 0.5 }, { "enum": [3.25, 3.75] }] },
         "codebook": { "enum": ["urtq1_cubic", "mul1", "none"] },
         "tile_words": { "enum": [16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 128] },
         "ring_kind": { "enum": ["embed", "ple"] },
@@ -583,6 +709,7 @@
       }
     },
     "leafOverride": {
+      "if": { "$ref": "#/$defs/isMx" }, "then": { "$ref": "#/$defs/mxFields" },
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -640,6 +767,7 @@
           "if": { "properties": { "quant_format": { "const": "fp8_e4m3" } }, "required": ["quant_format"] },
           "then": { "$ref": "#/$defs/nativeFp8Leaf" }
         },
+        { "$ref": "#/$defs/mxLeaf" },
         {
           "if": {
             "anyOf": [
@@ -789,10 +917,11 @@
           "if": { "properties": { "must_understand": { "contains": { "const": "split_gate_up_k" } } } },
           "then": {
             "properties": {
-              "must_understand": { "contains": { "const": "urtq1" } }
+              "must_understand": { "contains": { "enum": ["urtq1", "dsv41_mxl1_v1"] } }
             }
           }
-        }
+        },
+        { "$ref": "#/$defs/mxConfig" }
       ]
     },
     "quantizationConfigSummary": {

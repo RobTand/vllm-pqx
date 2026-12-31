@@ -1709,7 +1709,8 @@ def test_rocm_w8a8_retry_refuses_a_leaf_with_an_activation_contract(runtime, mon
 
 @pytest.mark.parametrize("low", [None, 0, 2])                # the expert whose gate declares INT8: bucket A or bucket C
 def test_mixed_moe_plan_keys_carry_the_checkpoint_identity(runtime, monkeypatch, tmp_path, low):
-    """Each URTQ1 plan of a mixed MoE layer has the sidecar digest, its prefix and its ranks in the plan key. A low-bit expert is refused."""
+    """Each URTQ1 plan of a mixed MoE layer has the sidecar digest, its prefix and its ranks in the plan key. A low-bit expert is refused.
+    The layer counts each eager call of its URTQ1 experts once, also beside FP8 experts. The bind does not count."""
     from test_urtq1_runtime import ReferenceLinear, ReferenceMoe
 
     ext = SimpleNamespace(URTQ1_ABI_VERSION=1, urtq1_target=lambda index: "sm_121a",
@@ -1746,6 +1747,10 @@ def test_mixed_moe_plan_keys_carry_the_checkpoint_identity(runtime, monkeypatch,
             assert not seen
             return
         method.process_weights_after_loading(layer)
+        assert method._urtq_handle is not None and method._native_fp_plan is not None and ops.urtq1_dispatch_counts(layer) == {}
+        for calls in (1, 2):
+            method.apply(layer, torch.ones((2, 128), dtype=torch.bfloat16), torch.ones((2, 1)), torch.tensor([[0], [1]]))
+            assert ops.urtq1_dispatch_counts(layer) == {"urtq1": dict(native=calls, fallback=0, plain=0)}
     assert ops.urtq1_activation_census(layer) == {f"moe.experts.{e}.{p}": ("bf16", "bf16") for e, ps in
                                                  ((0, ("gate_proj", "up_proj", "down_proj")), (2, ("gate_proj",))) for p in ps}
     assert [(kind, kw["prefix"]) for kind, kw in seen] == [("moe", "moe.experts"), ("linear", "moe.experts.2.gate_proj")]
