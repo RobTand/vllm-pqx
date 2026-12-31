@@ -1101,8 +1101,10 @@ class PqxConfig(QuantizationConfig):
         trellis = [s for s in components if s.quant_format in LEAF_TRELLIS_FORMATS]
         if head and self._tied and (trellis or native):
             raise ValueError("quantized lm_head requires tie_word_embeddings=false")
+        # A compact URTQ1 release must name bf16 on each plain leaf. Own only the ones whose output the model reads in FP32.
         if any(s.quant_format in (MXL1, MXFP8) for s in components) or (
-                self.joins_moe_fp32 and all(self.checkpoint.declares_bf16(s) for s in components)):
+                self.joins_moe_fp32 and (head or ".shared_experts." in prefix)
+                and all(self.checkpoint.declares_bf16(s) for s in components)):
             require(not self._tied or not head, "a native output head must be untied")
             require(not native and all(s.activation_bits == 16 and s.activation_format in (None, "bf16") for s in components
                                        if s.quant_format != QUANT_FORMAT_URTQ1), f"{prefix} needs BF16 activations")

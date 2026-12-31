@@ -441,20 +441,21 @@ def test_bf16_head_keeps_unrounded_logits(native, tmp_path):
 
 @pytest.mark.parametrize("compact", [False, True])
 def test_only_explicit_bf16_uses_pqx(native, tmp_path, compact):
-    raw, chosen = "layers.0.attn.indexer.wq_b", "layers.0.attn.wq_b"
-    planes = {k + ".weight": torch.eye(32, dtype=BF) for k in (raw, chosen, "lm_head")}
-    cfg, _ = checkpoint(native, tmp_path, planes, {chosen: "bf16"})
+    raw, chosen = "layers.0.attn.indexer.wq_b", "layers.0.ffn.shared_experts.w2"
+    named = chosen, "layers.0.attn.wq_b", "layers.2.attn.indexer.wq_b", "layers.1.engram.wkv"  # A compact URTQ1 release names each one.
+    planes = {k + ".weight": torch.eye(32, dtype=BF) for k in (raw, *named, "lm_head")}
+    cfg, _ = checkpoint(native, tmp_path, planes, dict.fromkeys(named, "bf16"))
     if compact:
         path = tmp_path / QCFG
         q = json.loads(path.read_text())
         storage = q.pop("tensor_storage")
-        path.write_text(json.dumps(q | dict(leaf_defaults={"quant_format": "bf16"}, leaf_overrides={chosen: storage[chosen]})))
+        path.write_text(json.dumps(q | dict(leaf_defaults={"quant_format": "bf16"}, leaf_overrides={k: storage[k] for k in named})))
         cfg = configured(native, tmp_path)
         cfg.joins_moe_fp32 = True
     cfg.apply_vllm_mapper(dm.names_mapper())
     get = lambda name: cfg.get_quant_method(native.linear.ColumnParallelLinear(), dm.TEXT + name)
-    assert isinstance(get(raw), native.linear.UnquantizedLinearMethod)
-    assert isinstance(get(chosen), native.method)
+    assert all(isinstance(get(k), native.linear.UnquantizedLinearMethod) for k in (raw, *named[1:]))
+    assert isinstance(get("layers.0.ffn.shared_experts.down_proj"), native.method)
     head = native.head()
     head.quant_method = cfg.get_quant_method(head, "language_model.lm_head")
     assert head.quant_method is None

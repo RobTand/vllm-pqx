@@ -197,7 +197,10 @@ Mixed URTQ and MXFP4 experts need `per_expert_mixed_k`. The layer applies the ro
 the BF16 input to the down projection and sums the terms in global expert ID order.
 MXFP4 requires EP=1. A rank-local sum before an expert-parallel reduction changes this order.
 Each pass handles at most 2,048 tokens. The mixed URTQ plan reserves one row per top-k slot in a pass.
-Declare `quant_format: bf16` on each selected BF16 leaf. A default alone leaves ordinary BF16 layers with vLLM.
+PQX serves a BF16 head and BF16 shared experts, because the model adds or returns their output in FP32.
+Declare `quant_format: bf16` on each of these leaves. A default alone leaves them with vLLM.
+Every other dense BF16 projection, such as `attn.wq_b` and `engram.wkv`, stays with vLLM with or without a declaration.
+PQX always serves the grouped `wo_a`.
 
 ### DeepSeek V4.1 MXL1 on SM121
 
