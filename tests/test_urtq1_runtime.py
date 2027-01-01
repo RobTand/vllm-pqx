@@ -1252,7 +1252,7 @@ def test_pyproject_version_and_pqx_ext_urtq1_dependency():
         assert any(dep.startswith(f"pqx-ext>={URTQ1_RUNTIME_CONTRACT['pqx_ext']['minimum_version']},") for dep in parsed["dependencies"])
 
 
-def test_runtime_contract_publishes_the_boundaries_that_the_reader_keeps():
+def test_runtime_contract_publishes_the_boundaries_that_the_reader_keeps(runtime):
     from vllm_pqx import dsv41_model, grouped_linear, spec_ext
 
     c = URTQ1_RUNTIME_CONTRACT
