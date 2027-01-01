@@ -202,7 +202,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
             self.bind(layer)
         require(params_dtype in ((torch.bfloat16,) if self.boundary else _INPUT_DTYPES), f"{self.prefix} expected FP16 or BF16 params_dtype")
         if self._mxl1:
-            ops.require_mxl1(torch.get_default_device())
+            ops.require_mxl1_moe(torch.get_default_device())
         if self.boundary and len(self._packed) < self.global_num_experts:
             name = "Urtq1MoePlanV2" if self._abi2 else "Urtq1MoePlan"
             ops.require_keywords(ops.get_urtq_ext(torch.get_default_device()), name)
@@ -421,17 +421,19 @@ class PqxMoEMethod(FusedMoEMethodBase):
         if not self.local_num_experts:
             return
         urtq = {e: i for i, e in enumerate(e for e in self._active_experts if e not in self._packed)}
+        sizes, rows = ops.urtq1_capture_bounds()
         if self._mxl1:
             experts = tuple(e for e in self._active_experts if e in self._mxl1)
             pairs = [(self._plane_views[r, "mxl1_trellis", g2l[e]], self._plane_views.pop((r, "mxl1_plane", g2l[e])))
                      for r, e in self._ordered_roles if e in self._mxl1]
-            self._mxl1_id = ops.Mxl1Handle(layer, self.prefix, pairs, experts).plan_id
+            self._mxl1_id = ops.Mxl1Handle(layer, self.prefix, pairs, experts, global_num_experts=self.global_num_experts,
+                                           topk=self.topk, act_limit=self.act_limit, round_expert=self.boundary == MOE_REFERENCE_TOKEN,
+                                           pool=self._urtq_pool, rows=rows).plan_id
             self._mx_offsets = param.new_empty(0, dtype=torch.long)
         if self._mx:
             offsets = [self._plane_views["w1", "weight", local].storage_offset() if local >= 0 and e in self._mx else -1
                        for e, local in enumerate(g2l)]
             self._mx_offsets = _keep(layer, "mx_offsets", torch.tensor(offsets, dtype=torch.long, device=device))
-        sizes, rows = ops.urtq1_capture_bounds()
         if urtq:
             self._bind_urtq1_plan(layer, urtq, rows)
         ops.register_custom_ops()
@@ -507,7 +509,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
         compiling = torch.compiler.is_compiling()
         kernel = torch.ops.vllm if compiling else ops
         if self._mx_offsets is None:
-            out = kernel.pqx_urtq1_moe_fwd(x, ids, weights, self._urtq_handle.plan_id, bool(self.boundary))
+            out = kernel.pqx_urtq1_moe_fwd(x, ids, weights, ops.plan_ref(self._urtq_handle), bool(self.boundary))
             if not compiling and x.numel():
                 self._urtq_pool.record_many(self._urtq_handle.codecs, "native")
             return out

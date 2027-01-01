@@ -109,7 +109,7 @@ class PqxGroupedLinearMethod(LinearMethodBase):
                 f"{self.prefix} expected {self.dtype} [T, {self.local}, {self.k}], got {x.dtype} {tuple(x.shape)}")
         kernel = torch.ops.vllm if torch.compiler.is_compiling() else ops
         parts = [apply(x[:, i]) if h is None else kernel.pqx_urtq1_linear_fwd(
-            x[:, i:i + h.k // self.k].reshape(x.shape[0], h.k), h.plan_id, h.n, False, None) for i, h, apply in self.parts]
+            x[:, i:i + h.k // self.k].reshape(x.shape[0], h.k), ops.plan_ref(h), h.n, False, None) for i, h, apply in self.parts]
         return (parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)).view(x.shape[0], self.local, self.width)
 
     def grouped_forward(self, layer, o, positions, cos_sin_cache, *, n_groups, heads_per_group, nope_dim, rope_dim, o_lora_rank, **_):

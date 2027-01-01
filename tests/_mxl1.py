@@ -1,14 +1,26 @@
-"""Scalar reference for the MXL1 ring, E2M1 rounding and exception rows."""
+"""Scalar reference for the MXL1 ring, E2M1 rounding and exception rows, and CPU stand-ins for the two frozen plans."""
 
+import hashlib
+import json
+import math
 import struct
 from collections import Counter
+from functools import lru_cache
 
 import numpy as np
 import torch
 
 from _urtq1 import decode_k4
+from vllm_pqx import ops
+from vllm_pqx.runtime_contract import MXL1_RUNTIME_CONTRACT
 
+# The pin of the producer. A change of the contract must change this line.
+CONTRACT_SHA256 = "96bcc12a6a0f3bff242d65bb9e3d5846f1fd7476673cd10f9d4b07923e2c2e35"
 WIDTHS = {10: [2, 3, 2, 3], 12: [3]*4, 13: [4, 3, 3, 3], 14: [3, 4, 3, 4], 15: [4, 4, 4, 3]}
+
+
+def contract_digest():
+    return hashlib.sha256(json.dumps(MXL1_RUNTIME_CONTRACT, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def pack(scales, table):
@@ -53,11 +65,19 @@ def read(plane):
 
 
 def matrix(tr, scales, table):
-    """Return [K,N]. Visit even significands first for ties."""
+    """Return [K,N] for the bytes of this call. Equal bytes decode once."""
+    return _matrix(tr.numpy().tobytes(), tr.shape, scales.tobytes(), tuple((e, table[e]) for e in np.unique(scales).tolist())).clone()
+
+
+@lru_cache(maxsize=None)
+def _matrix(raw, shape, scales, table):
+    """Visit even significands first for ties."""
+    tr, table = np.frombuffer(raw, "<i2").reshape(shape), dict(table)
+    scales = np.frombuffer(scales, "u1").reshape(16*shape[1], -1)
     levels = np.array([0, 1, 2, 4, .5, 1.5, 3, 6], dtype="f")
-    out = np.empty((tr.shape[0]*16, tr.shape[1]*16), dtype="f")
-    for i, j in np.ndindex(tr.shape[:2]):
-        values, _ = decode_k4(tr[i, j].numpy().tobytes(), WIDTHS[tr.shape[2]//4])
+    out = np.empty((shape[0]*16, shape[1]*16), dtype="f")
+    for i, j in np.ndindex(shape[:2]):
+        values, _ = decode_k4(tr[i, j].tobytes(), WIDTHS[shape[2]//4])
         e = scales[16*j:16*j+16, i//2]
         unit = np.exp2(e.astype("f")-127)
         scaled = values.astype("f") * np.array([table[v] for v in e], dtype="f") / unit
@@ -77,14 +97,23 @@ def source(name, k, n, q, seed=0):
     return planes, matrix(torch.from_numpy(tr), scales, table)
 
 
+def _device_copy(tr, plane):
+    """What both constructors do with one pair: refuse a capture, check the host plane, and copy it one time."""
+    if ops._capturing(tr):
+        raise RuntimeError("MXL1: a plan cannot be made during graph capture")
+    assert tr.is_contiguous() and tr.dtype == torch.int16 and plane.device.type == "cpu" and plane.dtype == torch.int16
+    assert struct.unpack_from("<4s4BII", plane.numpy().tobytes())[-2:] == (16*tr.shape[1], 16*tr.shape[0])
+    return plane.clone().to(tr.device, copy=True)
+
+
 class Plan:
-    """Model the private clone and device copy of the frozen plan, including views into a slab."""
+    """Mxfp4LatticePlan. It decodes the live planes, including views into a slab, in each call."""
 
     def __init__(self, tr, plane):
-        assert tr.is_contiguous() and tr.dtype == torch.int16 and plane.device.type == "cpu"
-        self.tr = tr
-        self.plane = plane.clone().to(tr.device, copy=True)
-        self.calls = []
+        self.tr, self.plane, self.calls = tr, _device_copy(tr, plane), []
+
+    def resident_tensors(self):
+        return [self.tr, self.plane]
 
     def decode_into(self, out):
         out.copy_(matrix(self.tr, *read(self.plane)).T)
@@ -94,3 +123,55 @@ class Plan:
         assert out.dtype == torch.float32 and out.is_contiguous()
         self.calls.append(len(x))
         out.copy_(x.float() @ matrix(self.tr, *read(self.plane)))
+
+
+class MoePlan:
+    """Mxfp4MoePlan. It writes one FP32 term for each active slot of its own experts and leaves the other slots alone."""
+
+    def __init__(self, trellises, planes, g2l, H, I, topk, limit=10.0, round_expert_bf16=True):
+        self.E, rest = divmod(len(trellises), 3)
+        assert self.E and not rest and len(planes) == len(trellises) and min(H, I) > 0 and H % 32 == I % 32 == 0 and 1 <= topk <= 32
+        assert all(tr.shape[:2] == ((I//16, H//16) if i % 3 == 2 else (H//16, I//16)) for i, tr in enumerate(trellises))
+        assert g2l.dtype == torch.int64 and g2l.ndim == 1 and g2l.is_contiguous() and g2l.device == trellises[0].device
+        assert sorted(i for i in g2l.tolist() if i != -1) == list(range(self.E))
+        assert type(limit) is float and math.isfinite(limit) and limit >= 0 and type(round_expert_bf16) is bool
+        self.trellises, self.planes = list(trellises), [_device_copy(*pair) for pair in zip(trellises, planes)]
+        self.g2l, self.table = g2l, torch.zeros(3*64*self.E, dtype=torch.uint8, device=g2l.device)
+        self.H, self.I, self.topk, self.limit, self.rounds, self.calls = H, I, topk, limit, round_expert_bf16, []
+
+    def resident_tensors(self):
+        return [*self.trellises, *self.planes, self.g2l, self.table]
+
+    def workspace_bytes(self, rows):
+        """Expert offsets, two words and the BF16 midpoint of each slot of a pass. Each part starts on 256 bytes."""
+        slots = min(rows, 2048)*self.topk
+        return sum(-(-size // 256)*256 for size in (4*(self.E+1), 8*slots, 2*slots*self.I)) if rows else 0
+
+    def expert(self, e):
+        return [matrix(tr, *read(plane)) for tr, plane in zip(self.trellises[3*e:3*e+3], self.planes[3*e:3*e+3])]
+
+    def run_into(self, x, ids, weights, terms, work):
+        m = len(x)
+        assert all(t.is_contiguous() and not t.is_neg() for t in (x, ids, weights, terms, work))
+        assert m and x.shape == (m, self.H) and x.dtype in (torch.half, torch.bfloat16)
+        assert ids.shape == weights.shape == (m, self.topk) and ids.dtype in (torch.int32, torch.int64)
+        assert weights.dtype in (torch.half, torch.bfloat16, torch.float32)
+        assert terms.shape == (m*self.topk, self.H) and terms.dtype == torch.float32
+        assert work.dtype == torch.uint8 and work.ndim == 1 and work.numel() >= self.workspace_bytes(m)
+        self.calls.append(m)
+        work.fill_(0xa5)  # A peer on the same stream may use these bytes before and after this call.
+        ids, weights = ids.flatten().long(), weights.flatten().float()
+        known = (ids >= 0) & (ids < len(self.g2l)) & (weights != 0)
+        local = torch.where(known, self.g2l[ids.clamp(0, len(self.g2l)-1)], -1)
+        for e in range(self.E):
+            slots = (local == e).nonzero().flatten()
+            if not len(slots):
+                continue
+            w1, w3, w2 = self.expert(e)
+            rows = x[slots // self.topk].float()
+            gate, up = (rows @ w1).bfloat16().float(), (rows @ w3).bfloat16().float()
+            if self.limit:
+                gate, up = gate.clamp(max=self.limit), up.clamp(-self.limit, self.limit)
+            act = (torch.nn.functional.silu(gate)*up*weights[slots, None]).bfloat16()
+            y = act.float() @ w2
+            terms[slots] = y.bfloat16().float() if self.rounds else y

@@ -85,7 +85,7 @@ class MoePlan:
         total = torch.zeros(x.shape)
         for t, routes in enumerate(ids.tolist()):
             for j, e in enumerate(routes):
-                if e >= 0 and (local := int(self.g2l[e])) >= 0:
+                if 0 <= e < len(self.g2l) and (local := int(self.g2l[e])) >= 0:
                     total[t] += self.expert(x[t], local, float(weights[t, j]))
         out.copy_(total)
 

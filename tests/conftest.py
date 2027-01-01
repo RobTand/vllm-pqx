@@ -21,6 +21,14 @@ def isolate_runtime_settings(monkeypatch):
 
 
 @pytest.fixture
+def forbid_plan_lookup(monkeypatch):
+    """Call it after the bind. An eager call has the handle of its own layer. A lookup by content could return the plan of another
+    copy of the checkpoint, and a graph would keep the pointers of that copy."""
+    return lambda: monkeypatch.setattr(ops._Urtq1PlanRegistry, "get",
+                                       lambda *args, **kwargs: pytest.fail("an eager call looked up its plan by content"))
+
+
+@pytest.fixture
 def one_pool_thread(monkeypatch):
     """The system gives each executor its first thread and refuses the next ones. CPython has queued the work by then."""
     real = threading.Thread.start

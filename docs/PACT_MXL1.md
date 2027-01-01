@@ -48,26 +48,30 @@ Use `wire=True` with the full dimensions and inventory for disk bytes.
 
 Add `runtime_contract.dsv41_moe_table_bytes(U, X, E, mxl1=A)` once per layer.
 Here E = U + X + A for URTQ1, MXFP4 and MXL1 expert counts U, X and A.
-The URTQ1 table takes 148U + 8E bytes if U > 0. The MXFP4 map takes 8E bytes if X > 0.
-MXL1 uses host plan handles. It adds no persistent device map. Count the existing slab once.
-The extension owns the only device copy of the plane. The plugin retains a view of that allocation for the census.
+The URTQ1 table and map take 148U + 8E bytes if U > 0. The MXFP4 map takes 8E bytes if X > 0.
+The MXL1 table and map take 192A + 8E bytes if A > 0. Count the existing slab once.
+The plan owns the only device copy of each plane, the table and the map. Its `resident_tensors()` returns them for the census.
+Binding refuses a plan that reports more bytes, fewer bytes or a second trellis copy.
 Require a 0 B difference between the price and unique live storage from `ops.resident_tensors` on each rank.
 
 ## Workspace and execution
 
 `Mxfp4LatticePlan.run_into` needs **0 B of native workspace**. It writes a contiguous FP32 result.
+`Mxfp4MoePlan.run_into` needs `workspace_bytes(P)` bytes, aligned to 256 bytes.
 The following temporary tensors and outputs have a separate budget. Let M be the token count, P = min(M, 2048),
-S = P × top-k, H = hidden width, I = local intermediate width, and G = the largest local MXL1 expert ID plus two.
-For the last pass use its actual row count. Each expert chunk has B ≤ 2048 selected slots, even with repeated IDs.
+S = P × top-k, H = hidden width, and I = local intermediate width. For the last pass use its actual row count.
 
 | Scope | Tensor bytes |
 | --- | --- |
 | Linear | FP32 output 4MN, or BF16 output 2MN with 4PN FP32 scratch. A noncontiguous or misaligned input can need 2PK for a copy |
 | MoE | FP32 output 4MH. Each pass has FP32 terms 4SH and each reduction result takes 4PH |
-| Routing | Sorted slot indices 8S. Masked and sorted IDs each take S times the ID size. Edge keys take G times the ID size. Boundaries take 4G on the device and 4G in pinned host memory |
-| MXL1 chunk | Gathered BF16 rows 2BH, BF16 gate, up and midpoint 2BI each, FP32 gate or up buffer 4BI, each FP32 activation temporary 4BI, FP32 down result 4BH. Reference rounding uses 2BH for BF16 |
-| URTQ1 peer | Repeated BF16 input 2SH. Query the bound top-k=1 plan with `workspace_bytes(S)`. The shared pool keeps one buffer per device at the largest reserved bound. The first stream and host thread own it. Another stream or thread, or a call above the bound, leases `workspace_bytes(S)` for that call |
+| MXL1 experts | `workspace_bytes(P)` of the bound plan, from the shared pool |
+| URTQ1 peer | Repeated BF16 input 2SH. `workspace_bytes(S)` of the bound top-k=1 plan, from the shared pool |
 | MXFP4 peer | BF16 gate and up 4SI together, BF16 midpoint 2SI, FP32 activation temporaries 4SI each, plus the existing vLLM alignment buffers |
+
+All layers and both codecs share one pool. It keeps one buffer per device at the largest reserved bound.
+The first stream and host thread own that buffer, and the URTQ1 and MXL1 calls of a pass use it one after the other.
+Another stream or thread, or a call above the bound, leases the bytes of its own call. A graph leases them from its own memory pool.
 
 The router also sorts the M × top-k IDs within each token and gathers the weights.
 Tensor lifetimes overlap. The sort implementation and allocator determine the peak.
@@ -75,21 +79,39 @@ Measure allocated and reserved bytes in the serving process before setting a dev
 Keep these values separate from the exact resident weights and the native workspace.
 For the offline encoder only, reserve `min(K*N//256, 64) * 256 * (65536 >> (q//4))` bytes of 256-byte aligned U8 scratch.
 
-Use the SM121 extension with target `sm_121a`. The frozen ABI takes one matrix per call.
-The plugin groups active slots on the device and starts one copy of the boundaries per pass before the peer projections.
-It waits for those counts before it calls the three plans of each active expert.
-For routed MXL1 use eager mode or `torch.compile` with CUDA graphs disabled.
-Check the graph mode after checkpoint validation and before model construction and device binding.
+`MXL1_RUNTIME_CONTRACT["targets"]` lists the native CUDA and ROCm targets. They are the URTQ1 targets of the extension.
+MXFP4 and MXFP8 peers need `sm_121a`. A layer without them does not load the SM121 kernels.
+The DeepSeek V4.1 model class has no ROCm adapter yet, so on ROCm only the layers run.
+
+Two copies of one checkpoint can be live in one process. Their plan IDs are equal, because an ID is a key of the content.
+Each routed call finds its plans by the storage of its own slab. It never uses a plan of the other copy, and a slab without a
+live plan is refused. An eager call of an op without a slab, also during graph capture, passes the handle of its own layer.
+A CUDA or HIP graph thus holds only the device pointers of its own layer. A `torch.compile` graph of an op without a slab
+holds only the ID, so it runs the newest live copy.
+
+One `Mxfp4MoePlan` serves all MXL1 experts of a layer. It routes on the device and writes one FP32 term for each slot with a local
+MXL1 expert and a nonzero weight. It does not change the other slots, so the URTQ1 and MXFP4 terms stay in place.
+No call waits for the host. Routed MXL1 thus runs in eager mode, with `torch.compile`, and in CUDA or HIP graphs.
+The engine rule is the same as for URTQ1: use `--enforce-eager`, or `PIECEWISE` with `use_breakable_cudagraph`.
+A full graph is possible only if no step reads rows from files.
+Make each plan outside capture. During capture, a call with more rows than the declared bound is refused.
+Check the target, both plans and the graph mode after checkpoint validation and before model construction and device binding.
 Check the static `urtq1_route_census` for zero fallback routes. Keep eager `urtq1_dispatch_counts` separate.
 A routed count records a codec pass. A linear count records a call. Warmup is excluded.
-Keep the release gate closed until the real SM121 checks pass.
+Keep the release gate closed until the real device checks pass: `tests/check_dsv41_mxl1_sm121.py` on SM121 and
+`tests/check_mxl1_xplat.py` on each other target.
 
-## SM121 fixture limits
+## Device fixture limits
 
-The device gate uses the native PyTorch allocator. It keeps the reference matrices on the CPU.
-At bind and after each call, the increase in allocated bytes must equal the sum of the unique
-resident storage sizes and the URTQ1 workspace at its reserved bound. A larger call must not keep more
-workspace. Round each allocation up to 512 bytes.
+Both device gates use the native PyTorch allocator. They keep the reference matrices on the CPU.
+Each layer runs eagerly and in a captured graph. The routed layers have H = 256 and I = 128. Their tokens include empty slots,
+zero weights, repeated experts and IDs past the last expert. The exact fixtures must equal a CPU reference that adds each slot alone.
+Each replay gets new inputs at the same addresses and must equal the eager call bit for bit. After each replay, an eager call
+with other inputs must not change the output of the graph.
+At bind, after each eager call and after each graph is released, the increase in requested bytes must equal the sum of the unique
+resident storage sizes and the shared workspace at its reserved bound. The allocator counts these bytes before it rounds.
+A larger call must not keep more workspace. During a replay, no allocator counter of past allocations may move. The live bytes
+alone would not show a temporary allocation.
 For each test rank, limit peak allocated memory to 256 MiB and peak reserved memory to 384 MiB.
 Limit reserved bytes minus allocated bytes to 128 MiB at each sample and for the two peak values.
 These limits apply only to the synthetic gate. A full model needs its own device budget.

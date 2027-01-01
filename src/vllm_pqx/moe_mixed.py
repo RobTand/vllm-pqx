@@ -775,7 +775,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         if kind == "bf16":
             return F.linear(x, obj)
         handle, width = obj
-        return kernel.pqx_urtq1_linear_fwd(x, handle.plan_id, width, False, None)
+        return kernel.pqx_urtq1_linear_fwd(x, ops.plan_ref(handle), width, False, None)
 
     def _apply_general(self, x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
         if ops._capturing(x):
@@ -867,7 +867,7 @@ class PqxMixedMoEMethod(FusedMoEMethodBase):
         partials = []
         if self._urtq_handle is not None:
             kernel = torch.ops.vllm if torch.compiler.is_compiling() else ops
-            partials.append(kernel.pqx_urtq1_moe_fwd(x, topk_ids, topk_weights, self._urtq_handle.plan_id))
+            partials.append(kernel.pqx_urtq1_moe_fwd(x, topk_ids, topk_weights, ops.plan_ref(self._urtq_handle)))
             if not torch.compiler.is_compiling():
                 self._urtq_pool.record_many(self._urtq_handle.codecs, "native")
         if self._native_fp_plan is not None:

@@ -1,5 +1,7 @@
 """DSV4.1 source planes, local ownership and arithmetic at the two MoE boundaries."""
 
+import functools
+import gc
 import json
 import sys
 from pathlib import Path
@@ -98,20 +100,20 @@ def project(x, weight, scale, out, *, routing=None, role=-1):
         expanded[slots.long()] = experts.repeat_interleave(16)
         experts = expanded[:-1]
     n, k = out.size(1) // (2 if role == 0 else 1), x.size(1)
-    values = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6])
+    values, starts = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6]), offsets.tolist()
+    size, gap = n*k//2, ((n*k//2 + 255)//256)*256
+
+    @functools.cache
+    def matrix(expert, j):
+        pos = starts[expert] + j*(gap + ((n*k//32 + 255)//256)*256)
+        codes, factors = weight[pos:pos + size].long(), weight[pos + gap:pos + gap + n*k//32].view(SCALE).float()
+        return (values[torch.stack((codes & 15, codes >> 4), -1)].view(-1, 32) * factors[:, None]).reshape(n, k)
+
     for i, expert in enumerate(experts.flatten().tolist()):
-        if not 0 <= expert < offsets.numel() or (pos := int(offsets[expert])) < 0:
-            continue
-        for j in range(3):
-            codes = weight[pos:pos + n*k//2].long()
-            pos += ((n*k//2 + 255)//256)*256
-            factors = weight[pos:pos + n*k//32].view(SCALE).float()
-            pos += ((n*k//32 + 255)//256)*256
-            if (role == 0) == (j == 2):
-                continue
-            w = values[torch.stack((codes & 15, codes >> 4), -1)].view(-1, 32) * factors[:, None]
-            y = w.reshape(n, k) @ x[i // topk].float()
-            out[i, (j % 2)*n:(j % 2 + 1)*n] = y.to(BF) if role == 1 else y
+        if 0 <= expert < len(starts) and starts[expert] >= 0:
+            for j in (2,) if role else (0, 1):
+                y = matrix(expert, j) @ x[i // topk].float()
+                out[i, (j % 2)*n:(j % 2 + 1)*n] = y.to(BF) if role == 1 else y
 
 
 @pytest.fixture
@@ -276,6 +278,26 @@ def test_mixed_capture_and_pass_bound(native, tmp_path, monkeypatch, token):
         real = method.apply(layer, x[:m], weights[:m], ids[:m])
         assert fake.shape == real.shape == (m, 32) and fake.dtype == real.dtype == torch.float32
         assert fake.stride() == real.stride() == (32, 1)
+
+
+def test_a_mixed_layer_finds_its_trellis_plan_by_its_slab(native, tmp_path, monkeypatch):
+    """Two copies of a layer share the plan ID. Here the URTQ1 plan is the only plan of the call."""
+    seen, run = [], _native.MoePlan.run_into
+    (old, a, *_), (new, b, *_) = (routed(native, tmp_path, REFERENCE) for _ in range(2))
+    handles = a._urtq_handle, b._urtq_handle
+    assert handles[0].plan_id == handles[1].plan_id
+    plans, call = [h.plan for h in handles], (new._pqx_moe_slab_0, b._mx_offsets.clone(), 32, True, handles[0].plan_id)
+    monkeypatch.setattr(_native.MoePlan, "run_into", lambda self, *args: (seen.append(self), run(self, *args)))
+    x, weights, ids = torch.ones(1, 32, dtype=BF), torch.ones(1, 3), torch.arange(3)[None]
+    for layer, method, plan in ((old, a, plans[0]), (new, b, plans[1])):
+        method.apply(layer, x, weights, ids)
+        assert seen.pop() is plan and not seen
+    del new, b, layer, method, handles
+    gc.collect()
+    with pytest.raises(ValueError, match="invalid plan ID"):
+        ops.pqx_mxfp4_moe_fwd(x, ids, weights, *call)
+    a.apply(old, x, weights, ids)
+    assert seen.pop() is plans[0] and not seen
 
 
 def test_short_capture_reserves_every_routed_slot(native, tmp_path, monkeypatch):
