@@ -393,7 +393,7 @@ def test_split_of_two_exponents(slices, q, ok):
             reconcile(ranks)
 
 
-def bind(runtime, cfg, stored, prefix, count, *, tp=1, rank=0, ep=1, topk=None):
+def bind(runtime, cfg, stored, prefix, count, *, h=32, tp=1, rank=0, ep=1, topk=None):
     """Load one routed layer. With more than one expert, each local ID differs from the global ID."""
     layer = runtime.experts(num_experts=count, topk=topk or count, expert_map=[count-1, *range(count-1)] if count > 1 else None)
     layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name = ROLES
@@ -401,18 +401,18 @@ def bind(runtime, cfg, stored, prefix, count, *, tp=1, rank=0, ep=1, topk=None):
     layer.moe_config.tp_rank, layer.moe_config.tp_size, layer.moe_config.ep_size = rank, tp, ep
     layer.load_weights = lambda weights: pytest.fail(f"stock route {next(iter(weights))[0]}")
     method = cfg.get_quant_method(layer, prefix)
-    method.create_weights(layer, count, 32, 32, BF)
+    method.create_weights(layer, count, h, 32, BF)
     mapped = cfg.get_checkpoint_weight_mapper().apply(reversed(stored.items()))
     list(layer.load_weights((key.removeprefix(prefix+"."), t) for key, t in mapped if key.startswith(prefix+".")))
     method.process_weights_after_loading(layer)
     return layer, method
 
 
-def routed(runtime, root, tp, rank, codecs=MIXED, *, ep=1, token=None, extras=(), topk=None):
+def routed(runtime, root, tp, rank, codecs=MIXED, *, h=32, ep=1, token=None, extras=(), topk=None):
     planes, formats, urtq, ref = {}, {}, {}, {}
     for e, codec in enumerate(codecs):
         for i, (role, code) in enumerate(zip(ROLES, (0x21, 0xB4, 0x53))):
-            k, n = (32*tp, 32) if role == "w2" else (32, 32*tp)
+            k, n = (32*tp, h) if role == "w2" else (h, 32*tp)
             name, q = f"{FFN}.{e}.{role}", (10, 13, 15)[(i + e) % 3]
             if codec == MXL1:
                 parts, weight = _mxl1.source(name, k, n, q, seed=1 + i + 3*e)
@@ -433,17 +433,20 @@ def routed(runtime, root, tp, rank, codecs=MIXED, *, ep=1, token=None, extras=()
     extra = ["split_gate_up_k", *extras] + (["per_expert_mixed_k"] if len(codecs) > 1 else [])
     stored = artifact(root, planes, formats, token=token or (PARTIAL if tp == 2 else REFERENCE), urtq=urtq, extra=extra)
     cfg = config(runtime, root)
-    layer, method = bind(runtime, cfg, stored, FFN, len(codecs), tp=tp, rank=rank, ep=ep, topk=topk)
+    layer, method = bind(runtime, cfg, stored, FFN, len(codecs), h=h, tp=tp, rank=rank, ep=ep, topk=topk)
     cfg.verify_complete_consumption(require_writes=True)
     return layer, method, ref, cfg
 
 
-def request(rows, count):
-    """Each row takes every expert in turn. Some rows have an empty slot or a zero weight."""
-    x = (torch.arange(32*rows).reshape(32, rows).T % 9 - 4).to(BF)
+def request(rows, count, h=32):
+    """Each row takes every expert in turn. Some rows have an empty slot, a zero weight, an ID past the last expert, or one
+    expert two times. A repeated expert has equal weights, because the router sort gives equal IDs no fixed order."""
+    x = (torch.arange(h*rows).reshape(h, rows).T % 9 - 4).to(BF)
     ids = (torch.arange(rows)[:, None] + torch.arange(count)) % count
     weights = torch.tensor([.317, .473, .751, .205])[:count].repeat(rows, 1)
-    ids[3::4, 0], weights[2::5, -1] = -1, 0
+    if count > 1:
+        ids[1::7, 1], weights[1::7, 1] = ids[1::7, 0], weights[1::7, 0]
+    ids[3::7, 0], weights[2::7, -1], ids[5::7, 0] = -1, 0, count
     return x, weights, ids
 
 
@@ -458,7 +461,7 @@ def reference(x, weights, ids, ref, rounding, codecs=MIXED):
             act = (torch.nn.functional.silu(g) * u * weights[rows, slots, None]).bfloat16()
             # The CPU URTQ1 stand-in contracts one routed vector at a time. Preserve its FP32 sum order.
             term = torch.stack([row @ down for row in act.float()]) if codecs[expert] == "urtq1" else act.float() @ down
-            y[rows] += term.bfloat16().float() if rounding else term
+            y.index_put_((rows,), term.bfloat16().float() if rounding else term, accumulate=True)  # A row can have this expert two times.
     return y
 
 
@@ -493,24 +496,26 @@ def test_mixed_moe_tp_oracle(cpu, tmp_path, tp, rank, size, metadata):
 
 @pytest.mark.parametrize("codecs", LAYERS)
 @pytest.mark.parametrize("tp,rank", [(1, 0), (2, 1)])
-def test_resident_bytes_equal_the_price(cpu, tmp_path, monkeypatch, codecs, tp, rank):
+@pytest.mark.parametrize("h,slots", [(32, {"urtq1": 2304, MXFP4: 2304}), (64, {"urtq1": 3072, MXFP4: 3840})])
+def test_resident_bytes_equal_the_price(cpu, tmp_path, monkeypatch, codecs, tp, rank, h, slots):
     if MXFP4 not in codecs:  # Other CUDA targets and ROCm have no MX kernel. Such a layer must not import one.
         for name in ("triton", "vllm_pqx.mx", "vllm.model_executor.layers.fused_moe.moe_align_block_size"):
             monkeypatch.setitem(sys.modules, name, None)
-    layer, method, ref, cfg = routed(cpu, tmp_path, tp, rank, codecs)
-    count, lattice, peers = len(codecs), codecs.count(MXL1), len(codecs) - codecs.count(MXL1)
-    h, = layer._pqx_mxl1_plans
-    *_, g2l, table = h.resident_tensors()
+    layer, method, ref, cfg = routed(cpu, tmp_path, tp, rank, codecs, h=h)
+    count, lattice = len(codecs), codecs.count(MXL1)
+    group, = layer._pqx_mxl1_plans
+    assert (group.plan.H, group.plan.I) == (h, 32)
+    *_, g2l, table = group.resident_tensors()
     assert [t.untyped_storage().nbytes() for t in (g2l, table)] == [8*count, 192*lattice]
-    assert g2l.tolist() == [h.experts.index(e) if c == MXL1 else -1 for e, c in enumerate(codecs)]
-    price = dsv41_moe_table_bytes(codecs.count("urtq1"), codecs.count(MXFP4), count, mxl1=lattice) + 2304*peers
+    assert g2l.tolist() == [group.experts.index(e) if c == MXL1 else -1 for e, c in enumerate(codecs)]
+    price = dsv41_moe_table_bytes(codecs.count("urtq1"), codecs.count(MXFP4), count, mxl1=lattice) + sum(slots.get(c, 0) for c in codecs)
     ledger = cfg.rank_ledger()
-    for e, role in itertools.product(h.experts, ROLES):
+    for e, role in itertools.product(group.experts, ROLES):
         leaf = cfg.checkpoint.leaves[f"{FFN}.{e}.{role}"]
         k, n, span, rare = ledger[leaf.name+".mxl1_plane"][3:7] or (leaf.plan.k, leaf.plan.n, leaf.plan.span, leaf.plan.exceptions)
         price += mxl1_leaf_bytes(k, n, leaf.bits_per_weight, span=span, exceptions=rare, routed=True)
     assert ops.resident_bytes_by_device(layer) == {"cpu": price}
-    x, weights, ids = request(7, count)
+    x, weights, ids = request(7, count, h)
     assert torch.equal(method.apply(layer, x, weights, ids), reference(x, weights, ids, ref, tp == 1, codecs))
     assert ops.resident_bytes_by_device(layer) == {"cpu": price}
 
