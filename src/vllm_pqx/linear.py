@@ -325,7 +325,7 @@ class PqxLinearMethod(LinearMethodBase):
                 tr = getattr(layer, f"_pqx_mxl1_trellis_{i}")
                 plane = layer.__dict__.pop(f"_pqx_mxl1_plane_{i}")
                 h = ops.Mxl1Handle(layer, s.name, [(tr, plane)])
-                self._urtq_slots.append((MXL1, 0, n, h.plan_id))
+                self._urtq_slots.append((MXL1, 0, n, h))
             elif s.quant_format in ("bf16", MXFP8):
                 slot = (getattr(layer, f"_pqx_weight_{i}"), getattr(layer, f"_pqx_scale_{i}", None)) if n else None
                 if n and s.quant_format == MXFP8:
@@ -362,11 +362,11 @@ class PqxLinearMethod(LinearMethodBase):
                                              dtype=self.params_dtype)
             with self._urtq_pool.suppress_dispatch():
                 for warm in (x[:1], x):
-                    ops.pqx_urtq1_linear_fwd(warm, self._urtq_handle.plan_id, self._urtq_width, self.out_fp32, None)
+                    ops.pqx_urtq1_linear_fwd(warm, self._urtq_handle, self._urtq_width, self.out_fp32, None)
                 if self.is_lm_head:
                     ids = x.new_zeros((1,), dtype=torch.int32)
-                    ops.pqx_urtq1_columns_fwd(x[:1], ids, self._urtq_handle.plan_id, self.out_fp32, None)
-                    ops.pqx_urtq1_tiles_fwd(ids, self._urtq_handle.plan_id, self.d)
+                    ops.pqx_urtq1_columns_fwd(x[:1], ids, self._urtq_handle, self.out_fp32, None)
+                    ops.pqx_urtq1_tiles_fwd(ids, self._urtq_handle, self.d)
         if self._urtq_pool is not None:
             layer._pqx_urtq1_plans = (self._urtq_handle,) if self._urtq_handle else ()
             layer._pqx_urtq1_workspace = self._urtq_pool
@@ -433,7 +433,7 @@ class PqxLinearMethod(LinearMethodBase):
                     and eff_bias.device == self._device
                     and (compiling or (not eff_bias.is_neg() and not eff_bias.is_conj()))):
                 fused_bias, tail_bias = eff_bias, None
-        grouped = (kernel.pqx_urtq1_linear_fwd(x, self._urtq_handle.plan_id, self._urtq_width, self.out_fp32, fused_bias)
+        grouped = (kernel.pqx_urtq1_linear_fwd(x, ops.plan_ref(self._urtq_handle), self._urtq_width, self.out_fp32, fused_bias)
                    if self._urtq_handle is not None else None)
         if pure_urtq:
             out = grouped
@@ -451,7 +451,7 @@ class PqxLinearMethod(LinearMethodBase):
                     if not compiling and self._urtq_pool is not None:
                         self._urtq_pool.record(codec, "plain")
                 elif codec in (MXFP8, MXL1):
-                    slots.append(kernel.pqx_mxl1_linear_fwd(x, extra, end, self.out_fp32) if codec == MXL1 else
+                    slots.append(kernel.pqx_mxl1_linear_fwd(x, ops.plan_ref(extra), end, self.out_fp32) if codec == MXL1 else
                                  kernel.pqx_mx_linear_fwd(x, *extra, self.out_fp32))
                     if not compiling and x.numel():
                         self._urtq_pool.record(codec, "native")
@@ -487,7 +487,7 @@ class PqxLinearMethod(LinearMethodBase):
         if self._urtq_handle is None:
             return tile_ids.new_zeros((tile_ids.shape[0], self.d, TILE), dtype=torch.half)
         kernel = torch.ops.vllm if torch.compiler.is_compiling() else ops
-        return kernel.pqx_urtq1_tiles_fwd(tile_ids, self._urtq_handle.plan_id, self.d)
+        return kernel.pqx_urtq1_tiles_fwd(tile_ids, ops.plan_ref(self._urtq_handle), self.d)
 
     def apply_selected(self, layer, x, local_ids, bias=None):
         self._check_urtq_head(layer, local_ids, (1, 2))
@@ -498,7 +498,7 @@ class PqxLinearMethod(LinearMethodBase):
         if bias is not None and self._virtual_out:
             bias = bias[:self._urtq_width]
         kernel = torch.ops.vllm if torch.compiler.is_compiling() else ops
-        return kernel.pqx_urtq1_columns_fwd(x, local_ids, self._urtq_handle.plan_id, self.out_fp32, bias)
+        return kernel.pqx_urtq1_columns_fwd(x, local_ids, ops.plan_ref(self._urtq_handle), self.out_fp32, bias)
 
     def _activation_precision_contract_active(self) -> bool:
         """True when per-leaf activation precision is active for this checkpoint or layer."""

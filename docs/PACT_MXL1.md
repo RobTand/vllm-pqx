@@ -85,7 +85,9 @@ The DeepSeek V4.1 model class has no ROCm adapter yet, so on ROCm only the layer
 
 Two copies of one checkpoint can be live in one process. Their plan IDs are equal, because an ID is a key of the content.
 Each routed call finds its plans by the storage of its own slab. It never uses a plan of the other copy, and a slab without a
-live plan is refused. A graph thus holds only the device pointers of its own layer.
+live plan is refused. An eager call of an op without a slab, also during graph capture, passes the handle of its own layer.
+A CUDA or HIP graph thus holds only the device pointers of its own layer. A `torch.compile` graph of an op without a slab
+holds only the ID, so it runs the newest live copy.
 
 One `Mxfp4MoePlan` serves all MXL1 experts of a layer. It routes on the device and writes one FP32 term for each slot with a local
 MXL1 expert and a nonzero weight. It does not change the other slots, so the URTQ1 and MXFP4 terms stay in place.

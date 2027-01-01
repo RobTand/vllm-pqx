@@ -93,6 +93,19 @@ def test_dense_rates_and_private_plane(cpu, tmp_path, q):
     cfg.verify_complete_consumption(require_writes=True)
 
 
+def test_each_dense_copy_runs_its_own_plan(cpu, tmp_path):
+    """Equal content gives equal plan IDs. An eager call, also during graph capture, must use the plan of its own layer."""
+    planes, _ = _mxl1.source(NAME, 32, 32, 12)
+    artifact(tmp_path, planes, {NAME: 3})
+    layers = [cpu.linear.ColumnParallelLinear() for _ in range(2)]
+    methods = [linear(config(cpu, tmp_path), layer, NAME, planes, 32, 32) for layer in layers]
+    handles = [layer._pqx_mxl1_plans[0] for layer in layers]
+    assert handles[0].plan_id == handles[1].plan_id
+    for i, (method, layer) in enumerate(zip(methods, layers)):
+        method.apply(layer, torch.ones(3, 32, dtype=BF))
+        assert [h.plan.calls for h in handles] == [[3], [3]*i]
+
+
 @pytest.mark.parametrize("bad", [2, 2.75, 3.125, 4, True, "3", None])
 def test_invalid_rate_before_shard(tmp_path, bad):
     data, _ = _mxl1.source(NAME, 32, 32, 12)
@@ -823,7 +836,7 @@ def test_engine_checks_the_target_and_plans_before_binding(runtime, extension, m
 
 
 @pytest.mark.parametrize("rank", [0, 1])
-def test_grouped_linear_mixed(cpu, tmp_path, rank):
+def test_grouped_linear_mixed(cpu, forbid_plan_lookup, tmp_path, rank):
     planes, formats, urtq, refs = {}, {}, {}, []
     for g in range(8):
         name = f"{WO_A}.g{g}"
@@ -854,6 +867,7 @@ def test_grouped_linear_mixed(cpu, tmp_path, rank):
         param = params[key.removeprefix(WO_A+".")]
         param.weight_loader(param, t)
     method.process_weights_after_loading(layer)
+    forbid_plan_lookup()
     x = torch.eye(32, dtype=BF)[:, None].expand(-1, 4, -1)
     assert torch.equal(method.project(layer, x), torch.stack(refs[rank*4:rank*4+4], dim=1).to(BF))
     assert ops.resident_bytes_by_device(layer) == {"cpu": 540+1025+384+2048}

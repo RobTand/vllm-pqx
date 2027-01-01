@@ -1192,8 +1192,14 @@ def prepare_urtq1_moe(trellises, su, sv, codec, k2, rotation, g2l, h, i, topk, a
     return handle
 
 
+def plan_ref(h):
+    """What a call passes as its plan_id. Two copies of one checkpoint have equal IDs, so eager code, also during graph capture,
+    passes its own handle. A compiled graph can hold only the ID."""
+    return h.plan_id if torch.compiler.is_compiling() else h
+
+
 def _urtq1_handle(plan_id, t, *, moe=False, owner=None):
-    h = _URTQ1_PLANS.get(plan_id, owner=owner)
+    h = plan_id if isinstance(plan_id, _Urtq1Handle) else _URTQ1_PLANS.get(plan_id, owner=owner)
     require(h is not None and (h.topk is not None) == moe, f"URTQ1 invalid plan ID {plan_id!r}")
     require(t.device == h.device, f"URTQ1 expected plan device {h.device}, got {t.device}")
     return h
@@ -1354,7 +1360,7 @@ def _mxl1_linear_fake(x, plan_id, width, out_fp32):
 
 
 def pqx_mxl1_linear_fwd(x: Tensor, plan_id: str, width: int, out_fp32: bool) -> Tensor:
-    h = _MXL1_PLANS.get(plan_id)
+    h = plan_id if isinstance(plan_id, Mxl1Handle) else _MXL1_PLANS.get(plan_id)
     require(h is not None and not h.experts and x.device == h.device and x.ndim == 2 and x.dtype == torch.bfloat16
             and (x.shape[1], width) == (h.k, h.n), "invalid MXL1 linear inputs")
     out = _mxl1_linear_fake(x, plan_id, width, out_fp32)

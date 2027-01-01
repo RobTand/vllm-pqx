@@ -229,7 +229,7 @@ def test_qkv_groups_keep_per_leaf_scales_and_kv_replication(runtime, urtq_native
 
 
 @pytest.mark.parametrize("start,end", [(16, 48), (48, 48)])
-def test_head_virtual_lanes_and_sparse_ids(runtime, urtq_native, tmp_path, start, end):
+def test_head_virtual_lanes_and_sparse_ids(runtime, urtq_native, forbid_plan_lookup, tmp_path, start, end):
     data = payload("lm_head", k=16, n=48, rate=5)
     checkpoint(tmp_path, data, {"lm_head": descriptor(5)}, config={"tie_word_embeddings": False})
     layer = runtime.head()
@@ -239,6 +239,7 @@ def test_head_virtual_lanes_and_sparse_ids(runtime, urtq_native, tmp_path, start
     layer.shard_indices = SimpleNamespace(org_vocab_start_index=start, org_vocab_end_index=end)
     method = load_linear(runtime, tmp_path, layer, "lm_head", data, k=16, widths=[64],
                          ids={"lm_head": None}, column_size=128)
+    forbid_plan_lookup()
     raw = tensors(data)
     x = torch.ones(2, 16, dtype=torch.half)
     ids = torch.tensor([[0, 15, 0, 31, 32], [31, -1, 14, 14, 16]], dtype=torch.int32)
@@ -331,7 +332,7 @@ def test_stale_handle_and_fake_meta(runtime, urtq_native, tmp_path):
 
 
 @pytest.mark.parametrize("case", ["uniform", "split_ep", "tp1", "tp2", "empty"])
-def test_moe_native_binding_routes_and_resident_inventory(runtime, urtq_native, tmp_path, case):
+def test_moe_native_binding_routes_and_resident_inventory(runtime, urtq_native, forbid_plan_lookup, tmp_path, case):
     prefix = "model.layers.0.mlp.experts"
     h, i = 16, 32
     tp = 2 if case == "tp2" else 1
@@ -384,6 +385,7 @@ def test_moe_native_binding_routes_and_resident_inventory(runtime, urtq_native, 
         z = (a / (1 + torch.exp(-a)) * u.clamp(-limit, limit)) @ full[e, 2][start:stop]
         active = torch.where(ids == e, rw, 0)
         pred += z * active.sum(dim=1, keepdim=True)
+    forbid_plan_lookup()
     got = method.apply(layer, x, rw, ids)
     torch.testing.assert_close(got, pred.half(), atol=0.0005, rtol=0.001)
     if e_local:
@@ -943,6 +945,13 @@ def test_urtq1_linear_content_key_plan_ids_isolate_two_models_and_survive_reload
     layer_x2.tp_size, layer_x2.tp_rank = 1, 0
     method_x2 = load_linear(runtime, dir_x, layer_x2, "proj", data_x, k=k, widths=[n], ids={"proj": None})
     assert method_x2._urtq_handle.plan_id == id_x
+    # While both copies are live, an eager call of each one runs its own plan.
+    for method, layer, idle in ((method_x, layer_x, method_x2), (method_x2, layer_x2, method_x)):
+        calls, others = method._urtq_handle.plan.calls, list(idle._urtq_handle.plan.calls)
+        calls.clear()
+        assert torch.equal(method.apply(layer, x), out_x)
+        assert calls == [("full", 2)] and idle._urtq_handle.plan.calls == others
+    del method, layer, idle
     del method_x, layer_x
     gc.collect()
     assert torch.equal(ops.pqx_urtq1_linear_fwd(x, id_x, n, False, None), out_x)

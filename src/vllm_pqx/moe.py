@@ -509,7 +509,7 @@ class PqxMoEMethod(FusedMoEMethodBase):
         compiling = torch.compiler.is_compiling()
         kernel = torch.ops.vllm if compiling else ops
         if self._mx_offsets is None:
-            out = kernel.pqx_urtq1_moe_fwd(x, ids, weights, self._urtq_handle.plan_id, bool(self.boundary))
+            out = kernel.pqx_urtq1_moe_fwd(x, ids, weights, ops.plan_ref(self._urtq_handle), bool(self.boundary))
             if not compiling and x.numel():
                 self._urtq_pool.record_many(self._urtq_handle.codecs, "native")
             return out
