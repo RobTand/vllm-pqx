@@ -1,11 +1,13 @@
 """MXL1 admission, rank slicing, native MMA calls and live storage."""
 
 import contextlib
+import gc
 import itertools
 import json
 import runpy
 import struct
 import sys
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -589,6 +591,103 @@ def test_one_workspace_serves_every_layer_and_codec(cpu, tmp_path, monkeypatch):
     assert shared not in {t.data_ptr() for t in leases} and large == cfg._urtq_pool.workspace_bytes()
     with pytest.raises(ValueError, match="capture bounds"):
         lattice[0].work(x)
+
+
+@pytest.fixture
+def launched(monkeypatch):
+    """The plan object of each native routed call, in order."""
+    plans = []
+    for cls in (_native.MoePlan, _mxl1.MoePlan):
+        def run_into(self, *args, run=cls.run_into):
+            plans.append(self)
+            return run(self, *args)
+        monkeypatch.setattr(cls, "run_into", run_into)
+    return plans
+
+
+def copies(runtime, root, monkeypatch, codecs):
+    """Load one checkpoint two times. The copies have equal plan IDs, and capture bounds of 7 and 16 rows."""
+    out = []
+    for rows in (7, 16):
+        monkeypatch.setattr(ops, "urtq1_capture_bounds", lambda: ((), rows))
+        layer, method, _, _ = routed(runtime, root, 1, 0, codecs)
+        out.append((layer, method, [*layer._pqx_urtq1_plans, *layer._pqx_mxl1_plans]))
+    (_, _, first), (_, _, second) = out
+    assert [h.plan_id for h in first] == [h.plan_id for h in second]
+    return out
+
+
+COPIED = (MXL1,), (MXL1, "urtq1"), (*MIXED, MXL1)
+
+
+def same(plans, handles):
+    return [*map(id, plans)] == [id(h.plan) for h in handles]
+
+
+@pytest.mark.parametrize("codecs", COPIED)
+def test_each_copy_of_a_layer_runs_its_own_plans(cpu, tmp_path, monkeypatch, launched, codecs):
+    """A graph keeps the pointers of its plans after the other copy is gone. The older copy must thus never get a newer plan."""
+    (old, a, handles), (new, b, others) = copies(cpu, tmp_path, monkeypatch, codecs)
+    batch, results = request(7, len(codecs)), []
+    for capturing in (False, True):
+        monkeypatch.setattr(ops, "_capturing", lambda x: capturing)
+        for layer, method, own in ((old, a, handles), (new, b, others)):
+            launched.clear()
+            results.append(method.apply(layer, *batch))
+            assert same(launched, own)
+    dead = [weakref.ref(h) for h in others]
+    del new, b, others, layer, method, own
+    gc.collect()
+    assert all(ref() is None for ref in dead)
+    launched.clear()
+    results.append(a.apply(old, *batch))
+    assert same(launched, handles)
+    assert results[0].any() and all(torch.equal(got, results[0]) for got in results)
+    assert {h.owner for h in handles} == {ops._storage_key(old._pqx_moe_slab_0)}
+
+
+@pytest.mark.parametrize("codecs", COPIED)
+def test_each_copy_of_a_layer_keeps_its_own_capture_bound(cpu, tmp_path, monkeypatch, launched, codecs):
+    (old, a, _), (new, b, others) = copies(cpu, tmp_path, monkeypatch, codecs)
+    monkeypatch.setattr(ops, "_capturing", lambda x: True)
+    launched.clear()
+    b.apply(new, *request(8, len(codecs)))
+    assert same(launched, others)
+    launched.clear()
+    with pytest.raises(ValueError, match="capture bounds"):  # 16 rows are the bound of the newer copy only.
+        a.apply(old, *request(8, len(codecs)))
+    assert not launched
+
+
+@pytest.mark.parametrize("codecs", COPIED)
+def test_a_slab_without_a_live_plan_is_refused(cpu, tmp_path, monkeypatch, launched, codecs):
+    """The older copy is live and has the same plan IDs, but its plans do not belong to the slab of the call."""
+    (old, a, handles), (new, b, others) = copies(cpu, tmp_path, monkeypatch, codecs)
+    x, weights, ids = request(7, len(codecs))
+    call = dict(x=x, ids=ids, weights=weights, slab=new._pqx_moe_slab_0, offsets=b._mx_offsets.clone(), width=32, round_expert=True,
+                plan_id=b._urtq_handle.plan_id if b._urtq_handle else "", mxl1_id=b._mxl1_id)
+    launched.clear()
+    ops.pqx_mxfp4_moe_fwd(**call)
+    assert same(launched, others)
+    del new, b, others
+    gc.collect()
+    launched.clear()
+    for slab in (call["slab"], old._pqx_moe_slab_0.clone()):
+        with pytest.raises(ValueError, match="invalid MXL1 group"):
+            ops.pqx_mxfp4_moe_fwd(**(call | dict(slab=slab)))
+    assert not launched
+    ops.pqx_mxfp4_moe_fwd(**(call | dict(slab=old._pqx_moe_slab_0)))
+    assert same(launched, handles)
+
+
+@pytest.mark.parametrize("codecs", COPIED)
+def test_a_compiled_call_finds_the_plans_of_its_own_copy(cpu, vllm_ops, tmp_path, monkeypatch, launched, codecs):
+    """A compiled graph holds the plan IDs as constants. Only the slab argument names the copy."""
+    (old, a, handles), _second = copies(cpu, tmp_path, monkeypatch, codecs)
+    fn = torch.compile(lambda *batch: a.apply(old, *batch), backend="eager", fullgraph=True)
+    launched.clear()
+    fn(*request(7, len(codecs)))
+    assert same(launched, handles)
 
 
 def test_a_group_serves_only_its_own_geometry(cpu, tmp_path):

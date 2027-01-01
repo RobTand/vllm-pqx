@@ -83,6 +83,10 @@ For the offline encoder only, reserve `min(K*N//256, 64) * 256 * (65536 >> (q//4
 MXFP4 and MXFP8 peers need `sm_121a`. A layer without them does not load the SM121 kernels.
 The DeepSeek V4.1 model class has no ROCm adapter yet, so on ROCm only the layers run.
 
+Two copies of one checkpoint can be live in one process. Their plan IDs are equal, because an ID is a key of the content.
+Each routed call finds its plans by the storage of its own slab. It never uses a plan of the other copy, and a slab without a
+live plan is refused. A graph thus holds only the device pointers of its own layer.
+
 One `Mxfp4MoePlan` serves all MXL1 experts of a layer. It routes on the device and writes one FP32 term for each slot with a local
 MXL1 expert and a nonzero weight. It does not change the other slots, so the URTQ1 and MXFP4 terms stay in place.
 No call waits for the host. Routed MXL1 thus runs in eager mode, with `torch.compile`, and in CUDA or HIP graphs.

@@ -1,6 +1,7 @@
 """DSV4.1 source planes, local ownership and arithmetic at the two MoE boundaries."""
 
 import functools
+import gc
 import json
 import sys
 from pathlib import Path
@@ -277,6 +278,26 @@ def test_mixed_capture_and_pass_bound(native, tmp_path, monkeypatch, token):
         real = method.apply(layer, x[:m], weights[:m], ids[:m])
         assert fake.shape == real.shape == (m, 32) and fake.dtype == real.dtype == torch.float32
         assert fake.stride() == real.stride() == (32, 1)
+
+
+def test_a_mixed_layer_finds_its_trellis_plan_by_its_slab(native, tmp_path, monkeypatch):
+    """Two copies of a layer share the plan ID. Here the URTQ1 plan is the only plan of the call."""
+    seen, run = [], _native.MoePlan.run_into
+    (old, a, *_), (new, b, *_) = (routed(native, tmp_path, REFERENCE) for _ in range(2))
+    handles = a._urtq_handle, b._urtq_handle
+    assert handles[0].plan_id == handles[1].plan_id
+    plans, call = [h.plan for h in handles], (new._pqx_moe_slab_0, b._mx_offsets.clone(), 32, True, handles[0].plan_id)
+    monkeypatch.setattr(_native.MoePlan, "run_into", lambda self, *args: (seen.append(self), run(self, *args)))
+    x, weights, ids = torch.ones(1, 32, dtype=BF), torch.ones(1, 3), torch.arange(3)[None]
+    for layer, method, plan in ((old, a, plans[0]), (new, b, plans[1])):
+        method.apply(layer, x, weights, ids)
+        assert seen.pop() is plan and not seen
+    del new, b, layer, method, handles
+    gc.collect()
+    with pytest.raises(ValueError, match="invalid plan ID"):
+        ops.pqx_mxfp4_moe_fwd(x, ids, weights, *call)
+    a.apply(old, x, weights, ids)
+    assert seen.pop() is plans[0] and not seen
 
 
 def test_short_capture_reserves_every_routed_slot(native, tmp_path, monkeypatch):

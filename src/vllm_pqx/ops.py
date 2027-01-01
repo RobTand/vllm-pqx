@@ -775,7 +775,8 @@ class _Urtq1PlanRegistry:
             refs.append(ref)
             self._entries[plan_id] = refs
 
-    def get(self, plan_id):
+    def get(self, plan_id, *, owner=None):
+        """Return the newest live handle. With owner, return only the handle of the instance whose planes are in that storage."""
         if type(plan_id) is not str or not plan_id:
             return None
         with self._lock:
@@ -784,9 +785,10 @@ class _Urtq1PlanRegistry:
                 return None
             for ref in reversed(refs):
                 handle = ref()
-                if handle is not None:
+                if handle is not None and (owner is None or handle.owner == owner):
                     return handle
-            self._entries.pop(plan_id, None)
+            if owner is None:
+                self._entries.pop(plan_id, None)
             return None
 
     def __contains__(self, plan_id) -> bool:
@@ -992,9 +994,9 @@ def urtq1_capture_bounds():
 
 
 class _Urtq1Handle:
-    def __init__(self, plan, pool, device, k, n, *, plan_id, rows, selected=None, topk=None, codecs=()):
+    def __init__(self, plan, pool, device, k, n, *, plan_id, rows, selected=None, topk=None, codecs=(), owner=None):
         require(type(plan_id) is str and plan_id.startswith("urtq1:"), "URTQ1 invalid content-key plan ID")
-        self.plan, self.pool, self.device = plan, pool, device
+        self.plan, self.pool, self.device, self.owner = plan, pool, device, owner
         self.k, self.n, self.rows, self.selected, self.topk = k, n, rows, selected, topk
         self.codecs = codecs
         self.act = {}  # {leaf: declared activation format}
@@ -1184,14 +1186,14 @@ def prepare_urtq1_moe(trellises, su, sv, codec, k2, rotation, g2l, h, i, topk, a
         ),
         tensors=tuple(itertools.chain(trellises, su, sv, (g2l,))),
     )
-    handle = _Urtq1Handle(plan, pool, device, h, h, plan_id=plan_id, rows=rows, topk=topk, codecs=codecs)
+    handle = _Urtq1Handle(plan, pool, device, h, h, plan_id=plan_id, rows=rows, topk=topk, codecs=codecs, owner=_storage_key(trellises[0]))
     handle.act = {name: "bf16" for name, urtq1 in zip(names, codec) if urtq1}
     handle.fp32_only = not round_expert_bf16
     return handle
 
 
-def _urtq1_handle(plan_id, t, *, moe=False):
-    h = _URTQ1_PLANS.get(plan_id) if type(plan_id) is str else None
+def _urtq1_handle(plan_id, t, *, moe=False, owner=None):
+    h = _URTQ1_PLANS.get(plan_id, owner=owner)
     require(h is not None and (h.topk is not None) == moe, f"URTQ1 invalid plan ID {plan_id!r}")
     require(t.device == h.device, f"URTQ1 expected plan device {h.device}, got {t.device}")
     return h
@@ -1272,17 +1274,20 @@ def _urtq1_moe_fake(x, ids, weights, plan_id, out_fp32=False):
     return x.new_empty(x.shape, dtype=torch.float32 if out_fp32 else x.dtype)
 
 
-def pqx_urtq1_moe_fwd(x: Tensor, ids: Tensor, weights: Tensor, plan_id: str, out_fp32: bool = False) -> Tensor:
-    h = _urtq1_handle(plan_id, x, moe=True)
+def _urtq1_moe(h, x, ids, weights, out_fp32):
     require(out_fp32 or not h.fp32_only, "URTQ1 MoE partial sums need an FP32 output")
     x = _urtq1_input(x, h)
     require(ids.device == weights.device == x.device and ids.shape == weights.shape == (x.shape[0], h.topk)
             and ids.dtype in (torch.int32, torch.int64)
             and weights.dtype in (torch.half, torch.bfloat16, torch.float32), "URTQ1 invalid routing inputs")
-    out = _urtq1_moe_fake(x, ids, weights, plan_id, out_fp32)
+    out = _urtq1_moe_fake(x, ids, weights, h.plan_id, out_fp32)
     if out.numel():
         h.plan.run_into(x, _urtq1_plain(ids), _urtq1_plain(weights), out, h.work(x))
     return out
+
+
+def pqx_urtq1_moe_fwd(x: Tensor, ids: Tensor, weights: Tensor, plan_id: str, out_fp32: bool = False) -> Tensor:
+    return _urtq1_moe(_urtq1_handle(plan_id, x, moe=True), x, ids, weights, out_fp32)
 
 
 def _mxl1_plan(device, name, *methods):
@@ -1314,7 +1319,7 @@ class Mxl1Handle:
         self.device = trellises[0].device
         self.k, self.n = (size * TILE for size in trellises[0].shape[:2])
         self.experts, self.topk, self.round_expert = experts, topk, round_expert
-        self.pool, self.capture_rows = pool, rows
+        self.pool, self.capture_rows, self.owner = pool, rows, _storage_key(trellises[0])
         with torch.inference_mode(False):
             if experts:
                 local = {e: i for i, e in enumerate(experts)}
@@ -1398,7 +1403,8 @@ def pqx_mxfp4_moe_fwd(x: Tensor, ids: Tensor, weights: Tensor, slab: Tensor, off
             and slab.ndim == offsets.ndim == 1 and slab.is_contiguous() and offsets.is_contiguous()
             and ids.dtype in (torch.int32, torch.int64) and weights.dtype in (torch.half, torch.bfloat16, torch.float32),
             "invalid MX routing inputs")
-    lattice = _MXL1_PLANS.get(mxl1_id) if mxl1_id else None
+    # Two copies of one layer share their plan IDs. Each copy has its own slab, and a graph must hold the planes of its own copy.
+    lattice = _MXL1_PLANS.get(mxl1_id, owner=_storage_key(slab)) if mxl1_id else None
     require(not mxl1_id or lattice is not None and lattice.experts and lattice.device == x.device
             and (lattice.k, lattice.n, lattice.topk, lattice.round_expert) == (x.shape[1], width, ids.shape[1], round_expert),
             "invalid MXL1 group")
@@ -1418,7 +1424,8 @@ def _mx_moe_pass(x, ids, weights, slab, offsets, width, round_expert, plan_id, l
     topk, slots = ids.shape[1], ids.numel()
     if plan_id:
         # One term per slot. The URTQ1 plan writes zero to the slots of its peers, and each peer writes only its own slots.
-        terms = pqx_urtq1_moe_fwd(x.repeat_interleave(topk, 0), ids.reshape(-1, 1), weights.reshape(-1, 1), plan_id, True)
+        peer = _urtq1_handle(plan_id, x, moe=True, owner=_storage_key(slab))
+        terms = _urtq1_moe(peer, x.repeat_interleave(topk, 0), ids.reshape(-1, 1), weights.reshape(-1, 1), True)
     else:
         terms = x.new_zeros((slots, h), dtype=torch.float32)
     if offsets.numel():
@@ -1467,11 +1474,15 @@ def pqx_native_fp_linear_fwd(x: Tensor, weight: Tensor, weight_scale: Tensor, fm
     return get_native_fp(x.device).native_fp_linear(x, weight, weight_scale, fmt, backend=backend)
 
 
+def _storage_key(tensor):
+    """Two live tensors with bytes have equal keys only if they share one storage."""
+    return tensor.device, tensor.untyped_storage().data_ptr()
+
+
 def _resident_storages(tensors):
     seen = set()
     for tensor in tensors:
-        storage = tensor.untyped_storage()
-        key = tensor.device, storage.data_ptr()
+        storage, key = tensor.untyped_storage(), _storage_key(tensor)
         if storage.nbytes() and key not in seen:
             seen.add(key)
             yield key, storage.nbytes(), tensor
