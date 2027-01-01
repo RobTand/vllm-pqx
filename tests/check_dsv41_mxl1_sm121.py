@@ -2,8 +2,10 @@
 Each layer runs eagerly and in a real CUDA graph. check_mxl1_xplat.py uses the same functions on every native target."""
 
 import gc
+import hashlib
 import itertools
 import json
+import os
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +18,7 @@ import _mxl1
 from _checkpoint import MODEL, configured, dense, write
 from _urtq1 import QUARTER, V11, decode_k4
 from check_dsv41_sm121 import BF, FFN, census, plane
-from vllm_pqx import ops
+from vllm_pqx import __version__, ops
 from vllm_pqx.config import PqxConfig
 from vllm_pqx.linear import PqxLinearMethod
 from vllm_pqx.moe import PqxMoEMethod
@@ -26,24 +28,40 @@ from vllm_pqx.spec_ext import MOE_FP32_PARTIAL_TOKEN, MOE_REFERENCE_TOKEN, MX_TO
 
 MIB = 1 << 20
 ALLOCATED_LIMIT, CACHE_LIMIT = 256*MIB, 128*MIB
-D, ROWS, RANKS = 256, (1, 37, 2051), ((1, 0), (2, 0), (2, 1))
+H, I = 256, 128  # the widths of a routed expert on one rank. They differ, so a plan that swaps them cannot pass.
+ROWS, RANKS = (1, 37, 2051), ((1, 0), (2, 0), (2, 1))
 MIXED = MXL1, "urtq1", MXFP4, MXL1  # the codec of each global expert ID
-SLOTS = {"urtq1": 3*(14336 + 512 + 512), MXFP4: 3*(32768 + 2048)}  # the slab bytes of one expert
+SLOTS = {"urtq1": 3*(7168 + 512 + 256), MXFP4: 3*(16384 + 1024)}  # the slab bytes of one expert
 STEP = .15625
+COUNTERS = "allocation.all.allocated", "requested_bytes.all.allocated", "segment.all.allocated", "requested_bytes.all.current"
 
 
-def requested():
-    """The exact bytes of all live allocations. memory_allocated() also counts the rest of each block, which can be 1 MiB."""
-    return torch.cuda.memory_stats()["requested_bytes.all.current"]
+def provenance():
+    """Print what this run imported. A launcher can name its pin files: PQX_PIN_PLUGIN is PIN_MXL1.json and PQX_PIN_EXT is
+    wheel_contract.json. A package does not store its commit, so the source digest and the build facts stand for it."""
+    import pqx_ext
+
+    root, source = Path(ops.__file__).resolve().parent, hashlib.sha256()
+    for p in sorted(root.rglob("*.py")):
+        source.update(p.relative_to(root).as_posix().encode() + b"\0" + hashlib.sha256(p.read_bytes()).hexdigest().encode() + b"\n")
+    assert _mxl1.contract_digest() == _mxl1.CONTRACT_SHA256
+    for name, facts in dict(PQX_PIN_PLUGIN=dict(source_sha256=source.hexdigest(), contract_sha256=_mxl1.CONTRACT_SHA256),
+                            PQX_PIN_EXT=dict(version=pqx_ext.__version__, torch=str(torch.__version__), cuda=torch.version.cuda,
+                                             hip=torch.version.hip)).items():
+        pin = json.loads(Path(os.environ[name]).read_text()) if name in os.environ else None
+        assert pin is None or all(pin.get(k) == v for k, v in facts.items()), (name, pin, facts)
+        print(name, json.dumps(facts | dict(commit=pin and pin.get("commit", pin.get("source_commit")))))
+    print(root, __version__, pqx_ext.__file__, pqx_ext.info())
 
 
 def baseline(device):
-    if device == "cuda":
+    """The exact bytes of all live allocations. memory_allocated() also counts the rest of each block, which can be 1 MiB."""
+    if torch.device(device).type == "cuda":
         gc.collect()
-        torch.cuda.synchronize()
+        torch.cuda.synchronize(device)
         torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
-        return requested()
+        torch.cuda.reset_peak_memory_stats(device)
+        return torch.cuda.memory_stats(device)["requested_bytes.all.current"]
 
 
 def verify_memory(before, sizes, workspace, live, allocated, reserved, peak_allocated, peak_reserved):
@@ -67,10 +85,12 @@ def verify_layer(layer, before, tp=1, rank=0, rows=0, codecs=()):
     assert layer._pqx_urtq1_workspace.workspace_bytes() == workspace, "shared workspace"
     if before is None:
         return
-    torch.cuda.synchronize()
-    sizes = [t.untyped_storage().nbytes() for t in ops.resident_tensors(layer, device="cuda")]
-    stats = dict(live=requested(), allocated=torch.cuda.memory_allocated(), reserved=torch.cuda.memory_reserved(),
-                 peak_allocated=torch.cuda.max_memory_allocated(), peak_reserved=torch.cuda.max_memory_reserved())
+    device = next(layer.parameters()).device
+    torch.cuda.synchronize(device)
+    sizes = [t.untyped_storage().nbytes() for t in ops.resident_tensors(layer, device=device)]
+    stats = dict(live=torch.cuda.memory_stats(device)["requested_bytes.all.current"],
+                 allocated=torch.cuda.memory_allocated(device), reserved=torch.cuda.memory_reserved(device),
+                 peak_allocated=torch.cuda.max_memory_allocated(device), peak_reserved=torch.cuda.max_memory_reserved(device))
     print(json.dumps(dict(tp=tp, rank=rank, rows=rows, activation=activation, sizes=sizes, workspace=workspace,
                           before=before, allocated_limit=ALLOCATED_LIMIT, cache_limit=CACHE_LIMIT, **stats)), flush=True)
     verify_memory(before, sizes, workspace, **stats)
@@ -84,31 +104,46 @@ def capture(fn):
     return graph.replay, out
 
 
+def run_graph(replay, device):
+    """Replay one time. A temporary allocation leaves the live bytes as they were, so compare the counters of all past allocations."""
+    if torch.device(device).type != "cuda":
+        return replay()
+
+    def counters():
+        stats = torch.cuda.memory_stats(device)
+        return [stats[k] for k in COUNTERS]
+
+    torch.cuda.synchronize(device)  # The graph has its own stream.
+    before = counters()
+    replay()
+    torch.cuda.synchronize(device)
+    assert counters() == before, ("a replay allocated memory", before, counters())
+
+
 def replays(call, requests, exact, device):
-    """Run each request eagerly. Then capture one call and replay it with the inputs of each request at the same addresses."""
-    static, eager = [t.to(device, copy=True) for t in requests[0]], []
-    sync, live = (torch.cuda.synchronize, requested) if device == "cuda" else (lambda: None, lambda: 0)
+    """Run each request eagerly. Then capture one call and replay it with the bytes of each request at the same addresses.
+    After each replay, an eager call with the next request must not change the output of the graph."""
+    def fresh(request):
+        return call(*(t.to(device) for t in request))
 
-    def load(request):
-        for dst, src in zip(static, request, strict=True):
-            dst.copy_(src)
-        sync()
+    def same(a, b):
+        return torch.equal(a.view(torch.uint8), b.view(torch.uint8))
 
-    for request in requests:
-        load(request)
-        eager.append(call(*static))
+    eager = [fresh(r) for r in requests]
     for got, want in zip(eager, exact):
         torch.testing.assert_close(got.cpu(), want, rtol=0, atol=0, msg=lambda s: "eager MXL1 output: " + s)
-    assert not any(torch.equal(a, b) for a, b in itertools.pairwise(eager)), "the requests must differ"
+    after = [*zip(requests, eager)][1:] + [(requests[0], eager[0])]
+    assert not any(same(a, b) for a, (_, b) in zip(eager, after)), "the requests must differ"
+    static = [t.to(device, copy=True) for t in requests[0]]
     replay, out = capture(lambda: call(*static))
-    held = live()
-    for request, want in zip(requests, eager, strict=True):
-        load(request)
-        replay()
-        sync()
-        assert torch.equal(out, want), "graph replay"
-        assert torch.equal(call(*static), want) and torch.equal(out, want), "an eager call and the graph share memory"
-    assert live() == held, "a replay allocated memory"
+    for request, want, (other, result) in zip(requests, eager, after, strict=True):
+        for dst, src in zip(static, request, strict=True):
+            dst.copy_(src)
+        run_graph(replay, device)
+        assert same(out, want), "graph replay"
+        kept = out.clone()
+        assert same(fresh(other), result), "eager call after a replay"
+        assert same(out, kept), "an eager call changed the output of the graph"
 
 
 def verify_calls(layer, codecs, calls):
@@ -181,35 +216,36 @@ def load_experts(root, tp, rank, device, codecs):
         size += SLOTS.get(codec, 0)
         for i, (r, code) in enumerate(zip(("w1", "w3", "w2"), (0x21, 0xB4, 0x53))):
             name, q = f"{FFN}.{e}.{r}", (10, 13, 15, 12, 14)[(i + 3*e) % 5]
-            k, n = (D*tp, D) if r == "w2" else (D, D*tp)
+            k, n = (I, H) if r == "w2" else (H, I)  # on one rank
+            full_k, full_n = (k*tp, n) if r == "w2" else (k, n*tp)
             if codec == MXL1:
                 formats[name] = 3 if q == 12 else q/4
-                scales = torch.full((n, k//32), 124 + (r == "w3"), dtype=torch.uint8)
+                scales = torch.full((full_n, full_k//32), 124 + (r == "w3"), dtype=torch.uint8)
                 scales[1::2] += 1
-                scales[D:] += 1
-                scales[:, D//32:] += 1
+                scales[n:] += 1
+                scales[:, k//32:] += 1
                 scales[0, -1] = 123
-                tr = torch.randint(-32768, 32768, (k//16, n//16, 4*q), dtype=torch.int16,
+                tr = torch.randint(-32768, 32768, (full_k//16, full_n//16, 4*q), dtype=torch.int16,
                                    generator=torch.Generator().manual_seed(41 + q + 100*e))
-                data[name+".mxl1_plane"] = plane(pqx_ext.mxfp4_plane(scales, torch.zeros(n, k//2, dtype=torch.uint8)), "I16")
+                data[name+".mxl1_plane"] = plane(pqx_ext.mxfp4_plane(scales, torch.zeros(full_n, full_k//2, dtype=torch.uint8)), "I16")
                 data[name+".mxl1_trellis"] = plane(tr, "I16")
                 shard = scales.chunk(tp, int(r == "w2"))[rank].contiguous()
-                planes.append(pqx_ext.mxfp4_plane(shard, torch.zeros(D, D//2, dtype=torch.uint8)))
-                size += D*D*q//32 + planes[-1].nbytes
+                planes.append(pqx_ext.mxfp4_plane(shard, torch.zeros(n, k//2, dtype=torch.uint8)))
+                size += k*n*q//32 + planes[-1].nbytes
                 # Decode the source slice independently on CPU. Zero source nibbles give the stretch floor.
                 table = {s: 3.53125*2.**(s-127) for s in shard.unique().tolist()}
                 local[e, r] = _mxl1.matrix(tr.chunk(tp, int(r != "w2"))[rank], shard.numpy(), table)
             elif codec == MXFP4:
                 formats[name] = MXFP4
-                w = torch.zeros(n, k//2, dtype=torch.uint8)
-                w[:, ::D//2] = code
+                w = torch.zeros(full_n, full_k//2, dtype=torch.uint8)
+                w[:, ::k//2] = code
                 data[name+".weight"] = plane(w, "I8")
-                data[name+".scale"] = plane(torch.full((n, k//32), 127, dtype=torch.uint8), "F8_E8M0")
+                data[name+".scale"] = plane(torch.full((full_n, full_k//32), 127, dtype=torch.uint8), "F8_E8M0")
             else:
-                data.update(dense(name, 1.75, d=k, n=n))
-                for suffix, length in ((".su", k), (".sv", n)):
+                data.update(dense(name, 1.75, d=full_k, n=full_n))
+                for suffix, length, step in ((".su", full_k, k), (".sv", full_n, n)):
                     scale = torch.zeros(length, dtype=torch.half)
-                    scale[::D] = 1
+                    scale[::step] = 1
                     data[name+suffix] = plane(scale, "F16")
     count, lattice, urtq, mx = len(codecs), codecs.count(MXL1), codecs.count("urtq1"), codecs.count(MXFP4)
     tables = 192*lattice + 8*count + (148*urtq + 8*count if urtq else 0) + (8*count if mx else 0)
@@ -225,7 +261,7 @@ def load_experts(root, tp, rank, device, codecs):
     method = PqxMoEMethod(moe, cfg.checkpoint.leaves, prefix=FFN, config=cfg)
     before = baseline(device)
     with torch.device(device):
-        method.create_weights(layer, count, D, D, BF)
+        method.create_weights(layer, count, H, I, BF)
     mapped = cfg.get_checkpoint_weight_mapper().apply(reversed(tensors.items()))
     list(layer.load_weights((key.removeprefix(FFN+"."), t) for key, t in mapped))
     method.process_weights_after_loading(layer)
@@ -239,17 +275,25 @@ def load_experts(root, tp, rank, device, codecs):
     assert [t.untyped_storage().nbytes() for t in (g2l, table)] == [8*count, 192*lattice]
     assert not ops.urtq1_dispatch_counts(layer)
 
+    def term(e, a, p):
+        """The complete FP32 output of expert e for input column a and route weight p."""
+        if codecs[e] == MXL1:
+            return (mid(a*local[e, "w1"][0], a*local[e, "w3"][0], p).double() @ local[e, "w2"].double()).float()
+        y = torch.zeros(len(a), H)
+        if codecs[e] == MXFP4:
+            return y + 4.5*mid(a*.5, a*2, p)
+        y[:, :1] = z*mid(a*z, a*z, p)
+        return y
+
     def exact(x, weights, ids, rounding=tp == 1):
-        a, total = x[:, :1].float(), torch.zeros(len(x), D)
-        route = torch.zeros(len(x), count+1).scatter_(1, ids % (count+1), weights)  # An empty slot goes to the last column.
-        for e, codec in enumerate(codecs):  # the order of the layer's own sum
-            p, y = route[:, e:e+1], torch.zeros(len(x), D)
-            if codec == MXL1:
-                y = (mid(a*local[e, "w1"][0], a*local[e, "w3"][0], p).double() @ local[e, "w2"].double()).float()
-            elif codec == MXFP4:
-                y += 4.5*mid(a*.5, a*2, p)
-            else:
-                y[:, :1] = z*mid(a*z, a*z, p)
+        """Add one term for each slot in the order of the global IDs. Each slot stands alone. An ID that names no expert adds zero."""
+        total, (ids, order) = torch.zeros(len(x), H), ids.sort(dim=1, stable=True)
+        weights = weights.gather(1, order)
+        for slot in range(ids.shape[1]):
+            y = torch.zeros(len(x), H)
+            for e in range(count):
+                rows = (ids[:, slot] == e).nonzero().flatten()
+                y[rows] = term(e, x[rows, :1].float(), weights[rows, slot, None])
             total += y.bfloat16().float() if rounding else y
         return total
 
@@ -257,20 +301,25 @@ def load_experts(root, tp, rank, device, codecs):
 
 
 def request(m, count, case=0):
-    """One input column and power-of-two route weights keep each FP32 sum exact. Each case moves the routes, an empty slot
-    and a zero weight. STEP keeps each activation away from a BF16 midpoint, so an expf with a few ULP of error is exact too."""
-    x, order = torch.zeros(m, D, dtype=BF), (torch.arange(count) + case) % count
-    x[:, 0] = ((torch.arange(m) + case) % 4 + 1)*STEP
-    weights, ids = (.5**(order + 1)).repeat(m, 1), order.flip(0).repeat(m, 1)
-    ids[(case + 1) % 3::3, 1] = -1
-    weights[(case + 2) % 3::3, 0] = 0
-    return x, weights, ids
+    """Four kinds of token take turns: every expert, one expert two times, an ID past the last expert, and an empty slot with a
+    zero weight. One input column and power-of-two route weights keep each FP32 sum exact. A repeated expert has equal weights,
+    because the router sort gives equal IDs no fixed order. STEP keeps each activation away from a BF16 midpoint, so a SiLU with
+    a few ULP of error is exact too."""
+    order = (torch.arange(count) + case) % count
+    ids, weights = order.flip(0).repeat(4, 1), (.5**(order + 1)).repeat(4, 1)
+    ids[1, 1], weights[1, 1] = ids[1, 0], weights[1, 0]
+    ids[2, 0] = count
+    ids[3, 1], weights[3, 0] = -1, 0
+    x, kind = torch.zeros(m, H, dtype=BF), (torch.arange(m) + case) % 4
+    x[:, 0] = ((torch.arange(m)//4 + case) % 4 + 1)*STEP
+    return x, weights[kind], ids[kind]
 
 
 def noise(m, count):
-    """Every input column and route weight is active. The sums are not exact, so only eager and graph calls can be compared."""
+    """Every input column is active, and the IDs are random: empty, repeated or past the last expert. The sums are not exact, so
+    only eager and graph calls can be compared."""
     g = torch.Generator().manual_seed(m)
-    return torch.randn(m, D, generator=g).to(BF), torch.rand(m, count, generator=g), torch.rand(m, count, generator=g).argsort(1)
+    return torch.randn(m, H, generator=g).to(BF), torch.rand(m, count, generator=g), torch.randint(-1, count + 2, (m, count), generator=g)
 
 
 def routed(root, tp, rank, device, rows=ROWS, codecs=MIXED):
@@ -281,7 +330,7 @@ def routed(root, tp, rank, device, rows=ROWS, codecs=MIXED):
         want = exact(*batch)
         assert tp == 1 or not torch.equal(want, exact(*batch, rounding=True)), "fixture must expose premature TP rounding"
         got = method.apply(layer, *(t.to(device) for t in batch))
-        assert got.stride() == (D, 1) and got.dtype == torch.float32
+        assert got.stride() == (H, 1) and got.dtype == torch.float32
         torch.testing.assert_close(got.cpu(), want, rtol=0, atol=0, msg=lambda s: "mixed MXL1 output: " + s)
         del got
         verify_layer(layer, before, tp, rank, m, codecs)
@@ -327,10 +376,8 @@ if __name__ == "__main__":
     assert Path(pqx_ext.__file__).resolve().parent == Path("/scratch/ext/pqx_ext")
     assert torch.cuda.get_allocator_backend() == "native"
     assert pqx_ext.urtq1_target(0) == "sm_121a" and torch.cuda.get_device_capability() == (12, 1)
-    print(pqx_ext.__file__, pqx_ext.info(), torch.__version__)
-    assert _mxl1.contract_digest() == _mxl1.CONTRACT_SHA256
-    print("MXL1_RUNTIME_CONTRACT", _mxl1.CONTRACT_SHA256)
+    provenance()
     with tempfile.TemporaryDirectory() as root, torch.inference_mode():
-        check(Path(root), "cuda")
+        check(Path(root), torch.device("cuda", 0))
         torch.cuda.synchronize()
     print("PASS SM121 MXL1")

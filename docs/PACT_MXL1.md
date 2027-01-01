@@ -102,10 +102,14 @@ Keep the release gate closed until the real device checks pass: `tests/check_dsv
 ## Device fixture limits
 
 Both device gates use the native PyTorch allocator. They keep the reference matrices on the CPU.
-Each layer runs eagerly and in a captured graph. Each replay must equal the eager call, and the exact fixtures must equal the CPU reference.
+Each layer runs eagerly and in a captured graph. The routed layers have H = 256 and I = 128. Their tokens include empty slots,
+zero weights, repeated experts and IDs past the last expert. The exact fixtures must equal a CPU reference that adds each slot alone.
+Each replay gets new inputs at the same addresses and must equal the eager call bit for bit. After each replay, an eager call
+with other inputs must not change the output of the graph.
 At bind, after each eager call and after each graph is released, the increase in requested bytes must equal the sum of the unique
 resident storage sizes and the shared workspace at its reserved bound. The allocator counts these bytes before it rounds.
-A larger call must not keep more workspace. A replay must not allocate memory.
+A larger call must not keep more workspace. During a replay, no allocator counter of past allocations may move. The live bytes
+alone would not show a temporary allocation.
 For each test rank, limit peak allocated memory to 256 MiB and peak reserved memory to 384 MiB.
 Limit reserved bytes minus allocated bytes to 128 MiB at each sample and for the two peak values.
 These limits apply only to the synthetic gate. A full model needs its own device budget.

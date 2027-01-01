@@ -1070,37 +1070,86 @@ def test_sm121_allocator_and_activation_rejections(cpu, tmp_path, monkeypatch):
             gate.verify_layer(layer, None, 2, 1, 2051, MIXED)
 
 
-def test_device_only_parts_of_the_gates(cpu, extension, tmp_path, monkeypatch, capsys):
-    """A device run must not be the first run of this code: the byte report, the capture helper and the entry point."""
+def test_gate_detects_an_eager_call_that_writes_the_graph_output(sm121, monkeypatch):
+    """Equal inputs would hide this fault, so the eager call between two replays takes the next request."""
+    out, captured = torch.empty(2, 4), []
+
+    def call(x):
+        y = 2*x
+        if captured:
+            out.copy_(y)
+        return y
+
+    def capture(fn):
+        captured.append(fn)
+        return fn, out
+
+    monkeypatch.setattr(sm121, "capture", capture)
+    with pytest.raises(AssertionError, match="an eager call changed the output of the graph"):
+        sm121.replays(call, [(torch.full((2, 4), float(i)),) for i in (1, 2, 3)], [], "cpu")
+
+
+@pytest.fixture
+def stub_cuda(monkeypatch, extension):
+    """Each torch.cuda function that only the device gates call. The current device is cuda:1."""
     import check_dsv41_mxl1_sm121 as gate
 
-    layer, _, _, _ = routed(cpu, tmp_path, 1, 0)
-    resident, stats = ops.resident_tensors, {"requested_bytes.all.current": 5}
+    stats = dict.fromkeys(gate.COUNTERS, 5)
     for name, value in dict(synchronize=None, empty_cache=None, reset_peak_memory_stats=None, memory_stats=stats, memory_allocated=1 << 20,
-                            memory_reserved=1 << 20, max_memory_allocated=1 << 20, max_memory_reserved=1 << 20,
+                            memory_reserved=1 << 20, max_memory_allocated=1 << 20, max_memory_reserved=1 << 20, current_device=1,
                             get_allocator_backend="native", get_device_name="test").items():
         monkeypatch.setattr(torch.cuda, name, lambda *args, value=value: value)
-    before = gate.baseline("cuda")
-    stats["requested_bytes.all.current"] += sum(ops.resident_bytes_by_device(layer).values()) + layer._pqx_urtq1_workspace.workspace_bytes()
-    with monkeypatch.context() as patch:
-        patch.setattr(ops, "resident_tensors", lambda layer, device: resident(layer))
-        gate.verify_layer(layer, before, rows=7, codecs=MIXED)
-        stats["requested_bytes.all.current"] += 1
-        with pytest.raises(AssertionError, match="unexpected CUDA bytes"):
-            gate.verify_layer(layer, before, rows=7, codecs=MIXED)
+    extension.info, extension.__file__ = dict, "pqx_ext"
+    return gate, stats, torch.device("cuda", 1)
 
+
+def test_gate_counts_exact_device_bytes(cpu, stub_cuda, tmp_path):
+    gate, stats, device = stub_cuda
+    layer, _, _, _ = routed(cpu, tmp_path, 1, 0)
+    before = gate.baseline(device)
+    assert before == 5
+    stats["requested_bytes.all.current"] += sum(ops.resident_bytes_by_device(layer).values()) + layer._pqx_urtq1_workspace.workspace_bytes()
+    gate.verify_layer(layer, before, rows=7, codecs=MIXED)
+    stats["requested_bytes.all.current"] += 1
+    with pytest.raises(AssertionError, match="unexpected CUDA bytes"):
+        gate.verify_layer(layer, before, rows=7, codecs=MIXED)
+
+
+def test_gate_detects_an_allocation_in_a_replay(runtime, stub_cuda, monkeypatch):
+    """A temporary allocation moves only the counters of past allocations. Any one of them is enough."""
+    gate, stats, device = stub_cuda
+    gate.run_graph(lambda: None, device)
+    for key in gate.COUNTERS:
+        with pytest.raises(AssertionError, match="a replay allocated memory"):
+            gate.run_graph(lambda: stats.update({key: stats[key] + 1}), device)
     monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: SimpleNamespace(replay="replay"))
     monkeypatch.setattr(torch.cuda, "graph", lambda graph: contextlib.nullcontext())
     assert gate.capture(lambda: "out") == ("replay", "out")
 
+
+def test_gate_pins_and_entry_point(cpu, stub_cuda, extension, tmp_path, monkeypatch, capsys):
+    gate, _, device = stub_cuda
+    gate.provenance()
+    facts = dict(line.split(" ", 1) for line in capsys.readouterr().out.splitlines()[:2])
+    for name, commit in (("PQX_PIN_PLUGIN", "commit"), ("PQX_PIN_EXT", "source_commit")):
+        pin, path = json.loads(facts[name]), tmp_path/name
+        assert pin.pop("commit") is None
+        monkeypatch.setenv(name, str(path))
+        for key in pin:
+            path.write_text(json.dumps(pin | {key: "other"}))
+            with pytest.raises(AssertionError, match=name):
+                gate.provenance()
+        path.write_text(json.dumps(pin | {commit: "abc123"}))
     calls, script = [], str(Path(__file__).with_name("check_mxl1_xplat.py"))
     monkeypatch.setattr(gate, "check", lambda *args: calls.append(args))
-    extension.urtq1_target, extension.info, extension.__file__ = lambda index: "gfx1201", dict, "pqx_ext"
+    extension.urtq1_target = {1: "gfx1201"}.get
+    capsys.readouterr()
     runpy.run_path(script, run_name="__main__")
-    (_, device, layers), = calls
-    assert device == "cuda" and not any(MXFP4 in codecs for codecs in layers)
-    assert capsys.readouterr().out.endswith("PASS gfx1201 MXL1\n")
-    extension.urtq1_target = lambda index: "sm_75"
+    out = capsys.readouterr().out
+    assert out.count("abc123") == 2 and "cuda:1 gfx1201 test" in out and out.endswith("PASS gfx1201 MXL1\n")
+    (_, used, layers), = calls
+    assert used == device and not any(MXFP4 in codecs for codecs in layers)
+    extension.urtq1_target = {1: "sm_75", 0: "sm_86"}.get
     with pytest.raises(AssertionError, match="sm_75"):
         runpy.run_path(script, run_name="__main__")
 
