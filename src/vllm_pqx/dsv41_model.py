@@ -74,16 +74,14 @@ def check_engine(vllm_config, topology):
             f"vLLM keys the Engram, KV and graph settings of DeepSeek V4.1 on its architecture name: config.json must have [{ARCHITECTURE!r}]")
     require(vllm_config.quant_config.release is not None and vllm_config.load_config.load_format == LOAD_FORMAT,
             f"DeepSeek V4.1 serves a pinned release: set {RELEASE_ENV} and --load-format {LOAD_FORMAT}")
-    formats = {leaf.quant_format for leaf in vllm_config.quant_config.checkpoint.leaves.values()}
+    leaves = vllm_config.quant_config.checkpoint.leaves.values()
+    formats = {leaf.quant_format for leaf in leaves}
     if (MXFP4 in formats or MXL1 in formats) and parallel.enable_expert_parallel:
         require_mx_ep(parallel.tensor_parallel_size * parallel.data_parallel_size)
     if MXL1 in formats:
-        from .ops import require_mxl1
-        require_mxl1(torch.get_default_device())
-        if any(s.quant_format == MXL1 and ".experts." in s.name for s in vllm_config.quant_config.checkpoint.leaves.values()):
-            mode = vllm_config.compilation_config.cudagraph_mode
-            require(model.enforce_eager or mode is None or mode.name == "NONE",
-                    "MXL1 expert grouping requires --enforce-eager or cudagraph_mode NONE")
+        from .ops import require_mxl1, require_mxl1_moe
+        routed = any(leaf.quant_format == MXL1 and ".experts." in leaf.name for leaf in leaves)
+        (require_mxl1_moe if routed else require_mxl1)(torch.get_default_device())
     if not formats.isdisjoint(MX_FORMATS):
         device = torch.get_default_device()
         require(device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 1), "DSV4.1 MX requires SM121")

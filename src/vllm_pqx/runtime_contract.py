@@ -300,12 +300,14 @@ DSV41_NATIVE_CONTRACT = {
 
 
 MXL1_RUNTIME_CONTRACT = {
-    "schema": "vllm_pqx.mxl1.v1", "capability_token": MXL1_TOKEN, "targets": ("sm_121a",),
+    "schema": "vllm_pqx.mxl1.v1", "capability_token": MXL1_TOKEN, "targets": tuple(sorted(URTQ1_CUDA_TARGETS | URTQ1_ROCM_TARGETS)),
     "quant_format": MXL1, "rates": MXL1_RATES, "activation": "bf16", "rotation": "none",
     "plan": "Mxfp4LatticePlan", "planes": ("mxl1_trellis", "mxl1_plane"), "exponents": (114, 140),
     "leaf_bytes": "mxl1_leaf_bytes", "table_bytes": "dsv41_moe_table_bytes", "workspace_bytes": 0,
     "moe": {"unit": ("w1", "w3", "w2"), "ep_size": 1, "pass_rows": MX_MOE_PASS_ROWS,
-            "trellis_alignment": SLAB_ALIGNMENT, "boundaries": tuple(MOE_BOUNDARIES), "cuda_graph": False},
+            "trellis_alignment": SLAB_ALIGNMENT, "boundaries": tuple(MOE_BOUNDARIES), "plan": "Mxfp4MoePlan",
+            "table_bytes_per_expert": 192, "g2l_bytes_per_global_expert": 8, "workspace_bytes": "Mxfp4MoePlan.workspace_bytes",
+            "cuda_graph": True},
 }
 
 
@@ -399,13 +401,19 @@ def require_mx_ep(ep_size, *, complete=True):
     require(ep_size == 1 and complete, "MXFP4 or MXL1 needs EP=1 to sum in global expert ID order")
 
 
+def mxl1_moe_table_bytes(e, global_e):
+    """Mxfp4MoePlan keeps a 64-byte entry for each projection of its local experts and an I64 map of the global expert IDs."""
+    require(type(e) is type(global_e) is int and 0 <= e <= global_e, "invalid MXL1 MoE byte inventory")
+    return 192 * e + 8 * global_e if e else 0
+
+
 def dsv41_moe_table_bytes(urtq, mx, global_e, *, mxl1=0, ep_size=1):
-    """Only MXFP4 and URTQ1 keep a device map. MXL1 groups use host plan handles."""
+    """Each codec in the layer keeps its own map of the global expert IDs. MXL1 and URTQ1 also keep a table."""
     require(type(mx) is type(urtq) is type(mxl1) is type(global_e) is int and min(mx, mxl1) >= 0
             and mx + urtq + mxl1 <= global_e, "invalid MX expert counts")
     if mx or mxl1:
         require_mx_ep(ep_size, complete=mx + urtq + mxl1 == global_e)
-    return urtq1_moe_table_bytes(urtq, 3, global_e) + (8 * global_e if mx else 0)
+    return urtq1_moe_table_bytes(urtq, 3, global_e) + (8 * global_e if mx else 0) + mxl1_moe_table_bytes(mxl1, global_e)
 
 
 _NATIVE_CODEC_ALIASES = frozenset((*NATIVE_FORMATS, "fp8_e4m3_channel", "fp8_e4m3_block", MXFP8, MXL1))

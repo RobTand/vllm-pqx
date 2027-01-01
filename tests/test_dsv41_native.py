@@ -1,5 +1,6 @@
 """DSV4.1 source planes, local ownership and arithmetic at the two MoE boundaries."""
 
+import functools
 import json
 import sys
 from pathlib import Path
@@ -98,20 +99,20 @@ def project(x, weight, scale, out, *, routing=None, role=-1):
         expanded[slots.long()] = experts.repeat_interleave(16)
         experts = expanded[:-1]
     n, k = out.size(1) // (2 if role == 0 else 1), x.size(1)
-    values = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6])
+    values, starts = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6]), offsets.tolist()
+    size, gap = n*k//2, ((n*k//2 + 255)//256)*256
+
+    @functools.cache
+    def matrix(expert, j):
+        pos = starts[expert] + j*(gap + ((n*k//32 + 255)//256)*256)
+        codes, factors = weight[pos:pos + size].long(), weight[pos + gap:pos + gap + n*k//32].view(SCALE).float()
+        return (values[torch.stack((codes & 15, codes >> 4), -1)].view(-1, 32) * factors[:, None]).reshape(n, k)
+
     for i, expert in enumerate(experts.flatten().tolist()):
-        if not 0 <= expert < offsets.numel() or (pos := int(offsets[expert])) < 0:
-            continue
-        for j in range(3):
-            codes = weight[pos:pos + n*k//2].long()
-            pos += ((n*k//2 + 255)//256)*256
-            factors = weight[pos:pos + n*k//32].view(SCALE).float()
-            pos += ((n*k//32 + 255)//256)*256
-            if (role == 0) == (j == 2):
-                continue
-            w = values[torch.stack((codes & 15, codes >> 4), -1)].view(-1, 32) * factors[:, None]
-            y = w.reshape(n, k) @ x[i // topk].float()
-            out[i, (j % 2)*n:(j % 2 + 1)*n] = y.to(BF) if role == 1 else y
+        if 0 <= expert < len(starts) and starts[expert] >= 0:
+            for j in (2,) if role else (0, 1):
+                y = matrix(expert, j) @ x[i // topk].float()
+                out[i, (j % 2)*n:(j % 2 + 1)*n] = y.to(BF) if role == 1 else y
 
 
 @pytest.fixture
